@@ -976,6 +976,8 @@ int aw_seh_signal(int sig, siginfo_t *si, void *uc_)
     ucontext_t *uc = uc_;
     if (seh_busy)
         return 0; /* a fault while dispatching a fault: report it and stop */
+    if (sig == SIGSEGV && aw_kusd_fault(si->si_addr))
+        return 1; /* first read of KUSER_SHARED_DATA: the page is filled and readable now */
     uint32_t code;
     int winsig;
     uint64_t addr = (uint64_t)si->si_addr;

@@ -6,10 +6,10 @@ Inventory: **Microsoft.Windows.SDK.Win32Metadata 71.0.45-preview** ([release](ht
 
 | Metric | Implemented | Total | Coverage |
 |---|---:|---:|---:|
-| Windows APIs | 1,493 | 18,319 | 8.15% |
-| Windows APIs in started modules | 1,493 | 7,513 | 19.87% |
-| Sample-program imports | 1,230 | 1,231 | 99.92% |
-| Runtime exports (including C runtime) | 2,276 | 2,276 | 100.00% |
+| Windows APIs | 1,591 | 18,319 | 8.68% |
+| Windows APIs in started modules | 1,591 | 7,873 | 20.21% |
+| Sample-program imports | 1,446 | 1,447 | 99.93% |
+| Runtime exports (including C runtime) | 2,635 | 2,635 | 100.00% |
 
 The first map section is the full Win32 inventory. The second zooms in on the modules where anywin has started. Green means an implementation exists in the runtime; grey means the function is known but not implemented. The third section is the union of imports across the sample programs, so it answers a different question: whether those particular programs can resolve everything they import.
 
@@ -17,21 +17,21 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 
 | Module | Windows APIs | Implemented | Coverage |
 |---|---:|---:|---:|
-| `kernel32` | 1585 | 391 | 24.7% |
+| `kernel32` | 1585 | 453 | 28.6% |
 | `opengl32` | 355 | 355 | 100.0% |
-| `user32` | 780 | 335 | 43.0% |
-| `gdi32` | 431 | 93 | 21.6% |
-| `ws2_32` | 160 | 64 | 40.0% |
-| `advapi32` | 624 | 61 | 9.8% |
-| `winmm` | 176 | 57 | 32.4% |
+| `user32` | 780 | 341 | 43.7% |
+| `gdi32` | 431 | 94 | 21.8% |
+| `advapi32` | 624 | 72 | 11.5% |
+| `ws2_32` | 160 | 68 | 42.5% |
+| `winmm` | 176 | 59 | 33.5% |
 | `hid` | 45 | 20 | 44.4% |
-| `shell32` | 257 | 13 | 5.1% |
+| `ole32` | 319 | 15 | 4.7% |
+| `shell32` | 257 | 15 | 5.8% |
+| `crypt32` | 229 | 13 | 5.7% |
 | `winspool` | 172 | 13 | 7.6% |
-| `ole32` | 319 | 12 | 3.8% |
 | `imm32` | 82 | 11 | 13.4% |
 | `rpcrt4` | 447 | 8 | 1.8% |
 | `setupapi` | 334 | 8 | 2.4% |
-| `crypt32` | 229 | 8 | 3.5% |
 | `oleaut32` | 405 | 7 | 1.7% |
 | `comdlg32` | 21 | 7 | 33.3% |
 | `iphlpapi` | 207 | 6 | 2.9% |
@@ -39,6 +39,7 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `comctl32` | 115 | 5 | 4.3% |
 | `usp10` | 40 | 4 | 10.0% |
 | `cfgmgr32` | 239 | 3 | 1.3% |
+| `shlwapi` | 360 | 2 | 0.6% |
 | `dnsapi` | 65 | 2 | 3.1% |
 | `propsys` | 218 | 1 | 0.5% |
 | `ntdll` | 72 | 1 | 1.4% |
@@ -48,7 +49,6 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `msajapi` | 547 | 0 | 0.0% |
 | `icuuc` | 542 | 0 | 0.0% |
 | `icuin` | 416 | 0 | 0.0% |
-| `shlwapi` | 360 | 0 | 0.0% |
 | `wininet` | 296 | 0 | 0.0% |
 | `clusapi` | 281 | 0 | 0.0% |
 | `msi` | 264 | 0 | 0.0% |
@@ -345,12 +345,14 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `comdlg32` | 1 | `ChooseColorA.part.0` |
 | `dnsapi` | 1 | `DnsQuery_W.part.0.constprop.0` |
 | `iphlpapi` | 1 | `GetIfTable2Ex.part.0` |
-| `kernel32` | 6 | `FreeEnvironmentStrings`, `GetComputerNameExW.part.0`, `GetEnvironmentStringsA`, `GetFullPathNameA.part.0`, `GetVolumePathNameW.part.0`, `__C_specific_handler` |
-| `msvcrt` | 737 | `_Cbuild`, `_Cmulcc`, `_Cmulcr`, `_CxxThrowException`, `_Exit`, `_FCbuild`, `_FCmulcc`, `_FCmulcr` … (+729) |
-| `ntdll` | 7 | `NtWriteFile`, `RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlRestoreContext`, `RtlUnwind`, `RtlUnwindEx`, `RtlVirtualUnwind` |
+| `kernel32` | 9 | `DelayLoadFailureHook`, `FindFirstFileExA.part.0`, `FreeEnvironmentStrings`, `GetComputerNameExW.part.0`, `GetEnvironmentStringsA`, `GetFullPathNameA.part.0`, `GetVolumePathNameW.part.0`, `__C_specific_handler` … (+1) |
+| `msvcp140` | 195 | `??0" IOSN "IEAA@XZ`, `??0" SBN "IEAA@XZ`, `??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ`, `??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z`, `??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z`, `??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z`, `??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ`, `??1" IOSN "UEAA@XZ` … (+187) |
+| `msvcrt` | 795 | `??0exception@@QEAA@AEBQEBDH@Z`, `??0exception@@QEAA@AEBV0@@Z`, `??1exception@@UEAA@XZ`, `??1type_info@@UEAA@XZ`, `??2@YAPEAX_K@Z`, `??3@YAXPEAX@Z`, `??_U@YAPEAX_K@Z`, `??_V@YAXPEAX@Z` … (+787) |
+| `ntdll` | 9 | `NtWriteFile`, `RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlPcToFileHeader`, `RtlRestoreContext`, `RtlUnwind`, `RtlUnwindEx`, `RtlVirtualUnwind` … (+1) |
 | `opengl32` | 14 | `wglChoosePixelFormat`, `wglChoosePixelFormatARB`, `wglCreateContextAttribsARB`, `wglDescribePixelFormat`, `wglGetDefaultProcAddress`, `wglGetExtensionsStringARB`, `wglGetExtensionsStringEXT`, `wglGetPixelFormat` … (+6) |
 | `setupapi` | 3 | `CM_Get_Device_IDA`, `CM_Get_Parent`, `CM_Locate_DevNodeA` |
-| `user32` | 1 | `TranslateMessage.part.0` |
+| `shlwapi` | 2 | `PathCanonicalizeA.part.0`, `PathCanonicalizeW.part.0` |
+| `user32` | 2 | `EnumDisplayDevicesA.part.0`, `TranslateMessage.part.0` |
 | `winmm` | 1 | `name` |
 | `ws2_32` | 4 | `InetNtopA`, `InetPtonA`, `htonll`, `ntohll` |
 
@@ -360,6 +362,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 |---|---:|---:|---:|
 | `build/Calculator.exe` | 59 | 59 | 100.0% |
 | `build/StartupSentinel.exe` | 190 | 190 | 100.0% |
+| `build/advapi32_crypt_probe.exe` | 63 | 63 | 100.0% |
 | `build/bench_cpu.exe` | 48 | 48 | 100.0% |
 | `build/core_clip_probe.exe` | 78 | 78 | 100.0% |
 | `build/core_combo.exe` | 73 | 72 | 98.6% |
@@ -391,17 +394,29 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/dll_tls/rbexe.exe` | 49 | 49 | 100.0% |
 | `build/dll_tls/sehexe.exe` | 50 | 50 | 100.0% |
 | `build/dll_tls/tls.exe` | 52 | 52 | 100.0% |
+| `build/dll_wrong_arch/app.exe` | 48 | 48 | 100.0% |
+| `build/dll_wrong_arch/game/app.exe` | 45 | 45 | 100.0% |
+| `build/dll_wrong_arch/game_mix/app.exe` | 45 | 45 | 100.0% |
+| `build/dll_wrong_arch/game_ok/app.exe` | 48 | 48 | 100.0% |
 | `build/exitprobe/p.exe` | 57 | 57 | 100.0% |
 | `build/hello_console.exe` | 46 | 46 | 100.0% |
 | `build/hello_gui.exe` | 68 | 68 | 100.0% |
+| `build/k32_files_time_probe.exe` | 68 | 68 | 100.0% |
 | `build/k32_more_probe.exe` | 155 | 155 | 100.0% |
+| `build/k32_threadpool_probe.exe` | 56 | 56 | 100.0% |
+| `build/msvcp_basic/probe.exe` | 97 | 97 | 100.0% |
+| `build/msvcrt_undname_probe.exe` | 58 | 58 | 100.0% |
 | `build/nethello.exe` | 48 | 48 | 100.0% |
+| `build/ntdll_ldr_probe.exe` | 9 | 9 | 100.0% |
 | `build/perf_crt.exe` | 50 | 50 | 100.0% |
 | `build/perf_sync.exe` | 68 | 68 | 100.0% |
 | `build/putty.exe` | 348 | 348 | 100.0% |
 | `build/tuxkart/build-x86_64/bin/supertuxkart.exe` | 618 | 618 | 100.0% |
 | `build/ucrt_io_probe.exe` | 122 | 122 | 100.0% |
 | `build/ucrt_math_probe.exe` | 103 | 103 | 100.0% |
+| `build/ucrt_more_probe.exe` | 99 | 99 | 100.0% |
+| `build/user32_hook_probe.exe` | 74 | 74 | 100.0% |
+| `build/win32_misc_more_probe.exe` | 101 | 101 | 100.0% |
 | `build/winsock_probe.exe` | 72 | 72 | 100.0% |
 | `build/winsocktest.exe` | 56 | 56 | 100.0% |
 | `fogocruzado/main.exe` | 611 | 611 | 100.0% |

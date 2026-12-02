@@ -9,3 +9,7 @@ build*/
 
 __pycache__/
 *.pyc
+
+# agent scratch: worktrees, and the hand-off notes passed between agents (not project docs)
+.claude/worktrees/
+HANDOFF.md

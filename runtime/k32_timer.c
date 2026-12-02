@@ -382,13 +382,23 @@ API(winmm, UINT, timeKillEvent, (UINT id))
 /* ===================================================================== */
 /* thread pool                                                            */
 /* ===================================================================== */
-enum { T_WORK = 1, T_TIMER, T_WAIT };
+enum { T_WORK = 1, T_TIMER, T_WAIT, T_QTIMER, T_RWAIT };
+
+struct qtimer;
+struct tq {
+    struct qtimer *timers; /* timer_lock */
+    int active;            /* queued + running callbacks of its timers (pool_lock) */
+    int deleting, blocking;
+    HANDLE done_ev;
+};
 
 struct tp_obj {
     int kind;
     void *cb, *ctx;
     int pending; /* queued + running callbacks (pool_lock) */
     int closing;
+    struct tq *q;     /* timer queue the callbacks are accounted to (T_QTIMER), else NULL */
+    HANDLE done_ev;   /* signaled when a closing object's last callback has returned */
 };
 
 struct tp_timer {
@@ -411,6 +421,10 @@ struct tp_item {
 struct tp_inst {
     HMODULE free_lib;
 };
+
+struct rwait;
+static void rwait_rearm(struct rwait *r);
+static void tq_callback_done(struct tq *q);
 
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pool_cv = PTHREAD_COND_INITIALIZER;
@@ -441,18 +455,34 @@ static DWORD AWCALL pool_worker(void *arg)
         pthread_mutex_unlock(&pool_lock);
 
         struct tp_inst inst = {0};
-        if (o->kind == T_WAIT)
+        switch (o->kind) {
+        case T_WAIT:
             ((void(AWCALL *)(void *, void *, void *, DWORD))o->cb)(&inst, o->ctx, o, result);
-        else
+            break;
+        case T_QTIMER: /* WAITORTIMERCALLBACK(ctx, TimerOrWaitFired = TRUE) */
+            ((void(AWCALL *)(void *, int))o->cb)(o->ctx, 1);
+            break;
+        case T_RWAIT: /* WAITORTIMERCALLBACK(ctx, TimerOrWaitFired = timed out) */
+            ((void(AWCALL *)(void *, int))o->cb)(o->ctx, result == 258);
+            rwait_rearm((struct rwait *)o);
+            break;
+        default:
             ((void(AWCALL *)(void *, void *, void *))o->cb)(&inst, o->ctx, o);
+        }
         if (inst.free_lib)
             __aw_kernel32_FreeLibrary(inst.free_lib);
 
         pthread_mutex_lock(&pool_lock);
+        if (o->q)
+            tq_callback_done(o->q);
         if (--o->pending == 0) {
             pthread_cond_broadcast(&pool_done);
-            if (o->closing)
+            if (o->closing) {
+                HANDLE ev = o->done_ev;
                 free(o);
+                if (ev)
+                    __aw_kernel32_SetEvent(ev);
+            }
         }
     }
     return 0;
@@ -467,6 +497,8 @@ static void pool_enqueue(struct tp_obj *o, DWORD result)
     it->result = result;
     pthread_mutex_lock(&pool_lock);
     o->pending++;
+    if (o->q)
+        o->q->active++;
     if (q_tail)
         q_tail->next = it;
     else
@@ -498,6 +530,8 @@ static void pool_cancel_queued(struct tp_obj *o)
                 q_tail = prev;
             q_len--;
             o->pending--;
+            if (o->q)
+                tq_callback_done(o->q);
             free(it);
         } else {
             prev = it;
@@ -705,6 +739,44 @@ API(kernel32, void *, CreateThreadpoolWait, (void *cb, void *ctx, void *env))
     return new_obj(T_WAIT, sizeof(struct tp_wait), cb, ctx);
 }
 
+/* Arm w on a wait group with dup (a handle the group now owns) and an absolute deadline in
+ * monotonic ns or -1. wg_lock held. Returns 0 when no group could take it; dup stays the caller's. */
+static int wait_arm_locked(struct tp_wait *w, HANDLE dup, int64_t deadline)
+{
+    int slot = -1;
+    struct wgroup *g = NULL;
+    for (struct wgroup *x = wgroups; x && slot < 0; x = x->next)
+        for (int i = 0; i < WG_SLOTS; i++)
+            if (!x->slot[i].w) {
+                g = x;
+                slot = i;
+                break;
+            }
+    if (slot < 0) {
+        g = calloc(1, sizeof *g);
+        if (g) {
+            g->wake = __aw_kernel32_CreateEventW(NULL, FALSE, FALSE, NULL);
+            g->next = wgroups;
+            if (!g->wake || !aw_create_thread(wait_service, g, 0, 0, NULL)) {
+                free(g);
+                g = NULL;
+            } else {
+                wgroups = g;
+                slot = 0;
+            }
+        }
+    }
+    if (!g || slot < 0)
+        return 0;
+    g->slot[slot].w = w;
+    g->slot[slot].h = dup;
+    g->slot[slot].deadline = deadline;
+    w->grp = g;
+    w->slot = slot;
+    __aw_kernel32_SetEvent(g->wake);
+    return 1;
+}
+
 API(kernel32, void, SetThreadpoolWait, (void *wait, HANDLE h, const int64_t *timeout))
 {
     struct tp_wait *w = wait;
@@ -716,41 +788,8 @@ API(kernel32, void, SetThreadpoolWait, (void *wait, HANDLE h, const int64_t *tim
         deadline = mono_ns() + due_to_rel_ns(*timeout);
     pthread_mutex_lock(&wg_lock);
     wg_disarm(w);
-    if (dup) {
-        int slot = -1;
-        struct wgroup *g = NULL;
-        for (struct wgroup *x = wgroups; x && slot < 0; x = x->next)
-            for (int i = 0; i < WG_SLOTS; i++)
-                if (!x->slot[i].w) {
-                    g = x;
-                    slot = i;
-                    break;
-                }
-        if (slot < 0) {
-            g = calloc(1, sizeof *g);
-            if (g) {
-                g->wake = __aw_kernel32_CreateEventW(NULL, FALSE, FALSE, NULL);
-                g->next = wgroups;
-                if (!g->wake || !aw_create_thread(wait_service, g, 0, 0, NULL)) {
-                    free(g);
-                    g = NULL;
-                } else {
-                    wgroups = g;
-                    slot = 0;
-                }
-            }
-        }
-        if (g && slot >= 0) {
-            g->slot[slot].w = w;
-            g->slot[slot].h = dup;
-            g->slot[slot].deadline = deadline;
-            w->grp = g;
-            w->slot = slot;
-            __aw_kernel32_SetEvent(g->wake);
-        } else {
-            __aw_kernel32_CloseHandle(dup);
-        }
-    }
+    if (dup && !wait_arm_locked(w, dup, deadline))
+        __aw_kernel32_CloseHandle(dup);
     pthread_mutex_unlock(&wg_lock);
 }
 
@@ -781,3 +820,269 @@ API(kernel32, void, FreeLibraryWhenCallbackReturns, (void *inst, HMODULE mod))
     if (i)
         i->free_lib = mod;
 }
+
+/* ===================================================================== */
+/* timer queues and registered waits                                      */
+/* ===================================================================== */
+/* Both ride on the machinery above: a timer queue timer is an armed entry of the timer service
+ * whose expiry queues a callback on the shared pool; a registered wait is a slot in a wait group
+ * (one thread watches 63 handles) whose signal or timeout queues a callback on the pool. No
+ * thread is created per timer or per wait. Callbacks are WAITORTIMERCALLBACK(ctx, fired).
+ *
+ * A timer queue only groups timers for DeleteTimerQueueEx and counts their running callbacks.
+ * Deleting a timer or wait follows the Win32 completion protocol (tp_retire): INVALID_HANDLE_VALUE
+ * blocks until callbacks have returned; NULL or an event handle returns at once, FALSE with
+ * ERROR_IO_PENDING while a callback is still running (the event is signaled when it returns).
+ * Lock order is as above: timer_lock -> pool_lock, wg_lock -> pool_lock. */
+#define ERR_IO_PENDING 997
+#define WT_EXECUTEONLYONCE 0x8u
+
+struct qtimer {
+    struct tp_obj o;
+    struct tmr t;
+    struct qtimer *next;
+    int once;
+};
+
+static struct tq default_tq;
+
+/* a callback of q was dequeued or returned; pool_lock held */
+static void tq_callback_done(struct tq *q)
+{
+    if (--q->active != 0)
+        return;
+    pthread_cond_broadcast(&pool_done);
+    if (q->deleting && !q->blocking) {
+        HANDLE ev = q->done_ev;
+        free(q);
+        if (ev)
+            __aw_kernel32_SetEvent(ev);
+    }
+}
+
+/* Cancel o's queued callbacks and release it per the completion protocol above. o must not be
+ * armed anywhere any more. */
+static BOOL tp_retire(struct tp_obj *o, HANDLE ev)
+{
+    pthread_mutex_lock(&pool_lock);
+    pool_cancel_queued(o);
+    if (ev == INVALID_HANDLE_VALUE) {
+        while (o->pending)
+            pthread_cond_wait(&pool_done, &pool_lock);
+        pthread_mutex_unlock(&pool_lock);
+        free(o);
+        return TRUE;
+    }
+    if (o->pending == 0) {
+        pthread_mutex_unlock(&pool_lock);
+        free(o);
+        if (ev)
+            __aw_kernel32_SetEvent(ev);
+        return TRUE;
+    }
+    o->closing = 1;
+    o->done_ev = ev;
+    pthread_mutex_unlock(&pool_lock);
+    aw_set_last_error(ERR_IO_PENDING);
+    return FALSE;
+}
+
+static void qtimer_unlink_locked(struct qtimer *t) /* timer_lock held */
+{
+    if (t->t.armed)
+        timer_unlink(&t->t);
+    struct tq *q = t->o.q;
+    for (struct qtimer **p = &q->timers; *p; p = &(*p)->next)
+        if (*p == t) {
+            *p = t->next;
+            break;
+        }
+}
+
+static int64_t ms_to_ns(DWORD ms) { return (int64_t)ms * 1000000; }
+
+API(kernel32, HANDLE, CreateTimerQueue, (void))
+{
+    struct tq *q = calloc(1, sizeof *q);
+    if (!q)
+        return failp(ERR_NOT_ENOUGH_MEMORY);
+    return q;
+}
+
+API(kernel32, BOOL, CreateTimerQueueTimer,
+    (HANDLE *out, HANDLE queue, void *cb, void *ctx, DWORD due, DWORD period, ULONG flags))
+{
+    if (!out || !cb)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    struct tq *q = queue ? queue : &default_tq;
+    struct qtimer *t = (struct qtimer *)new_obj(T_QTIMER, sizeof *t, cb, ctx);
+    if (!t)
+        return FALSE;
+    t->o.q = q;
+    t->t.kind = K_TPTIMER;
+    t->t.obj = t;
+    t->once = (flags & WT_EXECUTEONLYONCE) != 0;
+    pthread_mutex_lock(&timer_lock);
+    if (!ensure_service()) {
+        pthread_mutex_unlock(&timer_lock);
+        free(t);
+        return fail(ERR_NOT_ENOUGH_MEMORY), FALSE;
+    }
+    t->next = q->timers;
+    q->timers = t;
+    if (due != 0xffffffffu) /* INFINITE: created but never fires until changed */
+        timer_arm(&t->t, ms_to_ns(due), t->once ? 0 : ms_to_ns(period));
+    pthread_mutex_unlock(&timer_lock);
+    *out = t;
+    return TRUE;
+}
+
+API(kernel32, BOOL, ChangeTimerQueueTimer, (HANDLE queue, HANDLE timer, DWORD due, DWORD period))
+{
+    (void)queue;
+    struct qtimer *t = timer;
+    if (!t)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    pthread_mutex_lock(&timer_lock);
+    if (due == 0xffffffffu) {
+        if (t->t.armed)
+            timer_unlink(&t->t);
+    } else {
+        timer_arm(&t->t, ms_to_ns(due), t->once ? 0 : ms_to_ns(period));
+    }
+    pthread_mutex_unlock(&timer_lock);
+    return TRUE;
+}
+
+API(kernel32, BOOL, DeleteTimerQueueTimer, (HANDLE queue, HANDLE timer, HANDLE ev))
+{
+    (void)queue;
+    struct qtimer *t = timer;
+    if (!t)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    pthread_mutex_lock(&timer_lock);
+    qtimer_unlink_locked(t); /* no expiry can queue another callback after this */
+    pthread_mutex_unlock(&timer_lock);
+    return tp_retire(&t->o, ev);
+}
+
+API(kernel32, BOOL, DeleteTimerQueueEx, (HANDLE queue, HANDLE ev))
+{
+    struct tq *q = queue;
+    if (!q || q == &default_tq)
+        return fail(ERR_INVALID_HANDLE), FALSE;
+    pthread_mutex_lock(&timer_lock);
+    struct qtimer *list = q->timers;
+    q->timers = NULL;
+    for (struct qtimer *t = list; t; t = t->next)
+        if (t->t.armed)
+            timer_unlink(&t->t);
+    pthread_mutex_unlock(&timer_lock);
+
+    pthread_mutex_lock(&pool_lock);
+    for (struct qtimer *t = list, *n; t; t = n) {
+        n = t->next;
+        pool_cancel_queued(&t->o);
+        if (t->o.pending == 0)
+            free(t);
+        else
+            t->o.closing = 1; /* freed by the worker when its running callback returns */
+    }
+    q->deleting = 1;
+    if (ev == INVALID_HANDLE_VALUE) {
+        q->blocking = 1;
+        while (q->active)
+            pthread_cond_wait(&pool_done, &pool_lock);
+        pthread_mutex_unlock(&pool_lock);
+        free(q);
+        return TRUE;
+    }
+    q->done_ev = ev;
+    if (q->active == 0) {
+        pthread_mutex_unlock(&pool_lock);
+        free(q);
+        if (ev)
+            __aw_kernel32_SetEvent(ev);
+        return TRUE;
+    }
+    pthread_mutex_unlock(&pool_lock); /* the last running callback frees q and signals ev */
+    return TRUE;
+}
+
+API(kernel32, BOOL, DeleteTimerQueue, (HANDLE queue)) { return __aw_kernel32_DeleteTimerQueueEx(queue, NULL); }
+
+/* ---- registered waits ---- */
+struct rwait {
+    struct tp_wait w;
+    HANDLE h; /* the registration's own duplicate of the handle */
+    DWORD ms;
+    int once, dereg; /* dereg: wg_lock */
+};
+
+static int64_t rwait_deadline(const struct rwait *r)
+{
+    return r->ms == 0xffffffffu ? -1 : mono_ns() + ms_to_ns(r->ms);
+}
+
+/* After a callback: unless WT_EXECUTEONLYONCE or unregistered, wait again with a fresh timeout. */
+static void rwait_rearm(struct rwait *r)
+{
+    if (r->once)
+        return;
+    pthread_mutex_lock(&wg_lock);
+    if (!r->dereg) {
+        HANDLE dup = NULL;
+        if (__aw_kernel32_DuplicateHandle((HANDLE)-1, r->h, (HANDLE)-1, &dup, 0, FALSE, 2) &&
+            !wait_arm_locked(&r->w, dup, rwait_deadline(r)))
+            __aw_kernel32_CloseHandle(dup);
+    }
+    pthread_mutex_unlock(&wg_lock);
+}
+
+API(kernel32, BOOL, RegisterWaitForSingleObject,
+    (HANDLE *out, HANDLE h, void *cb, void *ctx, DWORD ms, ULONG flags))
+{
+    if (!out || !cb)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    struct rwait *r = (struct rwait *)new_obj(T_RWAIT, sizeof *r, cb, ctx);
+    if (!r)
+        return FALSE;
+    r->ms = ms;
+    r->once = (flags & WT_EXECUTEONLYONCE) != 0;
+    HANDLE own = NULL, dup = NULL;
+    if (!__aw_kernel32_DuplicateHandle((HANDLE)-1, h, (HANDLE)-1, &own, 0, FALSE, 2) ||
+        !__aw_kernel32_DuplicateHandle((HANDLE)-1, own, (HANDLE)-1, &dup, 0, FALSE, 2)) {
+        if (own)
+            __aw_kernel32_CloseHandle(own);
+        free(r);
+        return fail(ERR_INVALID_HANDLE), FALSE;
+    }
+    r->h = own;
+    pthread_mutex_lock(&wg_lock);
+    int ok = wait_arm_locked(&r->w, dup, rwait_deadline(r));
+    pthread_mutex_unlock(&wg_lock);
+    if (!ok) {
+        __aw_kernel32_CloseHandle(dup);
+        __aw_kernel32_CloseHandle(own);
+        free(r);
+        return fail(ERR_NOT_ENOUGH_MEMORY), FALSE;
+    }
+    *out = r;
+    return TRUE;
+}
+
+API(kernel32, BOOL, UnregisterWaitEx, (HANDLE wait, HANDLE ev))
+{
+    struct rwait *r = wait;
+    if (!r)
+        return fail(ERR_INVALID_HANDLE), FALSE;
+    pthread_mutex_lock(&wg_lock);
+    r->dereg = 1; /* no further re-arm */
+    wg_disarm(&r->w);
+    pthread_mutex_unlock(&wg_lock);
+    __aw_kernel32_CloseHandle(r->h);
+    r->h = NULL;
+    return tp_retire(&r->w.o, ev);
+}
+
+API(kernel32, BOOL, UnregisterWait, (HANDLE wait)) { return __aw_kernel32_UnregisterWaitEx(wait, NULL); }

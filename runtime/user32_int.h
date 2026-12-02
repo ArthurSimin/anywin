@@ -1530,6 +1530,16 @@ aw_queue *aw_queue_current(void);
 aw_queue *aw_queue_for_tid(DWORD tid);
 LRESULT aw_send_msg(HWND h, UINT msg, WPARAM w, LPARAM l, int unicode);
 LRESULT aw_call_proc(aw_win *w, UINT msg, WPARAM wp, LPARAM lp, int src_unicode);
+/* user32_hook.c: in-process Windows hooks. aw_hook_mask has bit AW_HOOK_BIT(id) set while a hook of
+ * that id is installed, so callers pay one load when there are none. */
+#define AW_HOOK_BIT(id) (1u << ((id) + 1))
+extern volatile unsigned aw_hook_mask;
+LRESULT aw_hook_call(int id, int code, WPARAM wp, LPARAM lp);
+int aw_hooks_on_message(MSG *m, int remove);
+void aw_hooks_callwnd(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+void aw_hooks_callwndret(HWND h, UINT msg, WPARAM wp, LPARAM lp, LRESULT res);
+int aw_hooks_ll_key(const aw_plat_event *ev);
+int aw_hooks_ll_mouse(const aw_plat_event *ev);
 void aw_invalidate_children_in(aw_win *w, const aw_region *area);
 LRESULT aw_call_conv(WNDPROC fn, HWND h, UINT msg, WPARAM wp, LPARAM lp, int src_uni, int dst_uni);
 /* CreateWindowEx with W arguments and an explicit window charset (dialog controls follow their dialog) */

@@ -162,6 +162,18 @@ API(kernel32, BOOL, RemoveDirectoryW, (const WCHAR *name))
     return TRUE;
 }
 
+API(kernel32, BOOL, RemoveDirectoryA, (const char *name))
+{
+    if (!name || !*name)
+        return fail(ERR_PATH_NOT_FOUND), FALSE;
+    WCHAR *w = aw_u2w(name, -1);
+    if (!w)
+        return fail(ERR_NOT_ENOUGH_MEMORY), FALSE;
+    BOOL r = __aw_kernel32_RemoveDirectoryW(w);
+    free(w);
+    return r;
+}
+
 API(kernel32, BOOL, DeleteFileW, (const WCHAR *name))
 {
     if (!name)
@@ -441,11 +453,14 @@ API(kernel32, BOOL, FlushViewOfFile, (void *addr, SIZE_T bytes))
 }
 
 /* ---- handles ------------------------------------------------------------ */
-/* Every read and write completes before it returns, so no I/O can be pending to cancel. */
+/* Reads and writes complete before they return; the only I/O that can be pending is an overlapped
+ * ReadDirectoryChangesW (k32_dirwatch.c). */
 API(kernel32, BOOL, CancelIo, (HANDLE h))
 {
-    if (!aw_handle_object(h))
+    aw_object *o = aw_handle_object(h);
+    if (!o)
         return fail(ERR_INVALID_HANDLE), FALSE;
+    aw_dirwatch_cancel(o, NULL);
     return TRUE;
 }
 

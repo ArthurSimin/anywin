@@ -58,6 +58,9 @@ API(msvcrt, int, __CxxFrameHandler3, (void *rec, uint64_t frame, void *ctx, void
     return cxx_handler(rec);
 }
 
+/* msvcrt.dll's name for the same x64 language handler */
+ALIAS(msvcrt, __CxxFrameHandler, __aw_msvcrt___CxxFrameHandler3);
+
 /* std::exception's message storage (vcruntime's __std_exception_data) */
 typedef struct {
     const char *what;

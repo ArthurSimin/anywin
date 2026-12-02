@@ -36,6 +36,10 @@
 
 DWORD WINAPI __aw_kernel32_GetFullPathNameW(const WCHAR *name, DWORD len, WCHAR *buf, WCHAR **filepart);
 DWORD WINAPI __aw_kernel32_GetFileAttributesW(const WCHAR *name);
+BOOL WINAPI __aw_kernel32_CloseHandle(HANDLE h);
+BOOL WINAPI __aw_kernel32_GetFileAttributesExW(const WCHAR *name, DWORD level, void *out);
+BOOL WINAPI __aw_kernel32_MoveFileExW(const WCHAR *from, const WCHAR *to, DWORD flags);
+BOOL WINAPI __aw_kernel32_GetDiskFreeSpaceExW(const WCHAR *dir, uint64_t *avail, uint64_t *total, uint64_t *freeb);
 
 static DWORD fail(DWORD e)
 {
@@ -156,7 +160,39 @@ API(kernel32, BOOL, SetFileAttributesW, (const WCHAR *path, DWORD attrs))
     return ok;
 }
 
-static DWORD copy_files(const char *src, const char *dst, int fail_if_exists)
+/* LPPROGRESS_ROUTINE (CopyFileExW): sizes and byte counts are LARGE_INTEGER values passed by value */
+typedef DWORD(WINAPI *COPY_PROGRESS)(int64_t total, int64_t transferred, int64_t stream_total,
+                                     int64_t stream_transferred, DWORD stream, DWORD reason, HANDLE src,
+                                     HANDLE dst, void *data);
+#define CALLBACK_CHUNK_FINISHED 0
+#define CALLBACK_STREAM_SWITCH 1
+#define PROGRESS_CONTINUE 0
+#define PROGRESS_CANCEL 1
+#define PROGRESS_STOP 2
+#define PROGRESS_QUIET 3
+#define ERR_REQUEST_ABORTED 1235
+
+/* an H_FILE handle over a duplicate of fd, so progress callbacks get handles they can query */
+static HANDLE wrap_fd(int fd)
+{
+    int d = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (d < 0)
+        return NULL;
+    aw_object *o = aw_object_new(H_FILE);
+    aw_obj_set_fd(o, d);
+    HANDLE h = aw_handle_alloc(H_FILE, o);
+    if (!h) {
+        close(d);
+        free(o);
+    }
+    return h;
+}
+
+/* Copies src to dst. With a progress routine it is called when the stream starts and after every
+ * chunk; PROGRESS_CANCEL removes the destination, PROGRESS_STOP leaves what was copied. A nonzero
+ * *cancel aborts the same way as PROGRESS_CANCEL. */
+static DWORD copy_files_ex(const char *src, const char *dst, int fail_if_exists, COPY_PROGRESS progress, void *data,
+                           const BOOL *cancel)
 {
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0)
@@ -179,9 +215,34 @@ static DWORD copy_files(const char *src, const char *dst, int fail_if_exists)
         return e == EEXIST ? ERR_FILE_EXISTS : path_err(e);
     }
     DWORD err = 0;
-    char buf[65536];
-    for (;;) {
-        ssize_t r = read(in, buf, sizeof buf);
+    int keep = 0, quiet = 0;
+    int64_t total = S_ISREG(st.st_mode) ? (int64_t)st.st_size : 0, done = 0;
+    HANDLE hin = progress ? wrap_fd(in) : NULL, hout = progress ? wrap_fd(out) : NULL;
+#define REPORT(reason)                                                                                     \
+    do {                                                                                                   \
+        if (progress && !quiet) {                                                                          \
+            DWORD pr = progress(total, done, total, done, 1, (reason), hin, hout, data);                   \
+            if (pr == PROGRESS_CANCEL) {                                                                   \
+                err = ERR_REQUEST_ABORTED;                                                                 \
+            } else if (pr == PROGRESS_STOP) {                                                              \
+                err = ERR_REQUEST_ABORTED;                                                                 \
+                keep = 1;                                                                                  \
+            } else if (pr == PROGRESS_QUIET) {                                                             \
+                quiet = 1;                                                                                 \
+            }                                                                                              \
+        }                                                                                                  \
+    } while (0)
+    REPORT(CALLBACK_STREAM_SWITCH);
+    enum { CHUNK = 65536 };
+    char *local = malloc(CHUNK);
+    if (!local)
+        err = ERR_NOT_ENOUGH_MEMORY;
+    while (!err) {
+        if (cancel && *cancel) {
+            err = ERR_REQUEST_ABORTED;
+            break;
+        }
+        ssize_t r = read(in, local, CHUNK);
         if (r < 0 && errno == EINTR)
             continue;
         if (r <= 0) {
@@ -190,25 +251,41 @@ static DWORD copy_files(const char *src, const char *dst, int fail_if_exists)
             break;
         }
         for (ssize_t off = 0; off < r;) {
-            ssize_t w = write(out, buf + off, (size_t)(r - off));
+            ssize_t w = write(out, local + off, (size_t)(r - off));
             if (w < 0 && errno == EINTR)
                 continue;
             if (w < 0) {
                 err = aw_errno_to_win(errno);
-                r = 0;
                 break;
             }
             off += w;
         }
         if (err)
             break;
+        done += r;
+        REPORT(CALLBACK_CHUNK_FINISHED);
     }
+#undef REPORT
+    free(local);
+    if (hin)
+        __aw_kernel32_CloseHandle(hin);
+    if (hout)
+        __aw_kernel32_CloseHandle(hout);
     close(in);
+    if (!err) { /* like Windows, the copy keeps the source's last-write time */
+        struct timespec ts[2] = {st.st_atim, st.st_mtim};
+        futimens(out, ts);
+    }
     if (close(out) != 0 && !err)
         err = aw_errno_to_win(errno);
-    if (err)
+    if (err && !keep)
         unlink(dst);
     return err;
+}
+
+static DWORD copy_files(const char *src, const char *dst, int fail_if_exists)
+{
+    return copy_files_ex(src, dst, fail_if_exists, NULL, NULL, NULL);
 }
 
 API(kernel32, BOOL, CopyFileW, (const WCHAR *src, const WCHAR *dst, BOOL fail_if_exists))
@@ -222,6 +299,50 @@ API(kernel32, BOOL, CopyFileW, (const WCHAR *src, const WCHAR *dst, BOOL fail_if
     if (err)
         return fail(err), FALSE;
     return TRUE;
+}
+
+/* COPY_FILE_FAIL_IF_EXISTS is 1; the other flags (restartable, symlink and encryption options) do not
+ * change how a plain file is copied here */
+API(kernel32, BOOL, CopyFileExW, (const WCHAR *src, const WCHAR *dst, COPY_PROGRESS progress, void *data,
+                                  const BOOL *cancel, DWORD flags))
+{
+    if (!src || !dst)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    char *s = aw_unix_pathW(src), *d = aw_unix_pathW(dst);
+    DWORD err = s && d ? copy_files_ex(s, d, (flags & 1) != 0, progress, data, cancel) : ERR_INVALID_PARAMETER;
+    free(s);
+    free(d);
+    if (err)
+        return fail(err), FALSE;
+    return TRUE;
+}
+
+/* ---- ANSI forms: the runtime's ANSI strings are UTF-8, so these convert and call the wide form ---- */
+API(kernel32, BOOL, GetFileAttributesExA, (const char *name, DWORD level, void *out))
+{
+    if (!name)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    WCHAR *w = aw_u2w(name, -1);
+    if (!w)
+        return fail(ERR_NOT_ENOUGH_MEMORY), FALSE;
+    BOOL ok = __aw_kernel32_GetFileAttributesExW(w, level, out);
+    free(w);
+    return ok;
+}
+
+API(kernel32, BOOL, MoveFileW, (const WCHAR *from, const WCHAR *to))
+{
+    return __aw_kernel32_MoveFileExW(from, to, 0);
+}
+
+API(kernel32, BOOL, GetDiskFreeSpaceExA, (const char *dir, uint64_t *avail, uint64_t *total, uint64_t *freeb))
+{
+    WCHAR *w = dir ? aw_u2w(dir, -1) : NULL; /* NULL: the disk of the current directory */
+    if (dir && !w)
+        return fail(ERR_NOT_ENOUGH_MEMORY), FALSE;
+    BOOL ok = __aw_kernel32_GetDiskFreeSpaceExW(w, avail, total, freeb);
+    free(w);
+    return ok;
 }
 
 /* COPYFILE2_EXTENDED_PARAMETERS: dwSize, dwCopyFlags (COPY_FILE_FAIL_IF_EXISTS = 1), pfCancel, ... */
@@ -338,6 +459,26 @@ API(kernel32, DWORD, GetLogicalDriveStringsW, (DWORD cch, WCHAR *buf))
     for (int i = 0; i < 26; i++)
         if (m & (1u << i)) {
             *p++ = (WCHAR)('A' + i);
+            *p++ = ':';
+            *p++ = '\\';
+            *p++ = 0;
+        }
+    *p = 0;
+    return n;
+}
+
+API(kernel32, DWORD, GetLogicalDriveStringsA, (DWORD cch, char *buf))
+{
+    DWORD m = __aw_kernel32_GetLogicalDrives(), n = 0;
+    for (int i = 0; i < 26; i++)
+        if (m & (1u << i))
+            n += 4;
+    if (!buf || cch < n + 1)
+        return n + 1;
+    char *p = buf;
+    for (int i = 0; i < 26; i++)
+        if (m & (1u << i)) {
+            *p++ = (char)('A' + i);
             *p++ = ':';
             *p++ = '\\';
             *p++ = 0;

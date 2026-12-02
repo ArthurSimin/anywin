@@ -786,6 +786,11 @@ API(msvcrt, int, __stdio_common_vsnprintf_s, (uint64_t options, char *buf, size_
                                               const char *fmt, void *locale, char *ap))
 {
     (void)locale;
+    if (!fmt || !buf || !size) {
+        errno = EINVAL;
+        aw_invalid_parameter_soft();
+        return -1;
+    }
     char scratch[256];
     size_t n;
     int heap;
@@ -793,19 +798,22 @@ API(msvcrt, int, __stdio_common_vsnprintf_s, (uint64_t options, char *buf, size_
     if (!s)
         return -1;
     int r = -1;
-    if (!buf || !size) {
-        if (heap)
-            free(s);
-        return -1;
-    }
-    size_t lim = size - 1;
-    if (max_count != (size_t)-1 && max_count < lim)
-        lim = max_count;
+    /* same rules as the wide form (ucrt_stdio.c): _TRUNCATE cuts to fit (-1, STRUNCATE); otherwise
+     * at most max_count chars, and when that does not fit in size: buf[0] = 0, ERANGE, the handler */
+    size_t lim = max_count == (size_t)-1 ? size - 1 : max_count;
     size_t k = n < lim ? n : lim;
-    memcpy(buf, s, k);
-    buf[k] = 0;
-    if (n <= lim || (options & 0x2))
-        r = (int)n;
+    if (max_count != (size_t)-1 && k >= size) {
+        buf[0] = 0;
+        errno = ERANGE;
+        aw_invalid_parameter_soft();
+    } else {
+        memcpy(buf, s, k);
+        buf[k] = 0;
+        if (n <= lim || (options & 0x2))
+            r = (int)n;
+        else if (max_count == (size_t)-1)
+            errno = 80; /* STRUNCATE */
+    }
     if (heap)
         free(s);
     return r;

@@ -32,6 +32,10 @@ struct aw_object {
     int suspended;
     THREADPROC proc;
     void *arg;
+    /* thread scheduling hints (SetThreadIdealProcessor, SetThreadPriorityBoost) */
+    int ideal_cpu;
+    int boost_disabled;
+    struct aw_object *next_thread; /* registry of running threads (OpenThread) */
     /* other */
     void *ext;
     char *name;
@@ -242,6 +246,39 @@ static void signal_all(void)
         wake_waiter(w);
 }
 
+/* Running threads by id, for OpenThread. Thread objects are never freed, so an entry stays valid
+ * memory; it is unlinked when the thread exits. Guarded by wait_lock. */
+static aw_object *thread_registry;
+static aw_object *main_thread_obj;
+
+static void thread_register(aw_object *o)
+{
+    o->next_thread = thread_registry;
+    thread_registry = o;
+}
+
+static void thread_unregister(aw_object *o)
+{
+    for (aw_object **p = &thread_registry; *p; p = &(*p)->next_thread)
+        if (*p == o) {
+            *p = o->next_thread;
+            break;
+        }
+    o->next_thread = NULL;
+}
+
+/* the process's first thread: has a thread object from the start so OpenThread can find it */
+__attribute__((constructor)) static void main_thread_init(void)
+{
+    aw_object *o = aw_object_new(H_THREAD);
+    o->thread = pthread_self();
+    o->tid = (DWORD)syscall(SYS_gettid);
+    o->refs = 1;
+    self_thread = o;
+    main_thread_obj = o;
+    thread_register(o);
+}
+
 static void *thread_start(void *p)
 {
     aw_object *o = p;
@@ -255,6 +292,7 @@ static void *thread_start(void *p)
     self_thread = o;
     pthread_mutex_lock(&wait_lock);
     o->tid = aw_current_tid();
+    thread_register(o);
     while (o->suspended)
         pthread_cond_wait(&wait_cond, &wait_lock);
     pthread_mutex_unlock(&wait_lock);
@@ -316,6 +354,7 @@ API(kernel32, void, ExitThread, (DWORD code))
         pthread_mutex_lock(&wait_lock);
         o->exit_code = code;
         o->finished = 1;
+        thread_unregister(o);
         wake_obj(o);
         pthread_mutex_unlock(&wait_lock);
     }
@@ -392,7 +431,109 @@ API(kernel32, DWORD, GetThreadId, (HANDLE h))
 }
 API(kernel32, BOOL, SetThreadPriority, (HANDLE h, int p)) { return TRUE; }
 API(kernel32, int, GetThreadPriority, (HANDLE h)) { return 0; }
-API(kernel32, BOOL, SetThreadPriorityBoost, (HANDLE h, BOOL b)) { return TRUE; }
+/* thread object of a handle or the current-thread pseudo handle */
+static aw_object *thread_of(HANDLE h)
+{
+    if (h == (HANDLE)-2)
+        h = aw_current_thread_handle();
+    return aw_handle_get(h, H_THREAD);
+}
+
+/* The boost flag has no scheduler behind it on Linux; it is kept so Get returns what Set stored. */
+API(kernel32, BOOL, SetThreadPriorityBoost, (HANDLE h, BOOL disable))
+{
+    aw_object *o = thread_of(h);
+    if (!o) {
+        aw_set_last_error(6);
+        return FALSE;
+    }
+    o->boost_disabled = disable != 0;
+    return TRUE;
+}
+
+API(kernel32, BOOL, GetThreadPriorityBoost, (HANDLE h, BOOL *disabled))
+{
+    aw_object *o = thread_of(h);
+    if (!o) {
+        aw_set_last_error(6);
+        return FALSE;
+    }
+    if (!disabled) {
+        aw_set_last_error(87);
+        return FALSE;
+    }
+    *disabled = o->boost_disabled;
+    return TRUE;
+}
+
+/* The ideal processor is a scheduling hint that Windows may ignore, so it is remembered and not
+ * enforced with an affinity mask (that would pin the thread, which Windows does not do).
+ * MAXIMUM_PROCESSOR (0xFF) queries without changing. Returns the previous value or -1. */
+API(kernel32, DWORD, SetThreadIdealProcessor, (HANDLE h, DWORD ideal))
+{
+    aw_object *o = thread_of(h);
+    if (!o) {
+        aw_set_last_error(6);
+        return (DWORD)-1;
+    }
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ideal != 0xff && (ncpu < 1 || ideal >= (DWORD)ncpu || ideal >= 64)) {
+        aw_set_last_error(87);
+        return (DWORD)-1;
+    }
+    DWORD prev = (DWORD)o->ideal_cpu;
+    if (ideal != 0xff)
+        o->ideal_cpu = (int)ideal;
+    return prev;
+}
+
+/* OpenThread: a new handle to a running thread of this process, found by thread id. Threads
+ * created by the runtime and the main thread are known; an id that is not a live thread of this
+ * process fails with ERROR_INVALID_PARAMETER like Windows. */
+API(kernel32, HANDLE, OpenThread, (DWORD access, BOOL inherit, DWORD tid))
+{
+    (void)access;
+    aw_object *found = NULL;
+    pthread_mutex_lock(&wait_lock);
+    for (aw_object *o = thread_registry; o; o = o->next_thread)
+        if (o->tid == tid && !o->finished) {
+            found = o;
+            break;
+        }
+    pthread_mutex_unlock(&wait_lock);
+    if (!found || !tid) {
+        aw_set_last_error(87);
+        return NULL;
+    }
+    HANDLE h = NULL;
+    pthread_mutex_lock(&handle_lock);
+    for (int i = 1; i < MAX_HANDLES; i++)
+        if (!handles[i]) {
+            handles[i] = found;
+            found->refs++;
+            h = (HANDLE)(uintptr_t)(i * 4);
+            break;
+        }
+    pthread_mutex_unlock(&handle_lock);
+    if (!h) {
+        aw_set_last_error(8);
+        return NULL;
+    }
+    if (inherit)
+        found->inherit = 1;
+    return h;
+}
+
+/* FreeLibraryAndExitThread: FreeLibrary, then ExitThread. The caller's code may live in the
+ * module being unloaded, so nothing from the module runs after FreeLibrary returns. */
+API(kernel32, void, FreeLibraryAndExitThread, (HMODULE mod, DWORD code))
+{
+    extern BOOL WINAPI __aw_kernel32_FreeLibrary(HMODULE);
+    if (mod)
+        __aw_kernel32_FreeLibrary(mod);
+    __aw_kernel32_ExitThread(code);
+    __builtin_unreachable();
+}
 API(kernel32, DWORD_PTR, SetThreadAffinityMask, (HANDLE h, DWORD_PTR m)) { return 1; }
 API(kernel32, HRESULT, SetThreadDescription, (HANDLE h, const WCHAR *d)) { return 0; }
 API(kernel32, BOOL, SwitchToThread, (void)) { sched_yield(); return TRUE; }

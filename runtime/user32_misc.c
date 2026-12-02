@@ -53,6 +53,61 @@ API(user32, HANDLE, GetKeyboardLayout, (DWORD tid))
     return (HANDLE)(uintptr_t)AW_KLID_US;
 }
 
+/* The installed layouts: the one layout there is.  With nBuff 0 the count is returned; otherwise
+ * at most nBuff handles are written and their number returned. */
+API(user32, int, GetKeyboardLayoutList, (int n, HANDLE *list))
+{
+    if (n < 0 || (n > 0 && !list)) {
+        aw_set_last_error(AW_ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (n == 0)
+        return 1;
+    list[0] = (HANDLE)(uintptr_t)AW_KLID_US;
+    return 1;
+}
+
+/* DISPLAY_DEVICEA / W: cb, name[32], string[128], StateFlags, id[128], key[128] */
+typedef struct {
+    DWORD cb;
+    char DeviceName[32], DeviceString[128];
+    DWORD StateFlags;
+    char DeviceID[128], DeviceKey[128];
+} AW_DISPLAY_DEVICEA;
+typedef struct {
+    DWORD cb;
+    WCHAR DeviceName[32], DeviceString[128];
+    DWORD StateFlags;
+    WCHAR DeviceID[128], DeviceKey[128];
+} AW_DISPLAY_DEVICEW;
+extern BOOL WINAPI __aw_user32_EnumDisplayDevicesW(LPCWSTR, DWORD, AW_DISPLAY_DEVICEW *, DWORD);
+
+/* the ANSI entry point asks the wide one (stk_user.c: the virtual adapter and its monitor) */
+API(user32, BOOL, EnumDisplayDevicesA, (LPCSTR dev, DWORD num, AW_DISPLAY_DEVICEA *dd, DWORD flags))
+{
+    if (!dd || dd->cb < sizeof *dd) {
+        aw_set_last_error(AW_ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    WCHAR *wdev = dev ? aw_u2w(dev, -1) : NULL;
+    AW_DISPLAY_DEVICEW w;
+    memset(&w, 0, sizeof w);
+    w.cb = sizeof w;
+    BOOL ok = __aw_user32_EnumDisplayDevicesW(wdev, num, &w, flags);
+    free(wdev);
+    if (!ok)
+        return FALSE;
+    DWORD cb = dd->cb;
+    memset(dd, 0, sizeof *dd);
+    dd->cb = cb;
+    aw_w2u_term(w.DeviceName, -1, dd->DeviceName, sizeof dd->DeviceName);
+    aw_w2u_term(w.DeviceString, -1, dd->DeviceString, sizeof dd->DeviceString);
+    dd->StateFlags = w.StateFlags;
+    aw_w2u_term(w.DeviceID, -1, dd->DeviceID, sizeof dd->DeviceID);
+    aw_w2u_term(w.DeviceKey, -1, dd->DeviceKey, sizeof dd->DeviceKey);
+    return TRUE;
+}
+
 /* US QWERTY translation core (ToUnicodeEx / ToAsciiEx / ToAscii).  Only a key that is down in
  * ks produces text: a key-up is not a keystroke, and PuTTY calls ToUnicodeEx from WM_KEYUP too.
  * Modifiers are read from ks: Shift, CapsLock (toggle), Ctrl (control codes), NumLock (keypad digits).

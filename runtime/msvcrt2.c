@@ -173,6 +173,67 @@ API(msvcrt, void, _endthreadex, (unsigned code))
     __builtin_unreachable();
 }
 
+/* _beginthread: like _beginthreadex, but the thread function returns nothing and the thread closes
+ * its own handle when it ends (normally or through _endthread). The handle the caller got back is
+ * therefore only good until then. */
+struct bt_start {
+    void(AWCALL *fn)(void *);
+    void *arg;
+    HANDLE self;
+};
+static __thread HANDLE bt_self;
+extern BOOL WINAPI __aw_kernel32_CloseHandle(HANDLE h);
+
+static DWORD AWCALL bt_thread(void *p)
+{
+    struct bt_start st = *(struct bt_start *)p;
+    free(p);
+    bt_self = st.self;
+    st.fn(st.arg);
+    HANDLE h = bt_self;
+    bt_self = NULL;
+    if (h)
+        __aw_kernel32_CloseHandle(h);
+    return 0;
+}
+
+API(msvcrt, uintptr_t, _beginthread, (void(AWCALL * fn)(void *), unsigned stack, void *arg))
+{
+    if (!fn) {
+        errno = EINVAL;
+        return (uintptr_t)-1;
+    }
+    struct bt_start *st = malloc(sizeof *st);
+    if (!st) {
+        errno = EAGAIN;
+        return (uintptr_t)-1;
+    }
+    st->fn = fn;
+    st->arg = arg;
+    st->self = NULL;
+    HANDLE h = aw_create_thread(bt_thread, st, stack, 4 /* CREATE_SUSPENDED */, NULL);
+    if (!h) {
+        free(st);
+        errno = EAGAIN;
+        doserrno_v = 8;
+        return (uintptr_t)-1;
+    }
+    st->self = h; /* the thread is still suspended: it reads this after ResumeThread */
+    extern DWORD WINAPI __aw_kernel32_ResumeThread(HANDLE h);
+    __aw_kernel32_ResumeThread(h);
+    return (uintptr_t)h;
+}
+
+API(msvcrt, void, _endthread, (void))
+{
+    HANDLE h = bt_self;
+    bt_self = NULL;
+    if (h)
+        __aw_kernel32_CloseHandle(h);
+    __aw_kernel32_ExitThread(0);
+    __builtin_unreachable();
+}
+
 API(msvcrt, int, _getpid, (void))
 {
     return (int)getpid();
@@ -2193,8 +2254,8 @@ APIV(msvcrt, int, scanf, (const char *fmt, ...))
         memcpy(buf + len, line, (size_t)n);
         len += (size_t)n;
         buf[len] = 0;
-        int eof;
-        const char *end;
+        int eof = 0;
+        const char *end = buf;
         r = do_sscanf_ex(buf, fmt, (char *)ap, &eof, &end);
         if (eof && !*end) {
             /* the format may want more input: keep reading unless it has nothing left to read */

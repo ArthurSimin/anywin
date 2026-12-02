@@ -31,6 +31,7 @@ extern aw_file *WINAPI __aw_msvcrt__wfopen(const WCHAR *path, const WCHAR *mode)
 extern char *WINAPI __aw_msvcrt_strerror(int err);
 extern int WINAPI __aw_msvcrt__vsnwprintf(WCHAR *buf, size_t cap, const WCHAR *fmt, char *ap);
 extern int __aw_msvcrt__fmode;
+extern void *WINAPI __aw_msvcrt__fdopen(int fd, const char *mode);
 extern aw_file *WINAPI __aw_msvcrt___acrt_iob_func(unsigned idx);
 
 #define AW_IOREAD 0x1
@@ -40,6 +41,7 @@ extern aw_file *WINAPI __aw_msvcrt___acrt_iob_func(unsigned idx);
 #define LEGACY_NULL_TERM 1
 #define LEGACY_WIDE 4
 #define TRUNCATE_ ((size_t)-1)
+#define STRUNCATE_ 80
 
 static FILE *gfile(aw_file *f)
 {
@@ -163,6 +165,7 @@ API(msvcrt, int, __stdio_common_vswprintf_s, (uint64_t options, WCHAR *buf, size
     (void)locale;
     if (!fmt || !buf || !count) {
         errno = EINVAL;
+        aw_invalid_parameter_soft();
         return -1;
     }
     size_t un;
@@ -177,6 +180,7 @@ API(msvcrt, int, __stdio_common_vswprintf_s, (uint64_t options, WCHAR *buf, size
     if ((size_t)w >= count) {
         buf[0] = 0;
         errno = ERANGE;
+        aw_invalid_parameter_soft();
         r = -1;
     } else {
         memcpy(buf, t, ((size_t)w + 1) * sizeof(WCHAR));
@@ -186,13 +190,17 @@ API(msvcrt, int, __stdio_common_vswprintf_s, (uint64_t options, WCHAR *buf, size
     return r;
 }
 
-/* __stdio_common_vsnwprintf_s(options, buffer, size, max_count, format, locale, arglist) */
+/* __stdio_common_vsnwprintf_s(options, buffer, size, max_count, format, locale, arglist).
+ * max_count == _TRUNCATE: the text is cut to fit and terminated, -1 and errno STRUNCATE. Otherwise at
+ * most max_count units are written (cut, -1 when max_count is smaller than the text); when that does
+ * not fit in size either, buffer[0] = 0, ERANGE, the invalid-parameter handler and -1. */
 API(msvcrt, int, __stdio_common_vsnwprintf_s, (uint64_t options, WCHAR *buf, size_t size, size_t max_count,
                                                const WCHAR *fmt, void *locale, char *ap))
 {
     (void)locale;
     if (!fmt || !buf || !size) {
         errno = EINVAL;
+        aw_invalid_parameter_soft();
         return -1;
     }
     size_t un;
@@ -204,25 +212,36 @@ API(msvcrt, int, __stdio_common_vsnwprintf_s, (uint64_t options, WCHAR *buf, siz
     free(s);
     if (!t)
         return -1;
-    size_t lim = size - 1;
-    if (max_count != TRUNCATE_ && max_count < lim)
-        lim = max_count;
+    size_t lim = max_count == TRUNCATE_ ? size - 1 : max_count;
     size_t k = (size_t)w < lim ? (size_t)w : lim;
-    memcpy(buf, t, k * sizeof(WCHAR));
-    buf[k] = 0;
-    if ((size_t)w <= lim || (options & STANDARD_SNPRINTF))
-        r = w;
+    if (max_count != TRUNCATE_ && k >= size) {
+        buf[0] = 0;
+        errno = ERANGE;
+        aw_invalid_parameter_soft();
+    } else {
+        memcpy(buf, t, k * sizeof(WCHAR));
+        buf[k] = 0;
+        if ((size_t)w <= lim || (options & STANDARD_SNPRINTF))
+            r = w;
+        else if (max_count == TRUNCATE_)
+            errno = STRUNCATE_;
+    }
     free(t);
     return r;
 }
 
 /* __stdio_common_vsprintf_s(options, buffer, size, format, locale, arglist) */
+static int has_count_spec(const char *f);
+
 API(msvcrt, int, __stdio_common_vsprintf_s, (uint64_t options, char *buf, size_t size, const char *fmt,
                                              void *locale, char *ap))
 {
     (void)locale;
-    if (!fmt || !buf || !size) {
+    if (!fmt || !buf || !size || has_count_spec(fmt)) {
+        if (buf && size)
+            buf[0] = 0;
         errno = EINVAL;
+        aw_invalid_parameter_soft();
         return -1;
     }
     size_t n;
@@ -233,6 +252,7 @@ API(msvcrt, int, __stdio_common_vsprintf_s, (uint64_t options, char *buf, size_t
     if (n >= size) {
         buf[0] = 0;
         errno = ERANGE;
+        aw_invalid_parameter_soft();
         r = -1;
     } else {
         memcpy(buf, s, n + 1);
@@ -292,6 +312,100 @@ APIV(msvcrt, int, _snwprintf, (WCHAR *buf, size_t cap, const WCHAR *fmt, ...))
     int r = __aw_msvcrt__vsnwprintf(buf, cap, fmt, (char *)ap);
     __builtin_ms_va_end(ap);
     return r;
+}
+
+/* ---- secure printf variants ---------------------------------------------------- */
+
+/* The secure variants reject %n (the CRT's default is that %n is not allowed). */
+static int has_count_spec(const char *f)
+{
+    for (; *f; f++) {
+        if (*f != '%')
+            continue;
+        f++;
+        if (*f == '%')
+            continue;
+        while (*f && *f != 'n' && strchr("-+ #0123456789.*hlLqjzItw", *f))
+            f++;
+        if (*f == 'n')
+            return 1;
+        if (!*f)
+            break;
+    }
+    return 0;
+}
+
+/* __stdio_common_vfprintf_s(options, stream, format, locale, arglist): a NULL stream or format, or
+ * %n, goes through the invalid-parameter handler and fails with EINVAL. */
+API(msvcrt, int, __stdio_common_vfprintf_s, (uint64_t options, aw_file *f, const char *fmt, void *locale,
+                                             char *ap))
+{
+    (void)locale;
+    FILE *g = gfile(f);
+    if (!g || !fmt || has_count_spec(fmt)) {
+        errno = EINVAL;
+        aw_invalid_parameter_soft();
+        return -1;
+    }
+    size_t n;
+    char *s = aw_format_alloc(fmt, ap, (options & 0x18) != 0, &n);
+    if (!s)
+        return -1;
+    int r = fwrite(s, 1, n, g) == n ? (int)n : -1;
+    free(s);
+    return r;
+}
+
+/* msvcrt.dll flavour of the secure sprintf family: legacy exponents, legacy wide specifiers */
+API(msvcrt, int, vsprintf_s, (char *buf, size_t size, const char *fmt, char *ap))
+{
+    return __aw_msvcrt___stdio_common_vsprintf_s(8, buf, size, fmt, NULL, ap);
+}
+
+APIV(msvcrt, int, sprintf_s, (char *buf, size_t size, const char *fmt, ...))
+{
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    int r = __aw_msvcrt___stdio_common_vsprintf_s(8, buf, size, fmt, NULL, (char *)ap);
+    __builtin_ms_va_end(ap);
+    return r;
+}
+
+APIV(msvcrt, int, swprintf_s, (WCHAR *buf, size_t size, const WCHAR *fmt, ...))
+{
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    int r = __aw_msvcrt___stdio_common_vswprintf_s(LEGACY_WIDE | 8, buf, size, fmt, NULL, (char *)ap);
+    __builtin_ms_va_end(ap);
+    return r;
+}
+
+APIV(msvcrt, int, _snwprintf_s, (WCHAR *buf, size_t size, size_t count, const WCHAR *fmt, ...))
+{
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    int r = __aw_msvcrt___stdio_common_vsnwprintf_s(LEGACY_WIDE | 8, buf, size, count, fmt, NULL, (char *)ap);
+    __builtin_ms_va_end(ap);
+    return r;
+}
+
+/* ---- tmpfile --------------------------------------------------------------------- */
+
+/* A temporary "w+b" stream. The file is unlinked at once, so it disappears when the stream is
+ * closed (or the process ends) whatever way that happens. */
+API(msvcrt, aw_file *, tmpfile, (void))
+{
+    const char *dir = getenv("TMPDIR");
+    char path[512];
+    snprintf(path, sizeof path, "%s/anywin-tmp-XXXXXX", dir && *dir ? dir : "/tmp");
+    int fd = mkstemp(path);
+    if (fd < 0)
+        return NULL;
+    unlink(path);
+    aw_file *f = (aw_file *)__aw_msvcrt__fdopen(fd, "w+b");
+    if (!f)
+        close(fd);
+    return f;
 }
 
 /* ---- console printf (conio) ---------------------------------------------- */

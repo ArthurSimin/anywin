@@ -1,0 +1,10 @@
+/* String table for tests/win32_misc_more_probe.c (LoadStringA / LoadStringW). */
+#include <windows.h>
+STRINGTABLE
+BEGIN
+    1 "Hello"
+    2 "Second entry"
+    4 "Two"
+    17 "Block two"
+    1000 "Far one"
+END

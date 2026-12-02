@@ -105,3 +105,34 @@ runtime/ws2_sock.c
 runtime/gdi_fontres.c
 runtime/usp10.c
 runtime/font_list.c
+runtime/k32_hwinfo.c
+runtime/k32_geo.c
+runtime/k32_str.c
+runtime/k32_console.c
+runtime/k32_dirwatch.c
+runtime/k32_profile.c
+runtime/k32_procmem.c
+runtime/k32_legacy.c
+# msvcp140 (MSVC C++ standard library)
+runtime/msvcp_exc.c
+runtime/msvcp_ios.c
+runtime/msvcp_thread.c
+# Win32 gap closing: CryptoAPI keys, crypt32 messages, winsock addresses, IStream, shell32/shlwapi
+# helpers, user32 hooks / LoadString / layered windows
+runtime/advapi32_crypt.c
+runtime/crypt32_msg.c
+runtime/ws2_addr.c
+runtime/ole32_stream.c
+runtime/shell32_misc.c
+runtime/shlwapi.c
+runtime/user32_hook.c
+runtime/user32_string.c
+runtime/user32_layered.c
+runtime/winmm_volume.c
+# UCRT / msvcrt.dll gap closing (locale, undecorator, C++ support, stdlib extras)
+runtime/ucrt_locale.c
+runtime/ucrt_stdlib.c
+runtime/msvcrt_undname.c
+runtime/msvcrt_cxx.c
+runtime/ntdll_ldr.c
+runtime/ntdll_kusd.c

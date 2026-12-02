@@ -145,11 +145,50 @@ API(kernel32, BOOL, GetNamedPipeHandleStateW,
     return TRUE;
 }
 
-/* I/O completes before ReadFile/WriteFile return, so there is never a request to cancel */
+HANDLE WINAPI __aw_kernel32_CreateFileA(const char *name, DWORD access, DWORD share, void *sa, DWORD disp, DWORD flags,
+                                        HANDLE tmpl);
+BOOL WINAPI __aw_kernel32_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, void *ov);
+BOOL WINAPI __aw_kernel32_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, void *ov);
+BOOL WINAPI __aw_kernel32_CloseHandle(HANDLE h);
+
+/* CallNamedPipe: connect (waiting up to `timeout` ms for the pipe to exist), write the request,
+ * read one reply, disconnect. Pipes are byte streams here, so the reply is whatever the server
+ * has written when the first read returns, up to outsz bytes. */
+API(kernel32, BOOL, CallNamedPipeA,
+    (const char *name, void *in, DWORD insz, void *out, DWORD outsz, DWORD *nread, DWORD timeout))
+{
+    if (!name || !nread || (insz && !in) || (outsz && !out))
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    *nread = 0;
+    const DWORD GENERIC_RW = 0xC0000000u, OPEN_EXISTING = 3;
+    HANDLE h = __aw_kernel32_CreateFileA(name, GENERIC_RW, 0, NULL, OPEN_EXISTING, 0, NULL);
+    /* only a busy pipe is waited for; a missing one fails at once with the CreateFile error */
+    if (h == INVALID_HANDLE_VALUE && timeout && aw_get_last_error() == 231 /* ERROR_PIPE_BUSY */ &&
+        __aw_kernel32_WaitNamedPipeA(name, timeout))
+        h = __aw_kernel32_CreateFileA(name, GENERIC_RW, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return FALSE; /* last error from CreateFile */
+    DWORD done = 0;
+    BOOL ok = TRUE;
+    if (insz)
+        ok = __aw_kernel32_WriteFile(h, in, insz, &done, NULL);
+    if (ok && outsz)
+        ok = __aw_kernel32_ReadFile(h, out, outsz, nread, NULL);
+    DWORD err = ok ? 0 : aw_get_last_error();
+    __aw_kernel32_CloseHandle(h);
+    if (!ok)
+        aw_set_last_error(err);
+    return ok;
+}
+
+/* I/O completes before ReadFile/WriteFile return; the only request that can be pending is an
+ * overlapped ReadDirectoryChangesW */
 API(kernel32, BOOL, CancelIoEx, (HANDLE h, void *ov))
 {
-    (void)ov;
-    if (!aw_handle_object(h))
+    aw_object *o = aw_handle_object(h);
+    if (!o)
         return fail(ERR_INVALID_HANDLE), FALSE;
+    if (aw_dirwatch_cancel(o, ov))
+        return TRUE;
     return fail(ERR_NOT_FOUND), FALSE;
 }

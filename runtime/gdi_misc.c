@@ -484,3 +484,20 @@ API(gdi32, int, UpdateColors, (HDC hdc))
     (void)hdc;
     return 0; /* truecolor device: no colours change */
 }
+
+/* ExtEscape: this device implements no printer-style escape, so the answer is the documented
+ * "escape not implemented" (0) for every code, QUERYESCSUPPORT (8) included: it asks whether the
+ * escape named in the input is supported, and none is.  A bad DC reports ERROR_INVALID_HANDLE. */
+API(gdi32, int, ExtEscape, (HDC hdc, int escape, int in_len, const char *in, int out_len, char *out))
+{
+    (void)escape;
+    (void)in_len;
+    (void)in;
+    (void)out_len;
+    (void)out;
+    if (!gdi_get_dc(hdc)) {
+        aw_set_last_error(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    return 0;
+}

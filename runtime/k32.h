@@ -30,6 +30,8 @@ void aw_file_close(aw_object *o);         /* CloseHandle for H_FILE / H_FIND / H
 void aw_process_close(aw_object *o);      /* CloseHandle for H_PROCESS: frees *aw_obj_ext() */
 int aw_process_poll(aw_object *o);        /* child reaping for waits; nonzero when signaled */
 void aw_find_release(void *state);        /* file.c: frees a FindFirstFile state */
+int aw_dirwatch_cancel(aw_object *o, void *ov); /* k32_dirwatch.c: CancelIo(Ex) of a pending ReadDirectoryChangesW */
+void aw_dirwatch_release(aw_object *o);   /* k32_dirwatch.c: stops ReadDirectoryChangesW state of a closing handle */
 int aw_apc_run(DWORD tid);                /* run queued APCs; none can be queued in Stage 1 */
 
 /* ---- kernel32.c services --------------------------------------------- */

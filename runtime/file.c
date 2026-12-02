@@ -622,6 +622,8 @@ API(kernel32, BOOL, MoveFileExW, (const WCHAR *from, const WCHAR *to, DWORD flag
     struct stat st;
     if (!uf || !ut) {
         aw_set_last_error(ERR_INVALID_PARAMETER);
+    } else if (lstat(uf, &st) != 0) {
+        fail_errno(); /* a missing source is reported before an existing destination */
     } else if (!(flags & MOVEFILE_REPLACE_EXISTING) && lstat(ut, &st) == 0) {
         aw_set_last_error(ERR_ALREADY_EXISTS);
     } else if (rename(uf, ut) == 0) {
@@ -781,7 +783,13 @@ API(kernel32, HANDLE, CreateFileMappingA, (HANDLE file, void *sa, DWORD protect,
     return h;
 }
 
-API(kernel32, void *, MapViewOfFile, (HANDLE h, DWORD access, DWORD off_hi, DWORD off_lo, SIZE_T bytes))
+#define ERR_INVALID_ADDRESS 487
+#define ERR_MAPPED_ALIGNMENT 1132
+
+/* MapViewOfFile and MapViewOfFileEx: with a base address the view goes exactly there or the call
+ * fails (ERROR_INVALID_ADDRESS when the range is taken); the address and the file offset must be
+ * 64 KiB aligned (the allocation granularity). */
+static void *map_view(HANDLE h, DWORD access, DWORD off_hi, DWORD off_lo, SIZE_T bytes, void *want)
 {
     aw_object *o = aw_handle_get(h, H_MAPPING);
     if (!o)
@@ -800,9 +808,15 @@ API(kernel32, void *, MapViewOfFile, (HANDLE h, DWORD access, DWORD off_hi, DWOR
     int prot = PROT_READ | ((access & FILE_MAP_WRITE) ? PROT_WRITE : 0);
     /* FILE_MAP_COPY (1) alone is copy-on-write; FILE_MAP_ALL_ACCESS contains that bit but also WRITE */
     int flags = ((access & 0x7) == FILE_MAP_COPY) ? MAP_PRIVATE : MAP_SHARED;
-    void *p = mmap(NULL, len + delta, prot, flags, aw_obj_fd(o), (off_t)base);
+    if (want && (((uintptr_t)want & 0xFFFF) || (off & 0xFFFF)))
+        return fail(ERR_MAPPED_ALIGNMENT), NULL;
+    void *p = mmap(want, len + delta, prot, flags | (want ? MAP_FIXED_NOREPLACE : 0), aw_obj_fd(o), (off_t)base);
     if (p == MAP_FAILED)
-        return fail_errno(), NULL;
+        return fail(want && errno == EEXIST ? ERR_INVALID_ADDRESS : aw_errno_to_win(errno)), NULL;
+    if (want && p != want) { /* a kernel without MAP_FIXED_NOREPLACE treats the address as a hint */
+        munmap(p, len + delta);
+        return fail(ERR_INVALID_ADDRESS), NULL;
+    }
     pthread_mutex_lock(&views_lock);
     for (int i = 0; i < MAX_VIEWS; i++)
         if (!views[i].addr) {
@@ -813,6 +827,16 @@ API(kernel32, void *, MapViewOfFile, (HANDLE h, DWORD access, DWORD off_hi, DWOR
     pthread_mutex_unlock(&views_lock);
     aw_set_last_error(0);
     return (char *)p + delta;
+}
+
+API(kernel32, void *, MapViewOfFile, (HANDLE h, DWORD access, DWORD off_hi, DWORD off_lo, SIZE_T bytes))
+{
+    return map_view(h, access, off_hi, off_lo, bytes, NULL);
+}
+
+API(kernel32, void *, MapViewOfFileEx, (HANDLE h, DWORD access, DWORD off_hi, DWORD off_lo, SIZE_T bytes, void *base))
+{
+    return map_view(h, access, off_hi, off_lo, bytes, base);
 }
 
 API(kernel32, BOOL, UnmapViewOfFile, (void *addr))
