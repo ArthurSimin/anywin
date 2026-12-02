@@ -602,6 +602,82 @@ static int vk_of(uint32_t ks, int *ext) {
     }
 }
 
+/* PC set-1 scancode (0x100 = extended, the E0 prefix) of an X keycode.  X servers on Linux (Xorg with
+ * evdev/libinput, Xwayland, Xvfb) use keycode = evdev code + 8; evdev codes 1..88 are the set-1 codes
+ * of the main block, the rest (arrows, the navigation block, right Ctrl/Alt, ...) need this table. */
+static int scancode_of(unsigned kc) {
+    unsigned ev = kc >= 8 ? kc - 8 : 0;
+    if (ev >= 1 && ev <= 88)
+        return ev == 69 ? 0x145 : (int)ev; /* Num Lock is reported as an extended 0x45 */
+    if (ev >= 183 && ev <= 194)              /* F13..F24 */
+        return ev == 194 ? 0x76 : 0x64 + (int)(ev - 183);
+    switch (ev) {
+    case 89:  return 0x73;  /* KEY_RO (ABNT2 "/?", JIS "\\_") */
+    case 92:  return 0x79;  /* henkan */
+    case 93:  return 0x70;  /* katakana/hiragana */
+    case 94:  return 0x7B;  /* muhenkan */
+    case 96:  return 0x11C; /* keypad Enter */
+    case 97:  return 0x11D; /* right Ctrl */
+    case 98:  return 0x135; /* keypad / */
+    case 99:  return 0x137; /* Print Screen */
+    case 100: return 0x138; /* right Alt / AltGr */
+    case 102: return 0x147; /* Home */
+    case 103: return 0x148; /* Up */
+    case 104: return 0x149; /* Page Up */
+    case 105: return 0x14B; /* Left */
+    case 106: return 0x14D; /* Right */
+    case 107: return 0x14F; /* End */
+    case 108: return 0x150; /* Down */
+    case 109: return 0x151; /* Page Down */
+    case 110: return 0x152; /* Insert */
+    case 111: return 0x153; /* Delete */
+    case 113: return 0x120; /* mute */
+    case 114: return 0x12E; /* volume down */
+    case 115: return 0x130; /* volume up */
+    case 116: return 0x15E; /* power */
+    case 117: return 0x59;  /* keypad = */
+    case 119: return 0x45;  /* Pause (WM_KEYDOWN reports 0x45 without the extended bit) */
+    case 121: return 0x7E;  /* keypad , (ABNT2 keypad ".") */
+    case 122: return 0x72;  /* hangeul */
+    case 123: return 0x71;  /* hanja */
+    case 124: return 0x7D;  /* yen */
+    case 125: return 0x15B; /* left Windows */
+    case 126: return 0x15C; /* right Windows */
+    case 127: return 0x15D; /* menu (Apps) */
+    case 128: return 0x168; /* browser stop */
+    case 140: return 0x121; /* calculator */
+    case 142: return 0x15F; /* sleep */
+    case 143: return 0x163; /* wake */
+    case 155: return 0x16C; /* mail */
+    case 156: return 0x166; /* favorites */
+    case 157: return 0x16B; /* my computer */
+    case 158: return 0x16A; /* browser back */
+    case 159: return 0x169; /* browser forward */
+    case 163: return 0x119; /* next track */
+    case 164: return 0x122; /* play/pause */
+    case 165: return 0x110; /* previous track */
+    case 166: return 0x124; /* stop */
+    case 172: return 0x132; /* browser home */
+    case 173: return 0x167; /* browser refresh */
+    case 217: return 0x165; /* browser search */
+    case 226: return 0x16D; /* media select */
+    default:  return 0;
+    }
+}
+
+/* Virtual key by position for keys whose keysym has no VK of its own (non-ASCII characters and dead
+ * keys of a national layout, e.g. "ç" and the dead acute on ABNT2): the VK_OEM_* a Windows layout
+ * gives the key at that position. */
+static int oem_vk_of(int sc) {
+    switch (sc) {
+    case 0x0C: return 0xBD; case 0x0D: return 0xBB; case 0x1A: return 0xDB; case 0x1B: return 0xDD;
+    case 0x27: return 0xBA; case 0x28: return 0xDE; case 0x29: return 0xC0; case 0x2B: return 0xDC;
+    case 0x33: return 0xBC; case 0x34: return 0xBE; case 0x35: return 0xBF; case 0x56: return 0xE2;
+    case 0x73: return 0xC1; case 0x7E: return 0xC2;
+    default:   return 0;
+    }
+}
+
 /* Keysym whose level (shift / AltGr / caps lock) gives the character for a key. */
 static uint32_t text_keysym(unsigned kc, unsigned st) {
     int shift = (st & 0x01) != 0, lock = (st & 0x02) != 0;
@@ -726,7 +802,14 @@ static void key_event(const uint8_t *p, int press) {
     e.mods = mods_of(st);
     int ext = 0;
     e.vk = vk_of(keysym_at(kc, 0), &ext);
-    e.scancode = (int)(kc >= 8 ? kc - 8 : 0) | (ext ? 0x100 : 0);
+    e.scancode = scancode_of(kc);
+    if ((e.mods & AW_MOD_NUMLOCK) && !(st & 0x01)) { /* Num Lock on: the keypad gives digits, not arrows */
+        uint32_t ks1 = keysym_at(kc, 1);
+        if ((ks1 >= 0xffb0 && ks1 <= 0xffb9) || ks1 == 0xffae || ks1 == 0xffac)
+            e.vk = ks1 == 0xffac ? 0x6C : vk_of(ks1, &ext);
+    }
+    if (!e.vk)
+        e.vk = oem_vk_of(e.scancode);
     if (press) {
         e.type = PEV_KEYDOWN;
         key_text(text_keysym(kc, st), st, e.text);
@@ -1335,7 +1418,7 @@ uint32_t plat_window_create(int x, int y, int w, int h, int kind, uint32_t owner
         uint32_t o = owner;
         prop_write(id, A(A_WM_TRANSIENT_FOR), A(A_WINDOW), 32, &o, 1);
     }
-    uint32_t hints[9] = {3, 0, 1, 0, 0, 0, 0, 0, 0}; /* InputHint|StateHint, input, NormalState */
+    uint32_t hints[9] = {3, 1, 1, 0, 0, 0, 0, 0, 0}; /* flags InputHint|StateHint; input True; NormalState */
     prop_write(id, A(A_WM_HINTS), A(A_WM_HINTS), 32, hints, 9);
     write_size_hints(id, x, y, w, h, 1);
     return id;
@@ -2027,6 +2110,9 @@ static uint32_t x_bitmap(const uint8_t *bits, int w, int h) {
     rq_begin(OP_CreateGC, 0);
     w32(gc);
     w32(pm);
+    w32(0x4 | 0x8); /* GCForeground | GCBackground: XYBitmap draws 1 bits in the foreground, and the
+                       default GC has foreground 0 / background 1, which would invert the bitmap */
+    w32(1);
     w32(0);
     rq_end();
     rq_begin(OP_PutImage, 0); /* XYBitmap */
