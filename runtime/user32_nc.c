@@ -152,6 +152,7 @@ void aw_nc_paint(aw_win *w)
         r = (RECT){o.right - 1, o.top, o.right, o.bottom}; fill_in_region(s, &vis, &r, lt);
         r = (RECT){in.left, in.bottom - 1, in.right, in.bottom}; fill_in_region(s, &vis, &r, lt2);
         r = (RECT){in.right - 1, in.top, in.right, in.bottom}; fill_in_region(s, &vis, &r, lt2);
+        rgn_free(&vis);
         return;
     }
     if (w->style & WS_BORDER) {

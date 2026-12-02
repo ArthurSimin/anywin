@@ -109,9 +109,12 @@ void aw_win_free(aw_win *w)
 /* PLAT_WIN_* kind of a top-level window (gui.h rules). */
 int aw_window_kind(const aw_win *w)
 {
-    if ((w->style & WS_POPUP) && !(w->style & WS_CAPTION))
+    /* WS_CAPTION is WS_BORDER | WS_DLGFRAME: a popup with only one of them (a combo's drop list is
+     * WS_POPUP | WS_BORDER) has no title bar and is not managed */
+    int caption = (w->style & WS_CAPTION) == WS_CAPTION;
+    if ((w->style & WS_POPUP) && !caption)
         return PLAT_WIN_POPUP;
-    if (w->owner && (w->style & WS_POPUP) && (w->style & WS_CAPTION))
+    if (w->owner && (w->style & WS_POPUP) && caption)
         return PLAT_WIN_DIALOG;
     return PLAT_WIN_NORMAL;
 }

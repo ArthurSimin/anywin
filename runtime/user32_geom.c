@@ -606,7 +606,7 @@ API(user32, HWND, WindowFromPoint, (POINT pt))
  * X window manager draws the frame outside the X window); everything else gets its border. */
 void aw_style_insets(DWORD style, DWORD exstyle, int menu_h, int *l, int *t, int *r, int *b)
 {
-    int managed_top = !(style & WS_CHILD) && (!(style & WS_POPUP) || (style & WS_CAPTION));
+    int managed_top = !(style & WS_CHILD) && (!(style & WS_POPUP) || (style & WS_CAPTION) == WS_CAPTION);
     int bw = 0;
     if (!managed_top) {
         if (exstyle & WS_EX_CLIENTEDGE) bw = 2;

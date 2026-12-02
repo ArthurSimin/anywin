@@ -937,8 +937,17 @@ static LRESULT ed_msg(HWND hwnd, edit_t *e, UINT msg, WPARAM wp, LPARAM lp, int 
     }
     case WM_ERASEBKGND:
         return 1;
-    case WM_GETDLGCODE:
-        return DLGC_HASSETSEL | DLGC_WANTCHARS;
+    case WM_GETDLGCODE: {
+        LRESULT r = DLGC_HASSETSEL | DLGC_WANTCHARS | DLGC_WANTARROWS;
+        const MSG *m = (const MSG *)(uintptr_t)lp;
+        /* the edit of a combo whose list is open keeps Enter / Esc (they close the list) */
+        if (e->combo_child && m && m->message == WM_KEYDOWN && (m->wParam == VK_RETURN || m->wParam == VK_ESCAPE)) {
+            HWND p = __aw_user32_GetParent(hwnd);
+            if (p && __aw_user32_SendMessageW(p, CB_GETDROPPEDSTATE, 0, 0))
+                r |= DLGC_WANTMESSAGE;
+        }
+        return r;
+    }
     case WM_SETFOCUS:
         ed_set_focus(hwnd, e);
         return 0;
@@ -947,6 +956,15 @@ static LRESULT ed_msg(HWND hwnd, edit_t *e, UINT msg, WPARAM wp, LPARAM lp, int 
         return 0;
     case WM_KEYDOWN:
         return ed_keydown(hwnd, e, wp, lp);
+    case WM_SYSKEYDOWN:
+        /* Alt+Up / Alt+Down open and close the drop list of the combo that owns this edit */
+        if (e->combo_child && (wp == VK_UP || wp == VK_DOWN)) {
+            HWND p = __aw_user32_GetParent(hwnd);
+            if (p)
+                __aw_user32_SendMessageW(p, WM_SYSKEYDOWN, wp, lp);
+            return 0;
+        }
+        break;
     case WM_CHAR:
         if (wp >= 0x20 && wp != 0x7F) {
             WCHAR c = (WCHAR)wp;
