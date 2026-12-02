@@ -899,6 +899,9 @@ static int is_dlg_message(HWND dlg, MSG *m)
     case AW_WM_SYSKEYDOWN: {
         UINT vk = (UINT)m->wParam;
         LRESULT dlgc = __aw_user32_SendMessageW(m->hwnd, AW_WM_GETDLGCODE, vk, (LPARAM)m);
+        /* the control wants this very key (an open combo list takes Enter / Esc): no dialog handling */
+        if (dlgc & DLGC_WANTMESSAGE)
+            return 0;
         if (vk == VK_TAB) {
             if (dlgc & DLGC_WANTTAB)
                 return 0;
@@ -909,8 +912,6 @@ static int is_dlg_message(HWND dlg, MSG *m)
             return 1;
         }
         if (vk == VK_RETURN) {
-            if (dlgc & DLGC_WANTMESSAGE)
-                return 0;
             if (is_button_class(m->hwnd) && (__aw_user32_GetWindowLongW(m->hwnd, -16) & AW_BS_TYPEMASK) <= 1) {
                 __aw_user32_SendMessageW(m->hwnd, AW_BM_CLICK, 0, 0);
                 return 1;
@@ -1067,6 +1068,8 @@ API(user32, UINT, IsDlgButtonChecked, (HWND dlg, int id))
     return (UINT)__aw_user32_SendMessageW(c, AW_BM_GETCHECK, 0, 0);
 }
 
+/* only the check marks change, as on Windows: the focus stays where it is (PuTTY checks its "Other"
+ * protocol radio while the user is choosing in the protocol combo) */
 API(user32, BOOL, CheckRadioButton, (HWND dlg, int first, int last, int check))
 {
     HWND target = NULL;
@@ -1078,8 +1081,6 @@ API(user32, BOOL, CheckRadioButton, (HWND dlg, int first, int last, int check))
         if (id == check)
             target = c;
     }
-    if (target)
-        __aw_user32_SetFocus(target);
     return target != NULL;
 }
 

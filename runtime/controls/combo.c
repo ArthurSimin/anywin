@@ -29,6 +29,9 @@
 #define CB_GETCUEBANNER 0x1704
 #endif
 #define CB_EM_GETCUEBANNER 0x1502
+#define CB_WM_NCLBUTTONDOWN 0x00A1
+#define CB_WHEEL_LINES 3
+#define CB_SB_W 17 /* SM_CXVSCROLL */
 
 /* same layout as CREATESTRUCTW (x64) */
 typedef struct {
@@ -69,11 +72,13 @@ typedef struct {
     int ext_ui, hext;
     int focused;
     int suppress;      /* >0 while the combo itself changes the edit text */
+    int face_hot, tracking; /* the pointer is over the closed face (WM_MOUSELEAVE tracking armed) */
 } cb_t;
 
 typedef struct {
     HWND owner;
     int armed;         /* a button press reached the list: a release outside it cancels */
+    int scrolling;     /* the scroll bar is tracking: its capture changes do not close the list */
 } lb_t;
 
 static const WCHAR cb_cls_lbox[] = {'C', 'o', 'm', 'b', 'o', 'L', 'B', 'o', 'x', 0};
@@ -125,39 +130,90 @@ static void cb_layout(HWND hwnd, cb_t *c)
     __aw_user32_MoveWindow(c->edit, 1, 1, w, closed - 2 > 0 ? closed - 2 : 0, TRUE);
 }
 
-/* the drop list rectangle in screen coordinates and its visible row count */
+/* the widest item text in the combo's font plus the row padding (owner-draw items: 0, unknown) */
+static int cb_text_w(HWND hwnd, const cb_t *c)
+{
+    HDC hdc;
+    HFONT old;
+    int i, w = 0;
+    if (c->style & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE))
+        return 0;
+    hdc = __aw_user32_GetDC(hwnd);
+    if (!hdc)
+        return 0;
+    old = (HFONT)__aw_gdi32_SelectObject(hdc, ctl_font(hwnd));
+    for (i = 0; i < c->count; i++) {
+        SIZE sz;
+        if (__aw_gdi32_GetTextExtentPoint32W(hdc, c->items[i].text, ctl_wlen(c->items[i].text), &sz) && sz.cx > w)
+            w = sz.cx;
+    }
+    __aw_gdi32_SelectObject(hdc, old);
+    __aw_user32_ReleaseDC(hwnd, hdc);
+    return w > 0 ? w + 8 : 0; /* 2 px text inset each side, 1 px border each side, slack */
+}
+
+/* the drop list rectangle in screen coordinates and its visible row count.
+ * As comctl32 v6 (every manifested app, PuTTY included): the list shows up to CB_SETMINVISIBLE rows
+ * (default 30) whatever height the dialog template asked for; only CBS_NOINTEGRALHEIGHT keeps the
+ * requested height. A list that would leave the screen opens above the combo, or is shortened. */
 static void cb_geom(HWND hwnd, const cb_t *c, RECT *scr, int *rows_out)
 {
     RECT cr;
     POINT org;
-    int closed = cb_closed_h(hwnd), ih = cb_itemh(hwnd, c), cw, rows, lh, lw, sh;
+    int closed = cb_closed_h(hwnd), ih = cb_itemh(hwnd, c), cw, rows, lh, lw, sh, sw, below, above;
 
     __aw_user32_GetClientRect(hwnd, &cr);
     cw = cr.right - cr.left;
-    rows = c->count < c->min_visible ? c->count : c->min_visible;
-    if (c->drop_h > closed) { /* the requested height is the dropped height */
-        int fit = (c->drop_h - closed) / ih;
-        if (fit >= 1)
-            rows = c->count < fit ? c->count : fit;
+    if ((c->style & CBS_NOINTEGRALHEIGHT) && c->drop_h > closed) {
+        lh = c->drop_h - closed;
+        rows = (lh - 2) / ih;
+        if (rows < 1)
+            rows = 1;
+    } else {
+        rows = c->count < c->min_visible ? c->count : c->min_visible;
+        if (rows < 1)
+            rows = 1;
+        lh = rows * ih + 2;
     }
-    if (rows < 1)
-        rows = 1;
-    lh = rows * ih + 2;
     lw = cw;
     if (c->drop_w > lw)
         lw = c->drop_w;
+    /* our fonts are wider than the Windows UI font the dialog was laid out for: the list grows to show
+     * its longest item rather than cut it */
+    {
+        int tw = cb_text_w(hwnd, c) + (c->count > rows ? CB_SB_W : 0);
+        if (tw > lw)
+            lw = tw;
+    }
     org.x = 0;
     org.y = 0;
     __aw_user32_ClientToScreen(hwnd, &org);
     scr->left = org.x;
     scr->top = org.y + closed;
+    sh = __aw_user32_GetSystemMetrics(CB_SM_CYSCREEN);
+    sw = __aw_user32_GetSystemMetrics(CB_SM_CXSCREEN);
+    if (sh > 0 && scr->top + lh > sh) {
+        below = sh - scr->top;
+        above = org.y;
+        if (above > below) {
+            if (lh > above) { /* shorten to whole rows */
+                rows = (above - 2) / ih;
+                if (rows < 1)
+                    rows = 1;
+                lh = rows * ih + 2;
+            }
+            scr->top = org.y - lh;
+        } else if (below > ih + 2) {
+            rows = (below - 2) / ih;
+            lh = rows * ih + 2;
+        }
+    }
+    if (sw > 0 && scr->left + lw > sw)
+        scr->left = sw - lw;
+    if (scr->left < 0)
+        scr->left = 0;
     scr->right = scr->left + lw;
     scr->bottom = scr->top + lh;
-    sh = __aw_user32_GetSystemMetrics(CB_SM_CYSCREEN);
-    if (sh > 0 && scr->bottom > sh && org.y - lh >= 0) {
-        scr->top = org.y - lh;
-        scr->bottom = org.y;
-    }
     if (rows_out)
         *rows_out = rows;
 }
@@ -180,10 +236,43 @@ static void cb_show_hot(cb_t *c)
         c->top = 0;
 }
 
+/* the drop list's scroll bar follows the first visible row; it only shows when rows are hidden */
+static void cb_sync_scroll(cb_t *c)
+{
+    SCROLLINFO si;
+    if (!c->list)
+        return;
+    memset(&si, 0, sizeof si);
+    si.cbSize = sizeof si;
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    si.nMin = 0;
+    si.nMax = c->count > 0 ? c->count - 1 : 0;
+    si.nPage = (UINT)(c->rows > 0 ? c->rows : 1);
+    si.nPos = c->top;
+    __aw_user32_SetScrollInfo(c->list, SB_VERT, &si, TRUE);
+}
+
 static void cb_inval_list(cb_t *c)
 {
-    if (c->list)
+    if (c->list) {
+        cb_sync_scroll(c);
         __aw_user32_InvalidateRect(c->list, NULL, FALSE);
+    }
+}
+
+static void cb_set_top(cb_t *c, int top)
+{
+    int max_top = c->count - c->rows;
+    if (max_top < 0)
+        max_top = 0;
+    if (top > max_top)
+        top = max_top;
+    if (top < 0)
+        top = 0;
+    if (top != c->top) {
+        c->top = top;
+        cb_inval_list(c);
+    }
 }
 
 /* ------------------------------------------------------------------ items */
@@ -362,6 +451,8 @@ static void cb_open(HWND hwnd, cb_t *c)
     c->rows = rows;
     c->hot = c->cursel >= 0 ? c->cursel : (c->count > 0 ? 0 : -1);
     cb_show_hot(c);
+    __aw_user32_ShowScrollBar(lb, SB_VERT, c->count > rows);
+    cb_sync_scroll(c);
     __aw_user32_ShowWindow(lb, SW_SHOWNA);
     __aw_user32_SetCapture(lb);
     __aw_user32_InvalidateRect(hwnd, NULL, FALSE);
@@ -375,6 +466,10 @@ static void cb_close(HWND hwnd, cb_t *c, int commit)
     if (!c->dropped)
         return;
     c->dropped = 0;
+    /* the pointer may have left the face while the list held the capture */
+    c->face_hot = 0;
+    c->tracking = 0;
+    __aw_user32_InvalidateRect(hwnd, NULL, FALSE);
     lb = c->list;
     c->list = NULL;
     if (lb) {
@@ -398,53 +493,60 @@ static void cb_close(HWND hwnd, cb_t *c, int commit)
 
 /* ------------------------------------------------------------------ painting */
 
+/* the Windows 10 drop-down chevron: a 7x4 "v", two pixels thick */
 static void cb_draw_arrow(HDC hdc, const RECT *a, int enabled)
 {
-    int cx = (a->left + a->right) / 2, cy = (a->top + a->bottom) / 2, i;
-    HBRUSH br = __aw_gdi32_CreateSolidBrush(enabled ? RGB(0x00, 0x00, 0x00) : aw_syscolor(COLOR_GRAYTEXT));
+    int cx = (a->left + a->right) / 2, cy = (a->top + a->bottom) / 2 - 1, i;
+    HBRUSH br = __aw_gdi32_CreateSolidBrush(enabled ? RGB(0x60, 0x60, 0x60) : RGB(0xBF, 0xBF, 0xBF));
     if (!br)
         return;
     for (i = 0; i < 4; i++) {
         RECT r;
-        r.left = cx - (3 - i);
-        r.right = cx + (3 - i) + 1;
-        r.top = cy - 2 + i;
-        r.bottom = r.top + 1;
+        r.top = cy - 1 + i;
+        r.bottom = r.top + 2;
+        r.left = cx - 3 + i;
+        r.right = r.left + 1;
+        __aw_user32_FillRect(hdc, &r, br);
+        r.left = cx + 3 - i;
+        r.right = r.left + 1;
         __aw_user32_FillRect(hdc, &r, br);
     }
     __aw_gdi32_DeleteObject(br);
 }
 
+/* CBS_DROPDOWNLIST: the selected text; with the focus (list closed) it sits on the highlight, inset
+ * from the frame as on Windows */
 static void cb_draw_text(HWND hwnd, cb_t *c, HDC hdc, const RECT *box, int enabled)
 {
-    RECT tr;
+    RECT tr, hl;
     HFONT old;
     TEXTMETRICW tm;
     int th = 12;
     COLORREF tc;
 
-    tr.left = box->left + 3;
-    tr.right = box->right - CB_ARROW_W - 2;
-    tr.top = box->top + 1;
-    tr.bottom = box->bottom - 1;
-    if (tr.right <= tr.left)
+    hl.left = box->left + 3;
+    hl.right = box->right - CB_ARROW_W - 1;
+    hl.top = box->top + 3;
+    hl.bottom = box->bottom - 3;
+    if (hl.right <= hl.left)
         return;
+    tr = hl;
+    tr.left += 2;
     old = (HFONT)__aw_gdi32_SelectObject(hdc, ctl_font(hwnd));
     if (__aw_gdi32_GetTextMetricsW(hdc, &tm) && tm.tmHeight > 0)
         th = tm.tmHeight;
+    tc = enabled ? aw_syscolor(COLOR_WINDOWTEXT) : aw_syscolor(COLOR_GRAYTEXT);
+    if (c->focused && !c->dropped && enabled) {
+        __aw_user32_FillRect(hdc, &hl, __aw_user32_GetSysColorBrush(COLOR_HIGHLIGHT));
+        tc = aw_syscolor(COLOR_HIGHLIGHTTEXT);
+    }
     if (c->cursel >= 0 && c->cursel < c->count) {
         const WCHAR *t = c->items[c->cursel].text;
         int n = ctl_wlen(t);
-        tc = (COLORREF)__aw_gdi32_GetTextColor(hdc);
-        if (!enabled)
-            tc = aw_syscolor(COLOR_GRAYTEXT);
         __aw_gdi32_SetBkMode(hdc, 1);
-        if (c->focused) {
-            __aw_user32_FillRect(hdc, &tr, __aw_user32_GetSysColorBrush(COLOR_HIGHLIGHT));
-            tc = aw_syscolor(COLOR_HIGHLIGHTTEXT);
-        }
         __aw_gdi32_SetTextColor(hdc, tc);
-        __aw_gdi32_ExtTextOutW(hdc, tr.left, tr.top + (tr.bottom - tr.top - th) / 2, ETO_CLIPPED, &tr, t, n, NULL);
+        __aw_gdi32_ExtTextOutW(hdc, tr.left, box->top + (box->bottom - box->top - th) / 2, ETO_CLIPPED, &tr, t, n,
+                               NULL);
     }
     __aw_gdi32_SelectObject(hdc, old);
 }
@@ -464,15 +566,48 @@ static void cb_paint(HWND hwnd, cb_t *c)
     box = rc;
     if (box.bottom > closed)
         box.bottom = closed;
-    ctl_fill(hdc, &box, bg ? bg : __aw_user32_GetSysColorBrush(COLOR_WINDOW));
-    if (c->kind == CBS_DROPDOWNLIST)
-        cb_draw_text(hwnd, c, hdc, &box, enabled);
-    ctl_frame(hdc, &box, c->focused ? RGB(0x00, 0x78, 0xD7) : RGB(0xAD, 0xAD, 0xAD));
     arrow.left = box.right - CB_ARROW_W;
     arrow.right = box.right - 1;
     arrow.top = box.top + 1;
     arrow.bottom = box.bottom - 1;
-    ctl_fill(hdc, &arrow, __aw_user32_GetSysColorBrush(COLOR_BTNFACE));
+    if (c->kind == CBS_DROPDOWNLIST) {
+        /* a button-like face (Windows 10 theme): grey, light blue under the pointer, darker while open */
+        COLORREF fill = RGB(0xE1, 0xE1, 0xE1), border = RGB(0xAD, 0xAD, 0xAD);
+        HBRUSH fb;
+        if (!enabled) {
+            fill = RGB(0xCC, 0xCC, 0xCC);
+            border = RGB(0xBF, 0xBF, 0xBF);
+        } else if (c->dropped) {
+            fill = RGB(0xCC, 0xE4, 0xF7);
+            border = RGB(0x00, 0x54, 0x99);
+        } else if (c->face_hot) {
+            fill = RGB(0xE5, 0xF1, 0xFB);
+            border = RGB(0x00, 0x78, 0xD7);
+        } else if (c->focused) {
+            border = RGB(0x00, 0x78, 0xD7);
+        }
+        fb = __aw_gdi32_CreateSolidBrush(fill);
+        if (fb) {
+            __aw_user32_FillRect(hdc, &box, fb);
+            __aw_gdi32_DeleteObject(fb);
+        }
+        cb_draw_text(hwnd, c, hdc, &box, enabled);
+        ctl_frame(hdc, &box, border);
+    } else {
+        /* an edit field with a flat button for the arrow */
+        COLORREF border = !enabled ? RGB(0xCC, 0xCC, 0xCC)
+                          : (c->focused || c->dropped) ? RGB(0x00, 0x78, 0xD7)
+                          : c->face_hot ? RGB(0x17, 0x17, 0x17) : RGB(0x7A, 0x7A, 0x7A);
+        ctl_fill(hdc, &box, bg ? bg : __aw_user32_GetSysColorBrush(COLOR_WINDOW));
+        if (enabled && (c->dropped || c->face_hot)) {
+            HBRUSH ab = __aw_gdi32_CreateSolidBrush(c->dropped ? RGB(0xCC, 0xE4, 0xF7) : RGB(0xE5, 0xF1, 0xFB));
+            if (ab) {
+                __aw_user32_FillRect(hdc, &arrow, ab);
+                __aw_gdi32_DeleteObject(ab);
+            }
+        }
+        ctl_frame(hdc, &box, border);
+    }
     cb_draw_arrow(hdc, &arrow, enabled);
     ctl_end(hwnd, &ps);
 }
@@ -659,6 +794,8 @@ static LRESULT cb_cb_msg(HWND hwnd, cb_t *c, UINT msg, WPARAM wp, LPARAM lp, int
         return c->drop_w > 0 ? c->drop_w : cr.right - cr.left;
     }
     case CB_SETMINVISIBLE:
+        if (idx <= 0)
+            return 0;
         c->min_visible = idx;
         return 1;
     case CB_GETMINVISIBLE:
@@ -737,7 +874,7 @@ static LRESULT cb_cb_msg(HWND hwnd, cb_t *c, UINT msg, WPARAM wp, LPARAM lp, int
         ci->stateButton = 0;
         ci->hwndCombo = hwnd;
         ci->hwndItem = c->edit;
-        ci->hwndList = c->list;
+        ci->hwndList = c->popup; /* the list window exists while closed too, as on Windows */
         return 1;
     }
     default:
@@ -783,10 +920,36 @@ static LRESULT cb_msg(HWND hwnd, cb_t *c, UINT msg, WPARAM wp, LPARAM lp, int *h
             __aw_user32_EnableWindow(c->edit, wp != 0);
         __aw_user32_InvalidateRect(hwnd, NULL, TRUE);
         return 0;
-    case WM_GETDLGCODE:
-        return c->kind == CBS_DROPDOWNLIST ? (DLGC_WANTARROWS | DLGC_WANTCHARS) : 0;
+    case WM_GETDLGCODE: {
+        /* as Windows: arrows and characters always; Enter / Esc too while the list is open, so the
+         * dialog does not take them as its default button / Cancel */
+        LRESULT r = DLGC_WANTARROWS | DLGC_WANTCHARS;
+        const MSG *m = (const MSG *)(uintptr_t)lp;
+        if (m && m->message == WM_KEYDOWN && (m->wParam == VK_RETURN || m->wParam == VK_ESCAPE) && c->dropped)
+            r |= DLGC_WANTMESSAGE;
+        return r;
+    }
     case WM_LBUTTONDOWN:
         cb_mouse_down(hwnd, c, lp);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (!c->face_hot) {
+            c->face_hot = 1;
+            __aw_user32_InvalidateRect(hwnd, NULL, FALSE);
+        }
+        if (!c->tracking) {
+            TRACKMOUSEEVENT tme;
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TM_LEAVE;
+            tme.hwndTrack = hwnd;
+            tme.dwHoverTime = 0;
+            c->tracking = __aw_user32_TrackMouseEvent(&tme) ? 1 : 0;
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        c->face_hot = 0;
+        c->tracking = 0;
+        __aw_user32_InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     case WM_LBUTTONDBLCLK:
         closed = cb_closed_h(hwnd);
@@ -795,6 +958,21 @@ static LRESULT cb_msg(HWND hwnd, cb_t *c, UINT msg, WPARAM wp, LPARAM lp, int *h
         return 0;
     case WM_KEYDOWN:
         return cb_keydown(hwnd, c, wp);
+    case WM_SYSKEYDOWN:
+        /* Alt+Down / Alt+Up toggle the list; other Alt keys go on (dialog mnemonics, menus) */
+        if (wp == VK_DOWN || wp == VK_UP)
+            return cb_keydown(hwnd, c, wp);
+        break;
+    case WM_MOUSEWHEEL: {
+        int notches = (short)HIWORD(wp) / 120;
+        if (notches == 0)
+            return 0;
+        if (c->dropped)
+            cb_set_top(c, c->top - notches * CB_WHEEL_LINES);
+        else if (c->focused || __aw_user32_GetFocus() == hwnd)
+            cb_key_move(hwnd, c, -notches);
+        return 0;
+    }
     case WM_CHAR:
         if (c->kind == CBS_DROPDOWNLIST && wp >= 0x20) {
             WCHAR pre[2];
@@ -976,6 +1154,13 @@ LRESULT WINAPI aw_combo_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return __aw_user32_DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+API(user32, BOOL, GetComboBoxInfo, (HWND hwnd, COMBOBOXINFO *ci))
+{
+    if (!ci || !ctl_get(hwnd))
+        return FALSE;
+    return __aw_user32_SendMessageW(hwnd, CB_GETCOMBOBOXINFO, 0, (LPARAM)ci) != 0;
+}
+
 /* ------------------------------------------------------------------ ComboLBox (drop list) */
 
 static int lb_row(const lb_t *l, const cb_t *c, int y)
@@ -1135,11 +1320,50 @@ LRESULT WINAPI aw_combolbox_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         l->armed = 0;
         return 0;
     }
+    case CB_WM_NCLBUTTONDOWN: {
+        /* a press on the scroll bar: the standard tracking loop takes the capture and gives it up at the
+         * end, which must not close the list; the list then takes the capture back */
+        cb_t *c = ctl_get(l->owner);
+        if (!c || !c->dropped)
+            return 0;
+        l->scrolling = 1;
+        __aw_user32_DefWindowProcW(hwnd, msg, wp, lp);
+        l->scrolling = 0;
+        c = ctl_get(l->owner);
+        if (c && c->dropped && c->list == hwnd && __aw_user32_GetCapture() != hwnd)
+            __aw_user32_SetCapture(hwnd);
+        l->armed = 0;
+        return 0;
+    }
+    case WM_VSCROLL: {
+        cb_t *c = ctl_get(l->owner);
+        int pos;
+        if (!c)
+            return 0;
+        pos = c->top;
+        switch (LOWORD(wp)) {
+        case SB_LINEUP: pos--; break;
+        case SB_LINEDOWN: pos++; break;
+        case SB_PAGEUP: pos -= c->rows; break;
+        case SB_PAGEDOWN: pos += c->rows; break;
+        case SB_TOP: pos = 0; break;
+        case SB_BOTTOM: pos = c->count; break;
+        case SB_THUMBPOSITION:
+        case SB_THUMBTRACK: pos = (int)(short)HIWORD(wp); break;
+        default: return 0;
+        }
+        cb_set_top(c, pos);
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+        return __aw_user32_SendMessageW(l->owner, msg, wp, lp);
     case WM_KEYDOWN:
     case WM_CHAR:
         return __aw_user32_SendMessageW(l->owner, msg, wp, lp);
     case WM_CAPTURECHANGED: {
         cb_t *c = ctl_get(l->owner);
+        if (l->scrolling)
+            return 0;
         if (c && c->dropped && c->list == hwnd)
             cb_close(l->owner, c, 0);
         return 0;
