@@ -24,6 +24,8 @@ extern BOOL WINAPI __aw_kernel32_GlobalUnlock(HGLOBAL h) __attribute__((weak));
 #define AW_ERROR_CLIPBOARD_NOT_OPEN 1418
 #define AW_ERROR_INVALID_PARAMETER 87
 
+unsigned aw_clip_seq = 1; /* GetClipboardSequenceNumber (stk_user.c) */
+
 typedef struct {
     UINT fmt;
     HGLOBAL h;
@@ -172,6 +174,7 @@ API(user32, BOOL, EmptyClipboard, (void))
     }
     items_clear(0);
     clip.owner = clip.open_for;
+    aw_clip_seq++;
     plat_clipboard_set(NULL); /* give up the X selection */
     return TRUE;
 }

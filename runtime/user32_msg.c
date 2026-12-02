@@ -1011,8 +1011,10 @@ LRESULT aw_defwndproc(aw_win *w, UINT msg, WPARAM wp, LPARAM lp, int unicode)
     case WM_MOUSEACTIVATE:
         return 1; /* MA_ACTIVATE */
     case WM_SETCURSOR:
-        if (LOWORD(lp) == NC_HTCLIENT_CODE)
+        if (LOWORD(lp) == NC_HTCLIENT_CODE) {
+            w->cursor_hidden = 0; /* the default handler restores the window's cursor */
             aw_apply_cursor(w);
+        }
         return TRUE;
     case WM_CONTEXTMENU:
     case WM_MOUSEWHEEL:

@@ -147,6 +147,11 @@ static void win_full_path(const char *in, char *out, size_t cap)
         }
         p = e;
     }
+    /* like Windows, a trailing separator survives ("C:\\a\\b\\" stays as is): callers append
+     * file names to the result directly */
+    size_t jl = strlen(joined);
+    if (cl && jl && (joined[jl - 1] == '\\' || joined[jl - 1] == '/') && cl + 1 < sizeof comps)
+        comps[cl++] = '\\';
     comps[cl] = 0;
     snprintf(out, cap, "%c:%s", dr, cl ? comps : "\\");
 }
@@ -294,18 +299,21 @@ API(kernel32, BOOL, ReadFile, (HANDLE h, void *buf, DWORD n, DWORD *nread, void 
 
 /* ---- find -------------------------------------------------------------------- */
 struct find_state {
-    DIR *dir;
+    char **names;  /* listing in Windows order (aw_dir_list: ".", "..", then sorted) */
+    size_t n, pos;
     char *pattern; /* UTF-8, Windows wildcards (* and ?) */
     char *dirunix;
 };
+extern char **aw_dir_list(const char *dir, size_t *count); /* msvcrt2.c */
 
 void aw_find_release(void *p)
 {
     struct find_state *st = p;
     if (!st)
         return;
-    if (st->dir)
-        closedir(st->dir);
+    for (size_t i = 0; i < st->n; i++)
+        free(st->names[i]);
+    free(st->names);
     free(st->pattern);
     free(st->dirunix);
     free(st);
@@ -340,10 +348,10 @@ static void fill_find_data(FIND_DATA_W *d, const char *dirunix, const char *name
 /* advances to the next entry matching the pattern; 0 when there are none left */
 static int next_match(struct find_state *st, FIND_DATA_W *d)
 {
-    struct dirent *de;
-    while ((de = readdir(st->dir))) {
-        if (fnmatch(st->pattern, de->d_name, FNM_CASEFOLD | FNM_NOESCAPE) == 0) {
-            fill_find_data(d, st->dirunix, de->d_name);
+    while (st->pos < st->n) {
+        const char *name = st->names[st->pos++];
+        if (fnmatch(st->pattern, name, FNM_CASEFOLD | FNM_NOESCAPE) == 0) {
+            fill_find_data(d, st->dirunix, name);
             return 1;
         }
     }
@@ -370,8 +378,8 @@ API(kernel32, HANDLE, FindFirstFileExW, (const WCHAR *name, DWORD level, FIND_DA
     st->pattern = strdup(strcmp(pattern, "*.*") ? pattern : "*");
     st->dirunix = aw_unix_path(dirwin);
     free(u);
-    st->dir = opendir(st->dirunix);
-    if (!st->dir) {
+    st->names = st->dirunix ? aw_dir_list(st->dirunix, &st->n) : NULL;
+    if (!st->names) {
         int e = errno;
         aw_find_release(st);
         aw_set_last_error(aw_errno_to_win(e));
@@ -826,4 +834,21 @@ API(kernel32, BOOL, UnmapViewOfFile, (void *addr))
     if (munmap(base, len) != 0)
         return fail_errno(), FALSE;
     return TRUE;
+}
+
+/* Extent of the live view that contains addr (stk_kernel.c: FlushViewOfFile with a zero length):
+ * *len = bytes from addr to the end of the view; returns 0 when addr is in no view. */
+int aw_view_extent(const void *addr, size_t *len)
+{
+    int ok = 0;
+    pthread_mutex_lock(&views_lock);
+    for (int i = 0; i < MAX_VIEWS; i++)
+        if (views[i].addr && (const char *)addr >= (const char *)views[i].addr &&
+            (const char *)addr < (const char *)views[i].addr + views[i].len) {
+            *len = (size_t)((const char *)views[i].addr + views[i].len - (const char *)addr);
+            ok = 1;
+            break;
+        }
+    pthread_mutex_unlock(&views_lock);
+    return ok;
 }

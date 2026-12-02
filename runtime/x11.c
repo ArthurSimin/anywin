@@ -1674,10 +1674,11 @@ static uint32_t cursor_for(int idc) {
     return cid;
 }
 
+static uint32_t x_blank_cursor(void); /* wC block at the end of the file */
 void plat_set_cursor(uint32_t win, int idc) {
     X_GUARD();
     if (X.state != 2 || !win) return;
-    uint32_t cid = idc ? cursor_for(idc) : 0;
+    uint32_t cid = idc == PLAT_CURSOR_HIDDEN ? x_blank_cursor() : idc ? cursor_for(idc) : 0;
     rq_begin(OP_ChangeWindowAttributes, 0);
     w32(win);
     w32(CW_Cursor);
@@ -1936,5 +1937,193 @@ void plat_bell(void) {
     X_GUARD();
     if (X.state != 2) return;
     rq_begin(OP_Bell, 0);
+    rq_end();
+}
+
+/* ======================================================================
+ * STK bring-up additions (worker wC): pointer confinement and warping, window opacity, blank and
+ * ARGB cursors.  Append-only block; the prototypes are in gui.h.
+ * ====================================================================== */
+#define OPX_CreatePixmap 53
+#define OPX_FreePixmap 54
+#define OPX_FreeGC 60
+#define OPX_WarpPointer 41
+#define OPX_CreateCursor 93
+
+/* Confines the pointer to `win` (GrabPointer with confine_to; events keep flowing to the app's own
+ * windows).  on = 0 releases the grab.  Returns 1 when the request was accepted. */
+static int x_confined; /* this block holds the pointer grab */
+int plat_confine_pointer(uint32_t win, int on) {
+    X_GUARD();
+    if (X.state != 2) return 0;
+    if (!on || !win) {
+        if (x_confined) { /* never release a grab that belongs to someone else (popup menus) */
+            rq_begin(OP_UngrabPointer, 0);
+            w32(0);
+            rq_end();
+            x_confined = 0;
+        }
+        return 1;
+    }
+    rq_begin(OP_GrabPointer, 1); /* owner_events */
+    w32(win);
+    w16(MASK_ButtonPress | MASK_ButtonRelease | MASK_PointerMotion | MASK_EnterWindow | MASK_LeaveWindow);
+    w8(1);
+    w8(1);
+    w32(win); /* confine_to */
+    w32(0);
+    w32(0);
+    uint32_t seq = rq_end();
+    uint8_t *r = xreply(seq, NULL);
+    int ok = r && r[1] == 0;
+    free(r);
+    if (ok) x_confined = 1;
+    return ok;
+}
+
+void plat_warp_pointer(int x, int y) {
+    X_GUARD();
+    if (X.state != 2) return;
+    rq_begin(OPX_WarpPointer, 0);
+    w32(0);      /* src window: None */
+    w32(X.root); /* dst window */
+    w16(0);
+    w16(0);
+    w16(0);
+    w16(0);
+    w16((uint32_t)(int16_t)x);
+    w16((uint32_t)(int16_t)y);
+    rq_end();
+    flush_out();
+}
+
+void plat_window_set_opacity(uint32_t win, int alpha) {
+    X_GUARD();
+    if (X.state != 2 || !win) return;
+    uint32_t atom = intern("_NET_WM_WINDOW_OPACITY", 0);
+    if (!atom) return;
+    if (alpha >= 255) {
+        rq_begin(OP_DeleteProperty, 0);
+        w32(win);
+        w32(atom);
+        rq_end();
+        return;
+    }
+    if (alpha < 0) alpha = 0;
+    uint32_t v = (uint32_t)((uint64_t)alpha * 0xFFFFFFFFull / 255u);
+    prop_write(win, atom, A(A_CARDINAL), 32, &v, 1);
+}
+
+/* 1-bit pixmap from `bits` (scanlines padded to 32 bits, least significant bit = leftmost pixel). */
+static uint32_t x_bitmap(const uint8_t *bits, int w, int h) {
+    int stride = ((w + 31) / 32) * 4;
+    uint32_t pm = rid_alloc(), gc = rid_alloc();
+    rq_begin(OPX_CreatePixmap, 1);
+    w32(pm);
+    w32(X.root);
+    w16((uint32_t)w);
+    w16((uint32_t)h);
+    rq_end();
+    rq_begin(OP_CreateGC, 0);
+    w32(gc);
+    w32(pm);
+    w32(0);
+    rq_end();
+    rq_begin(OP_PutImage, 0); /* XYBitmap */
+    w32(pm);
+    w32(gc);
+    w16((uint32_t)w);
+    w16((uint32_t)h);
+    w16(0);
+    w16(0);
+    w8(0);
+    w8(1);
+    w16(0);
+    wbytes(bits, (size_t)stride * (size_t)h);
+    rq_end();
+    rq_begin(OPX_FreeGC, 0);
+    w32(gc);
+    rq_end();
+    return pm;
+}
+
+static uint32_t x_cursor_from_bitmaps(uint32_t src, uint32_t mask, int hx, int hy) {
+    uint32_t cid = rid_alloc();
+    rq_begin(OPX_CreateCursor, 0);
+    w32(cid);
+    w32(src);
+    w32(mask);
+    w16(0xffff); /* foreground white */
+    w16(0xffff);
+    w16(0xffff);
+    w16(0); /* background black */
+    w16(0);
+    w16(0);
+    w16((uint32_t)hx);
+    w16((uint32_t)hy);
+    rq_end();
+    rq_begin(OPX_FreePixmap, 0);
+    w32(src);
+    rq_end();
+    if (mask) {
+        rq_begin(OPX_FreePixmap, 0);
+        w32(mask);
+        rq_end();
+    }
+    return cid;
+}
+
+static uint32_t x_blank_cursor(void) {
+    static uint32_t blank;
+    if (blank) return blank;
+    static const uint8_t zero[4] = {0, 0, 0, 0};
+    uint32_t src = x_bitmap(zero, 1, 1), mask = x_bitmap(zero, 1, 1);
+    blank = x_cursor_from_bitmaps(src, mask, 0, 0);
+    return blank;
+}
+
+/* Two-colour cursor (white where the image is light, black where dark) from a 0xAARRGGBB image;
+ * pixels with alpha < 128 are transparent.  Returns 0 when there is no display or the size is odd. */
+uint32_t plat_cursor_create_argb(const uint32_t *argb, int w, int h, int hotx, int hoty) {
+    X_GUARD();
+    if (X.state != 2 || !argb || w <= 0 || h <= 0 || w > 256 || h > 256) return 0;
+    int stride = ((w + 31) / 32) * 4;
+    uint8_t *src = calloc((size_t)stride, (size_t)h), *msk = calloc((size_t)stride, (size_t)h);
+    if (!src || !msk) {
+        free(src);
+        free(msk);
+        return 0;
+    }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint32_t p = argb[(size_t)y * (size_t)w + (size_t)x];
+            if ((p >> 24) < 128) continue;
+            uint32_t luma = (((p >> 16) & 255) * 30 + ((p >> 8) & 255) * 59 + (p & 255) * 11) / 100;
+            msk[y * stride + x / 8] |= (uint8_t)(1u << (x & 7));
+            if (luma >= 128) src[y * stride + x / 8] |= (uint8_t)(1u << (x & 7));
+        }
+    if (hotx < 0 || hotx >= w) hotx = 0;
+    if (hoty < 0 || hoty >= h) hoty = 0;
+    uint32_t sp = x_bitmap(src, w, h), mp = x_bitmap(msk, w, h);
+    free(src);
+    free(msk);
+    return x_cursor_from_bitmaps(sp, mp, hotx, hoty);
+}
+
+void plat_cursor_free(uint32_t cid) {
+    X_GUARD();
+    if (X.state != 2 || !cid) return;
+    rq_begin(OP_FreeCursor, 0);
+    w32(cid);
+    rq_end();
+}
+
+void plat_set_cursor_id(uint32_t win, uint32_t cid) {
+    X_GUARD();
+    if (X.state != 2 || !win) return;
+    rq_begin(OP_ChangeWindowAttributes, 0);
+    w32(win);
+    w32(CW_Cursor);
+    w32(cid);
     rq_end();
 }

@@ -57,6 +57,7 @@ void surface_free(aw_surface *s)
         return;
     if (s->owns_px)
         free(s->px);
+    free(s->mem);
     free(s);
 }
 

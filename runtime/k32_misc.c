@@ -20,8 +20,6 @@
 #define GMEM_MOVEABLE 0x0002u
 #define GMEM_ZEROINIT 0x0040u
 
-void WINAPI __aw_kernel32_RtlUnwindEx(void *target_frame, void *target_ip, void *rec, void *retval, void *ctx,
-                                      void *history);
 DWORD WINAPI __aw_kernel32_FormatMessageW(DWORD flags, const void *src, DWORD id, DWORD lang, WCHAR *buf, DWORD size,
                                           void *args);
 DWORD WINAPI __aw_kernel32_GetTempPathW(DWORD len, WCHAR *buf);
@@ -266,11 +264,6 @@ API(kernel32, void *, RtlPcToFileHeader, (void *pc, void **base))
     if (base)
         *base = NULL;
     return NULL;
-}
-
-API(kernel32, void, RtlUnwind, (void *target_frame, void *target_ip, void *rec, void *retval))
-{
-    __aw_kernel32_RtlUnwindEx(target_frame, target_ip, rec, retval, NULL, NULL);
 }
 
 /* ---- time ------------------------------------------------------------------------- */

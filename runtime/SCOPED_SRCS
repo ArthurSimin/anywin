@@ -67,3 +67,16 @@ runtime/user32_misc.c
 runtime/controls/treeview.c
 runtime/controls/listbox.c
 runtime/winspool.c
+# SuperTuxKart bring-up (one owner per file; see docs/stk/)
+runtime/msvcrt2.c
+runtime/msvcrt_jmp.c
+runtime/stk_kernel.c
+runtime/stk_advapi.c
+runtime/stk_net.c
+runtime/stk_user.c
+runtime/stk_gdi.c
+runtime/winmm.c
+runtime/setupapi.c
+runtime/opengl32.c
+runtime/opengl32_thunks.c
+runtime/gl_glue.c

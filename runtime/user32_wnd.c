@@ -4,6 +4,10 @@
 #include "user32_int.h"
 #include <unistd.h>
 
+/* opengl32.c: drops the GL child X window of a destroyed HWND (weak: absent without opengl32) */
+extern void aw_gl_window_free(HWND h) __attribute__((weak));
+
+
 pthread_mutex_t aw_wnd_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t aw_send_cond = PTHREAD_COND_INITIALIZER;
 int aw_display;
@@ -99,6 +103,8 @@ void aw_win_free(aw_win *w)
     rgn_free(&w->clip);
     if (w->surf)
         surface_free(w->surf);
+    if (aw_gl_window_free)
+        aw_gl_window_free(w->hwnd);
     if (w->xwin)
         plat_window_destroy(w->xwin);
     uint16_t gen = w->gen;
@@ -351,6 +357,12 @@ static HWND create_window(DWORD exstyle, const void *clsp, const void *name, DWO
     w->unicode = c->unicode;
     w->wcs = c->builtin ? wcs : c->unicode;
     w->style = style;
+    /* Windows derives WS_EX_WINDOWEDGE from the frame styles (applications read GWL_EXSTYLE and
+     * are told "no extended style" by a zero, e.g. SDL checks SetWindowLong's previous value) */
+    if ((style & (0x00400000u /* WS_DLGFRAME */ | 0x00040000u /* WS_THICKFRAME */)) || (exstyle & 0x1 /* WS_EX_DLGMODALFRAME */))
+        exstyle |= WS_EX_WINDOWEDGE;
+    else
+        exstyle &= ~(DWORD)WS_EX_WINDOWEDGE;
     w->exstyle = exstyle;
     w->hinst = hinst ? hinst : c->hinst;
     w->in_create = 1;

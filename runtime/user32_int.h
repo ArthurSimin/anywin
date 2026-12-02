@@ -1410,7 +1410,7 @@ typedef struct aw_win {
     HWND last_focus;       /* top-level: child that had the focus when the window was last active */
     unsigned visible : 1, enabled : 1, minimized : 1, maximized : 1, active : 1;
     unsigned destroyed : 1, erase_pending : 1, nc_invalid : 1, tracking_leave : 1, tracking_hover : 1;
-    unsigned in_paint : 1, shown_once : 1, topmost : 1, has_menu : 1, in_create : 1;
+    unsigned in_paint : 1, shown_once : 1, topmost : 1, has_menu : 1, in_create : 1, cursor_hidden : 1;
     uint32_t xwin;         /* top-level: X window (0 for children and message windows) */
     aw_surface *surf;      /* top-level: back buffer covering the whole window rect */
     int cur_dpi;

@@ -281,9 +281,9 @@ static BOOL monitor_info(HANDLE mon, DWORD cb, void *info, int wide)
     if (cb >= sizeof(MONITORINFOEXA)) {
         if (wide) {
             WCHAR *dev = ((MONITORINFOEXW *)info)->szDevice;
-            memcpy(dev, u"DISPLAY1", sizeof u"DISPLAY1");
+            memcpy(dev, u"\\\\.\\DISPLAY1", sizeof u"\\\\.\\DISPLAY1");
         } else {
-            memcpy(((MONITORINFOEXA *)info)->szDevice, "DISPLAY1", sizeof "DISPLAY1");
+            memcpy(((MONITORINFOEXA *)info)->szDevice, "\\\\.\\DISPLAY1", sizeof "\\\\.\\DISPLAY1");
         }
     }
     return TRUE;

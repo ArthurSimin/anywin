@@ -47,10 +47,22 @@ void aw_apply_cursor(aw_win *w)
     if (!top || !top->xwin)
         return;
     int idc = IDC_ARROW_ID;
+    if (w->cursor_hidden || g_cursor_count < 0) { /* SetCursor(NULL), ShowCursor(FALSE) */
+        plat_set_cursor(top->xwin, PLAT_CURSOR_HIDDEN);
+        return;
+    }
     HCURSOR cur = w->cursor ? w->cursor : (w->cls ? w->cls->cursor : NULL);
     aw_icon *ic = aw_icon_from_handle(cur);
     if (ic && ic->idc)
         idc = ic->idc;
+    else if (ic && ic->argb && ic->w > 0) { /* cursor image (CreateIconIndirect, LoadCursor from a resource) */
+        if (!ic->xcursor)
+            ic->xcursor = plat_cursor_create_argb(ic->argb, ic->w, ic->h, ic->hotx, ic->hoty);
+        if (ic->xcursor) {
+            plat_set_cursor_id(top->xwin, ic->xcursor);
+            return;
+        }
+    }
     plat_set_cursor(top->xwin, idc);
 }
 
@@ -220,6 +232,7 @@ API(user32, HCURSOR, SetCursor, (HCURSOR c))
     HCURSOR prev = hw ? hw->cursor : NULL;
     if (hw) {
         hw->cursor = c;
+        hw->cursor_hidden = c == NULL;
         aw_apply_cursor(hw);
     }
     return prev;
@@ -234,6 +247,9 @@ API(user32, HCURSOR, GetCursor, (void))
 API(user32, int, ShowCursor, (BOOL show))
 {
     g_cursor_count += show ? 1 : -1;
+    aw_win *hw = from(cur_q()->hover);
+    if (hw)
+        aw_apply_cursor(hw); /* the display count decides whether the pointer is drawn */
     return g_cursor_count;
 }
 
@@ -250,8 +266,10 @@ API(user32, BOOL, GetCursorPos, (POINT *pt))
 
 API(user32, BOOL, SetCursorPos, (int x, int y))
 {
-    (void)x; (void)y;
-    return FALSE;
+    if (!aw_display)
+        return FALSE;
+    plat_warp_pointer(x, y);
+    return TRUE;
 }
 
 /* ------------------------------------------------------------------ keyboard / mouse state */

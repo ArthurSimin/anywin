@@ -166,6 +166,9 @@ struct gdi_dc {
     COLORREF text_color, bk_color, dc_brush, dc_pen;
     int bk_mode, rop2, text_align, poly_fill;
     int cur_x, cur_y;        /* current position, logical (MoveToEx, LineTo, TA_UPDATECP) */
+    int live;                /* GetDC window DC: visible region refreshed when aw_geom_gen changes */
+    unsigned gen;
+    int is_display;          /* CreateDCW("DISPLAY"): GetDeviceCaps describes the screen, not the bitmap */
 };
 
 /* ---- gdi.c: handle table and DC services ------------------------------------ */

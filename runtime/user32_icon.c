@@ -42,6 +42,8 @@ void aw_icon_free(aw_icon *ic)
 {
     if (!ic || ic->shared)
         return;
+    if (ic->xcursor)
+        plat_cursor_free(ic->xcursor);
     free(ic->argb);
     memset(ic, 0, sizeof *ic);
     free(ic);

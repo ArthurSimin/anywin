@@ -247,6 +247,21 @@ API(user32, BOOL, EndPaint, (HWND h, const PAINTSTRUCT *ps))
     return TRUE;
 }
 
+/* visible region and origin of a live GetDC DC, recomputed after geometry changes */
+static void live_dc_refresh(HDC hdc, HWND h)
+{
+    aw_win *w = from(h);
+    if (!w)
+        return;
+    aw_region vis;
+    rgn_init(&vis);
+    int ox, oy;
+    aw_visible_region(w, &vis);
+    aw_win_client_origin(w, &ox, &oy);
+    gdi_window_dc_reset(hdc, ox, oy, &vis);
+    rgn_free(&vis);
+}
+
 API(user32, HDC, GetDCEx, (HWND h, HRGN clip, DWORD flags))
 {
     (void)clip;
@@ -267,13 +282,20 @@ API(user32, HDC, GetDCEx, (HWND h, HRGN clip, DWORD flags))
     aw_visible_region(w, &vis);
     HDC hdc = aw_dc_for(w, &vis, 0);
     rgn_free(&vis);
+    if (hdc) {
+        aw_live_dc_refresh = live_dc_refresh;
+        gdi_window_dc_set_live(hdc);
+    }
     return hdc;
 }
 
+extern HDC WINAPI __aw_gdi32_CreateDCW(LPCWSTR, LPCWSTR, LPCWSTR, const void *); /* stk_gdi.c */
+extern BOOL WINAPI __aw_gdi32_DeleteDC(HDC);
+
 API(user32, HDC, GetDC, (HWND h))
 {
-    if (!h)
-        return NULL;
+    if (!h) /* the screen: a display DC that answers GetDeviceCaps; drawing on it does not reach the screen */
+        return __aw_gdi32_CreateDCW(u"DISPLAY", NULL, NULL, NULL);
     return __aw_user32_GetDCEx(h, NULL, 0);
 }
 
@@ -286,8 +308,11 @@ API(user32, HDC, GetWindowDC, (HWND h))
 
 API(user32, int, ReleaseDC, (HWND h, HDC hdc))
 {
-    (void)h;
-    if (!hdc || !gdi_is_window_dc(hdc))
+    if (!hdc)
+        return 0;
+    if (!h && !gdi_is_window_dc(hdc)) /* GetDC(NULL) */
+        return __aw_gdi32_DeleteDC(hdc) ? 1 : 0;
+    if (!gdi_is_window_dc(hdc))
         return 0;
     gdi_delete_window_dc(hdc);
     return 1;
