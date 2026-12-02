@@ -34,12 +34,43 @@ gdi_obj *gdi_get(HGDIOBJ h, int type)
     return o;
 }
 
+unsigned aw_geom_gen = 1;
+void (*aw_live_dc_refresh)(HDC hdc, HWND hwnd);
+
 gdi_dc *gdi_get_dc(HDC h)
 {
     gdi_obj *o = gdi_get(h, 0);
     if (!o || (o->type != GDI_OBJ_DC && o->type != GDI_OBJ_MEMDC))
         return NULL;
-    return o->u.dc;
+    gdi_dc *d = o->u.dc;
+    if (d->live && d->gen != aw_geom_gen) {
+        d->gen = aw_geom_gen;
+        if (aw_live_dc_refresh)
+            aw_live_dc_refresh(h, d->hwnd);
+    }
+    return d;
+}
+
+void gdi_window_dc_set_live(HDC hdc)
+{
+    gdi_obj *o = gdi_get(hdc, 0);
+    if (o && o->type == GDI_OBJ_DC) {
+        o->u.dc->live = 1;
+        o->u.dc->gen = aw_geom_gen;
+    }
+}
+
+void gdi_window_dc_reset(HDC hdc, int org_x, int org_y, const aw_region *vis)
+{
+    gdi_obj *o = gdi_get(hdc, 0);
+    if (!o || o->type != GDI_OBJ_DC)
+        return;
+    gdi_dc *d = o->u.dc;
+    rgn_copy(&d->vis, vis);
+    rgn_copy(&d->clip, &d->vis);
+    d->vx = org_x;
+    d->vy = org_y;
+    gdi_clip_update(d);
 }
 
 static gdi_obj *obj_new(int type)

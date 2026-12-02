@@ -7,6 +7,10 @@
  *   - "surface" coords: top-level back-buffer pixels; every drawing region is in these. */
 #include "user32_int.h"
 
+/* opengl32.c: keeps the GL child X windows in step with the window tree (weak: absent without opengl32) */
+extern void aw_gl_sync(HWND any) __attribute__((weak));
+
+
 #define ERR_INVALID_WINDOW 1400
 
 static aw_win *from(HWND h) { return aw_win_from_hwnd(h); }
@@ -180,7 +184,15 @@ static void invalidate_siblings(aw_win *w, const RECT *area)
     }
 }
 
+static BOOL aw_show_window_impl(aw_win *w, int cmd);
 BOOL aw_show_window(aw_win *w, int cmd)
+{
+    aw_geom_gen++;
+    BOOL r = aw_show_window_impl(w, cmd);
+    aw_geom_gen++;
+    return r;
+}
+static BOOL aw_show_window_impl(aw_win *w, int cmd)
 {
     if (w->is_desktop)
         return FALSE;
@@ -255,6 +267,8 @@ BOOL aw_show_window(aw_win *w, int cmd)
     if (was != want) {
         aw_call_proc(w, WM_SHOWWINDOW, (WPARAM)want, 0, w->unicode);
     }
+    if (aw_gl_sync)
+        aw_gl_sync(w->hwnd);
     return was ? TRUE : FALSE;
 }
 
@@ -293,7 +307,14 @@ API(user32, BOOL, IsZoomed, (HWND h))
 
 /* ------------------------------------------------------------------ geometry */
 /* Applies a new rect (WINDOWPOS semantics) and the side effects of size/position changes. */
+static void apply_geometry_impl(aw_win *w, int x, int y, int cx, int cy, UINT flags, int from_x);
 static void apply_geometry(aw_win *w, int x, int y, int cx, int cy, UINT flags, int from_x)
+{
+    aw_geom_gen++;
+    apply_geometry_impl(w, x, y, cx, cy, flags, from_x);
+    aw_geom_gen++;
+}
+static void apply_geometry_impl(aw_win *w, int x, int y, int cx, int cy, UINT flags, int from_x)
 {
     RECT old = w->rect;
     RECT oldclient = w->client;
@@ -365,6 +386,8 @@ static void apply_geometry(aw_win *w, int x, int y, int cx, int cy, UINT flags, 
             }
         }
     }
+    if (aw_gl_sync)
+        aw_gl_sync(cur->hwnd);
 }
 
 void aw_set_pos(aw_win *w, int x, int y, int cx, int cy, UINT flags)

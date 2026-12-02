@@ -215,15 +215,22 @@ API(gdi32, int, GetDIBits, (HDC hdc, HBITMAP hbm, UINT start, UINT lines, void *
     }
     int bottom_up = bmi->bmiHeader.biHeight >= 0;
     if (!bits) {
-        /* query: describe the bitmap in the caller's header, 32bpp BI_RGB */
+        /* query: describe the bitmap in the caller's header, 32bpp BI_BITFIELDS (as a 32bpp display
+         * does); the second call of the usual two-call sequence also gets the three channel masks */
+        int have_format = bmi->bmiHeader.biBitCount != 0;
         memset(&bmi->bmiHeader, 0, sizeof bmi->bmiHeader);
         bmi->bmiHeader.biSize = sizeof bmi->bmiHeader;
         bmi->bmiHeader.biWidth = s->w;
         bmi->bmiHeader.biHeight = s->h;
         bmi->bmiHeader.biPlanes = 1;
         bmi->bmiHeader.biBitCount = 32;
-        bmi->bmiHeader.biCompression = 0;
+        bmi->bmiHeader.biCompression = 3; /* BI_BITFIELDS */
         bmi->bmiHeader.biSizeImage = (DWORD)(s->w * 4 * s->h);
+        if (have_format) {
+            bmi->bmiColors[0] = 0x00FF0000u;
+            ((DWORD *)bmi->bmiColors)[1] = 0x0000FF00u;
+            ((DWORD *)bmi->bmiColors)[2] = 0x000000FFu;
+        }
         return s->h;
     }
     int bpp = bmi->bmiHeader.biBitCount;
@@ -269,7 +276,7 @@ API(gdi32, int, GetDeviceCaps, (HDC hdc, int idx))
     plat_screen_size(&sw, &sh);
     if (sw <= 0) sw = 1024;
     if (sh <= 0) sh = 768;
-    gdi_obj *bo = dc_bitmap(d);
+    gdi_obj *bo = d->is_display ? NULL : dc_bitmap(d);
     int w = bo ? bo->u.bmp->w : sw, h = bo ? bo->u.bmp->h : sh;
     int mmx = (sw * 254 + 480) / 960, mmy = (sh * 254 + 480) / 960; /* 96 dpi */
     if (mmx <= 0) mmx = 1;
@@ -318,7 +325,7 @@ API(gdi32, int, GetDeviceCaps, (HDC hdc, int idx))
     case AW_DC_SCALINGFACTORX:
     case AW_DC_SCALINGFACTORY:
         return 0;
-    case AW_DC_VREFRESH: return 0;
+    case AW_DC_VREFRESH: return d->is_display ? 60 : 0;
     case AW_DC_BLTALIGNMENT: return 0;
     case AW_DC_SHADEBLENDCAPS: return 0;
     case AW_DC_COLORMGMTCAPS: return 0;

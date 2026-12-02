@@ -45,6 +45,27 @@ typedef struct aw_file {
 _Static_assert(sizeof(aw_file) == 48, "msvcrt FILE layout");
 typedef aw_file aw_iob3[3];
 
+/* Streams outside _iob are msvcrt "_FILEX" objects: the FILE followed by a CRITICAL_SECTION.
+ * MinGW's own stdio (__mingw_vfprintf -> _lock_file) locks that critical section directly,
+ * so every FILE the runtime hands out must carry an initialized one. */
+extern void WINAPI __aw_kernel32_InitializeCriticalSection(void *cs);
+extern void WINAPI __aw_kernel32_DeleteCriticalSection(void *cs);
+#define AW_CS_SIZE 40
+aw_file *aw_file_new(void)
+{
+    aw_file *f = calloc(1, sizeof(aw_file) + AW_CS_SIZE);
+    if (f)
+        __aw_kernel32_InitializeCriticalSection(f + 1);
+    return f;
+}
+void aw_file_delete(aw_file *f)
+{
+    if (!f)
+        return;
+    __aw_kernel32_DeleteCriticalSection(f + 1);
+    free(f);
+}
+
 typedef void(AWCALL *SIGPROC)(int);
 #define AW_SIG_DFL ((SIGPROC)0)
 #define AW_SIG_IGN ((SIGPROC)1)
@@ -214,6 +235,10 @@ void aw_msvcrt_init(void)
     __aw_msvcrt__acmdln = cl;
     aw_argv = parse_cmdline(cl ? cl : "", &aw_argc);
     __aw_msvcrt___initenv = environ;
+    extern int __aw_msvcrt___argc;
+    extern char **__aw_msvcrt___argv;
+    __aw_msvcrt___argc = aw_argc; /* the __argc / __argv data exports (msvcrt2.c) */
+    __aw_msvcrt___argv = aw_argv;
 }
 
 /* Called by the runtime after the program's last stdio call and by ExitProcess paths. */
@@ -647,7 +672,7 @@ API(msvcrt, aw_file *, fopen, (const char *path, const char *mode))
     free(up);
     if (!g)
         return NULL;
-    aw_file *f = calloc(1, sizeof *f);
+    aw_file *f = aw_file_new();
     if (!f) {
         fclose(g);
         return NULL;
@@ -669,7 +694,7 @@ API(msvcrt, int, fclose, (aw_file *f))
         f->_tmpfname = NULL;
         f->_flag = 0;
     } else {
-        free(f);
+        aw_file_delete(f);
     }
     return r;
 }

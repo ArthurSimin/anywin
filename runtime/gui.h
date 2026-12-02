@@ -25,6 +25,7 @@ typedef struct aw_surface {
     int owns_px;    /* px was allocated by surface_new and is freed by surface_free */
     RECT dirty;     /* union of areas modified since the owner last flushed it */
     int has_dirty;
+    void *mem;      /* non-NULL: malloc'd block freed by surface_free although px is wrapped (DIB sections) */
 } aw_surface;
 
 aw_surface *surface_new(int w, int h);                 /* zero (black) filled, owns_px */
@@ -139,6 +140,15 @@ void plat_tray_remove(uint32_t win);
 void plat_tray_draw(uint32_t win, const uint32_t *argb, int w, int h); /* scaled, alpha over tray bg */
 void plat_bell(void);
 
+/* ---- STK bring-up additions (x11.c, marked block at the end of the file) ---- */
+#define PLAT_CURSOR_HIDDEN (-1)                       /* plat_set_cursor(win, PLAT_CURSOR_HIDDEN): blank cursor */
+int  plat_confine_pointer(uint32_t win, int on);      /* confine the pointer to the X window (ClipCursor) */
+void plat_warp_pointer(int x, int y);                 /* move the pointer to root coordinates (SetCursorPos) */
+void plat_window_set_opacity(uint32_t win, int alpha);/* 0..255, _NET_WM_WINDOW_OPACITY (needs a compositor) */
+uint32_t plat_cursor_create_argb(const uint32_t *argb, int w, int h, int hotx, int hoty); /* 2-colour X cursor */
+void plat_cursor_free(uint32_t cid);
+void plat_set_cursor_id(uint32_t win, uint32_t cid);  /* cid from plat_cursor_create_argb (0: inherit) */
+
 /* ======================================================================
  * Fonts (font.c): TrueType (glyf) rasterizer with antialiasing, fonts
  * looked up in the usual Linux font directories, built-in fallback font.
@@ -179,6 +189,13 @@ int  font_advance(aw_font *f, uint32_t codepoint);
 HDC  gdi_create_window_dc(HWND hwnd, aw_surface *surf, int org_x, int org_y, const aw_region *vis);
 int  gdi_is_window_dc(HDC hdc);
 void gdi_delete_window_dc(HDC hdc);      /* ReleaseDC / EndPaint */
+/* A DC from GetDC may outlive many geometry changes (SDL keeps one for the window's life): it is
+ * marked live, and the next GDI call after aw_geom_gen changed has user32 recompute its visible
+ * region through aw_live_dc_refresh (set by user32_paint.c). */
+extern unsigned aw_geom_gen;             /* bumped by every window geometry / visibility / frame change */
+extern void (*aw_live_dc_refresh)(HDC hdc, HWND hwnd);
+void gdi_window_dc_set_live(HDC hdc);
+void gdi_window_dc_reset(HDC hdc, int org_x, int org_y, const aw_region *vis); /* new origin and visible region */
 HWND gdi_dc_window(HDC hdc);             /* WindowFromDC */
 aw_font *gdi_dc_font(HDC hdc);           /* font currently selected in the DC */
 /* Draw a 0xAARRGGBB image (sw x sh) scaled to (x,y,w,h) with alpha blending, through the DC's
@@ -198,6 +215,7 @@ typedef struct aw_icon {
     int is_cursor;
     int idc;            /* for system cursors: IDC_* id, else 0 */
     int shared;         /* loaded with LR_SHARED / system: DestroyIcon is a no-op */
+    uint32_t xcursor;   /* X cursor made from argb by plat_cursor_create_argb (0 = not created yet) */
 } aw_icon;
 #define AW_ICON_MAGIC 0x4e4f4349u
 aw_icon *aw_icon_from_handle(HICON h);          /* NULL if not an icon */

@@ -48,6 +48,7 @@ int aw_menu_height(aw_win *w)
 /* Recomputes the client rect (relative to the window origin) from the current rect and styles. */
 void aw_nc_calc(aw_win *w)
 {
+    aw_geom_gen++; /* frame / client area change: window DCs recompute their regions */
     int cw = w->rect.right - w->rect.left;
     int ch = w->rect.bottom - w->rect.top;
     int l, t, r, b;

@@ -49,6 +49,11 @@ enum { AW_WHY_EXE = 0, AW_WHY_IMPORT = 1, AW_WHY_STRING = 2, AW_WHY_BUNDLE = 3, 
 #define USER_TOP 0x7f0000000000ull
 
 static int verbose;
+/* link mode: -1 auto (dynamic when a module references a DLL backed by a system shared
+ * library the runtime dlopens, e.g. opengl32 -> libGL), 0 static, 1 dynamic */
+static int link_dynamic = -1;
+static int needs_dynamic;
+static const char *needs_dynamic_why;
 
 static void die(const char *fmt, ...)
 {
@@ -471,6 +476,15 @@ static char *find_dll_file(const char *name)
 /* embedded module for an import/reference by name, or -1 when it is system or unknown */
 static int want_dll(const char *dll, int why)
 {
+    /* DLLs implemented on top of system shared libraries (dlopen): a static glibc
+     * executable cannot dlopen them reliably, so their users are linked dynamically */
+    static const char *dyn_ns[] = {"opengl32", NULL};
+    const char *ns = aw_normalize_module(dll);
+    for (int k = 0; dyn_ns[k]; k++)
+        if (!strcmp(ns, dyn_ns[k]) && !needs_dynamic) {
+            needs_dynamic = 1;
+            needs_dynamic_why = strdup(dll);
+        }
     if (is_system_dll(dll))
         return -1;
     int i = find_loaded(dll);
@@ -783,8 +797,16 @@ static void plan_bases(void)
 {
     uint64_t lo = mods[0].base, len = mods[0].image_size;
     rtbase = 0x400000;
-    if (!(lo + len <= rtbase || lo >= rtbase + RT_SPAN))
-        rtbase = 0x7e0000000ull;
+    if (!(lo + len <= rtbase || lo >= rtbase + RT_SPAN)) {
+        /* The exe sits where the runtime normally goes (e.g. image base 0x400000).
+         * Put the runtime right above it, still in the low 2 GiB: glibc's static
+         * objects (crtbeginT.o, libc.a) use 32-bit absolute and PC-relative
+         * relocations, so a runtime placed above 4 GiB does not link. */
+        rtbase = (lo + len + 0xffffffull) & ~0xffffffull;
+        if (rtbase + RT_SPAN > 0x80000000ull)
+            die("exe image 0x%llx+0x%llx leaves no room for the runtime below 2 GiB",
+                (unsigned long long)lo, (unsigned long long)len);
+    }
 
     int *placed = calloc(nmods, sizeof *placed);
     placed[0] = 1;
@@ -1168,6 +1190,9 @@ static void usage(void)
             "  --dll-path DIR  also search DIR for DLLs (repeatable)\n"
             "  --bundle FILE   embed FILE (a path, or a DLL name searched like imports) (repeatable)\n"
             "  --bundle-all    embed every non-system *.dll in the exe's folder\n"
+            "  --static        always link a static ELF\n"
+            "  --dynamic       always link a dynamic ELF (libc.so); by default only programs that use\n"
+            "                  a DLL backed by a system library (opengl32 -> libGL) are linked dynamically\n"
             "  -v              verbose\n");
     exit(2);
 }
@@ -1189,6 +1214,10 @@ int main(int argc, char **argv)
             list = 1;
         else if (!strcmp(argv[i], "--no-dlls"))
             opt_no_dlls = 1;
+        else if (!strcmp(argv[i], "--static"))
+            link_dynamic = 0;
+        else if (!strcmp(argv[i], "--dynamic"))
+            link_dynamic = 1;
         else if (!strcmp(argv[i], "--bundle-all"))
             opt_bundle_all = 1;
         else if (!strcmp(argv[i], "--dll-path") && i + 1 < argc) {
@@ -1365,9 +1394,15 @@ int main(int argc, char **argv)
     char **ld = calloc(64 + nsectopts, sizeof(char *));
     int n = 0;
     ld[n++] = (char *)cc;
-    ld[n++] = "-static";
+    int dyn = link_dynamic >= 0 ? link_dynamic : needs_dynamic;
+    if (!dyn)
+        ld[n++] = "-static";
+    else if (verbose || link_dynamic < 0)
+        fprintf(stderr, "anywin: linking dynamically (%s)\n",
+                link_dynamic > 0 ? "--dynamic" : fmtstr("uses %s", needs_dynamic_why));
     ld[n++] = "-no-pie";
-    ld[n++] = "-s";
+    if (!getenv("ANYWIN_KEEP_SYMBOLS")) /* debugging: keep the runtime's symbols */
+        ld[n++] = "-s";
     ld[n++] = "-o";
     ld[n++] = (char *)out;
     ld[n++] = obj;
@@ -1379,6 +1414,7 @@ int main(int argc, char **argv)
     ld[n++] = "-Wl,-z,noexecstack";
     ld[n++] = "-lm";
     ld[n++] = "-lpthread";
+    ld[n++] = "-lresolv"; /* DnsQuery_W: ns_initparse/ns_parserr */
     /* extra flags, e.g. ANYWIN_LDFLAGS=-Wl,--unresolved-symbols=ignore-all during development */
     char *extra = getenv("ANYWIN_LDFLAGS") ? strdup(getenv("ANYWIN_LDFLAGS")) : NULL;
     for (char *t = extra ? strtok(extra, " ") : NULL; t && n < 40 + nsectopts; t = strtok(NULL, " "))

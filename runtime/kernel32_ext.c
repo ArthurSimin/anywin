@@ -211,23 +211,7 @@ API(kernel32, ULONG, RemoveVectoredExceptionHandler, (void *handle))
     return 1;
 }
 
-API(kernel32, void, RtlCaptureContext, (void *ctx))
-{
-    if (ctx)
-        memset(ctx, 0, 0x4d0); /* sizeof(CONTEXT) on x64 */
-}
-
-API(kernel32, void, RtlUnwindEx, (void *target_frame, void *target_ip, void *rec, void *retval, void *ctx,
-                                  void *history))
-{
-    (void)target_frame;
-    (void)target_ip;
-    (void)rec;
-    (void)retval;
-    (void)ctx;
-    (void)history;
-    aw_fatal("RtlUnwindEx: unwinding to a Windows handler is not supported");
-}
+/* RtlCaptureContext / RtlUnwindEx / RtlUnwind / RtlRestoreContext: seh.c */
 
 /* ---- FormatMessageW ----------------------------------------------------- */
 static const struct { DWORD id; const char *text; } messages[] = {

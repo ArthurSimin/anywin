@@ -93,8 +93,68 @@ typedef struct {
     size_t n;
 } IMG;
 
+/* dynamic function tables (RtlAddFunctionTable, stk_kernel.c): code outside any module, e.g. JIT output */
+#define DYN_TABLES 64
+static struct { const RUNTIME_FUNCTION *tab; uint32_t n; uint64_t base; } dyn_tab[DYN_TABLES];
+static pthread_mutex_t dyn_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int dyn_count; /* registered tables: lets the common lookup skip the lock */
+
+int aw_seh_add_function_table(const void *table, uint32_t count, uint64_t base)
+{
+    int ok = 0;
+    pthread_mutex_lock(&dyn_lock);
+    for (int i = 0; i < DYN_TABLES && !ok; i++)
+        if (!dyn_tab[i].tab) {
+            dyn_tab[i].tab = table;
+            dyn_tab[i].n = count;
+            dyn_tab[i].base = base;
+            dyn_count++;
+            ok = 1;
+        }
+    pthread_mutex_unlock(&dyn_lock);
+    return ok;
+}
+
+int aw_seh_delete_function_table(const void *table)
+{
+    int ok = 0;
+    pthread_mutex_lock(&dyn_lock);
+    for (int i = 0; i < DYN_TABLES; i++)
+        if (dyn_tab[i].tab == table) {
+            dyn_tab[i].tab = NULL;
+            dyn_count--;
+            ok = 1;
+        }
+    pthread_mutex_unlock(&dyn_lock);
+    return ok;
+}
+
+static int dyn_img_of(uint64_t pc, IMG *im)
+{
+    int found = 0;
+    pthread_mutex_lock(&dyn_lock);
+    for (int i = 0; i < DYN_TABLES && !found; i++) {
+        if (!dyn_tab[i].tab || pc < dyn_tab[i].base)
+            continue;
+        uint32_t rva = (uint32_t)(pc - dyn_tab[i].base);
+        const RUNTIME_FUNCTION *t = dyn_tab[i].tab;
+        for (uint32_t k = 0; k < dyn_tab[i].n; k++)
+            if (rva >= t[k].BeginAddress && rva < t[k].EndAddress) {
+                im->base = dyn_tab[i].base;
+                im->pdata = t;
+                im->n = dyn_tab[i].n;
+                found = 1;
+                break;
+            }
+    }
+    pthread_mutex_unlock(&dyn_lock);
+    return found;
+}
+
 static int img_of(uint64_t pc, IMG *im)
 {
+    if (dyn_count && dyn_img_of(pc, im)) /* dynamic tables take precedence, as in Windows */
+        return 1;
     int i = aw_mod_find_addr(pc);
     const aw_module *m = i >= 0 ? aw_mod_get(i) : NULL;
     if (!m)
@@ -292,29 +352,348 @@ static int seh_step(const CONTEXT *cur, int call_site, FRAME *f)
     return unwind_frame(base, lpc, f->rf, &f->caller, &f->est, &f->handler, &f->hdata, &f->flags);
 }
 
-static void call_language_handler(FRAME *f, EXCEPTION_RECORD *rec, CONTEXT *exc, int site,
-                                  uint64_t target_ip, uint64_t target_frame, uint32_t scope)
+/* ---- calling PE handlers, and walking the stack across those calls --------------------------
+ * Handlers (language handlers, termination funclets, filters) are PE code called from runtime C
+ * code, and the C frames in between carry no unwind data. As on Windows, where the walk crosses
+ * KiUserExceptionDispatcher / RtlpExecuteHandlerFor*, a walk that leaves PE code through such a call
+ * must go on in the PE frames *behind* it. Every handler call therefore goes through aw_seh_call and
+ * leaves a CONT record: when a walk's Rip reaches the trampoline's return address (aw_seh_call_ret)
+ * it hops to the record's context and continues from there.
+ *   - dispatch() (first pass): the context is the exception context. A handler that then calls
+ *     RtlUnwindEx (libgcc's _GCC_specific_handler, __C_specific_handler) walks on from the raise
+ *     point, like Windows walks through the dispatcher frames back to the faulting function.
+ *   - the unwinder (RtlUnwindEx, second pass): the context is the frame being unwound. A handler
+ *     that raises a new exception (libgcc raises STATUS_GCC_UNWIND to stop at a frame with a
+ *     cleanup) therefore dispatches it through the frame being unwound and the frames above: this
+ *     is Windows' ExceptionCollidedUnwind behaviour (a handler returning it is just "continue").
+ * `next` is the record the walk uses at its next hop after continuing from ctx. Records live on
+ * the C stack of the call; resuming a context drops those that lie below the resumed Rsp.
+ * Limit: PE frames that were called from other runtime C code (a WndProc called by DispatchMessage,
+ * a thread entry...) have no record, so a walk ends there (nothing is found beyond them). */
+#define EXC_EXIT_UNWIND 0x4
+#define EXC_TARGET_UNWIND 0x20
+#define STATUS_UNWIND 0xC0000027u
+
+typedef struct CONT {
+    struct CONT *prev;      /* active calls, innermost first */
+    const struct CONT *next;
+    const CONTEXT *ctx;
+    int site, sig;          /* ctx.Rip is a return address; the dispatch runs on the signal stack */
+} CONT;
+static __thread CONT *ktop;
+static __thread int seh_busy; /* a fault is being dispatched: a fault inside is reported, not dispatched */
+
+extern uint64_t aw_seh_call(void *fn, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+extern char aw_seh_call_ret[];
+
+/* aw_seh_call(fn, a, b, c, d): fn(a, b, c, d) with the Windows x64 convention */
+__asm__(".text\n"
+        ".globl aw_seh_call\n"
+        "aw_seh_call:\n"
+        "\tpush %rbp\n"
+        "\tmov %rsp, %rbp\n"
+        "\tsub $0x20, %rsp\n"
+        "\tmov %rdi, %rax\n"
+        "\tmov %rcx, %r10\n"
+        "\tmov %rsi, %rcx\n"
+        "\tmov %r8, %r9\n"
+        "\tmov %r10, %r8\n"
+        "\tcall *%rax\n"
+        ".globl aw_seh_call_ret\n"
+        "aw_seh_call_ret:\n"
+        "\tleave\n"
+        "\tret\n");
+
+static int call_handler(void *fn, EXCEPTION_RECORD *rec, uint64_t frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc,
+                        const CONTEXT *cont, int site, const CONT *next, int sig)
 {
-    DISPATCHER_CONTEXT dc;
-    memset(&dc, 0, sizeof dc);
-    dc.ControlPc = f->pc;
-    dc.ImageBase = f->base;
-    dc.FunctionEntry = f->rf;
-    dc.EstablisherFrame = f->est;
-    dc.TargetIp = target_ip;
-    dc.TargetFrame = target_frame;
-    dc.ScopeIndex = scope;
-    dc.ContextRecord = exc;
-    dc.LanguageHandler = (void *)f->handler;
-    dc.HandlerData = f->hdata;
-    dc.ControlPcIsUnwind = site;
-    ((lang_handler_fn)f->handler)(rec, f->est, exc, &dc);
+    CONT k = {ktop, next, cont, site, sig};
+    ktop = &k;
+    int r = (int)aw_seh_call(fn, (uint64_t)rec, frame, (uint64_t)ctx, (uint64_t)dc);
+    ktop = k.prev;
+    return r;
 }
+
+/* a call made by a handler (termination funclet, filter): same continuation as the handler's own */
+static uint64_t call_nested(void *fn, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    if (!ktop)
+        return aw_seh_call(fn, a, b, c, d);
+    CONT k = *ktop;
+    k.prev = ktop;
+    ktop = &k;
+    uint64_t r = aw_seh_call(fn, a, b, c, d);
+    ktop = k.prev;
+    return r;
+}
+
+typedef struct {
+    CONTEXT cur;
+    int site;
+    const CONT *k;
+} WALK;
+
+static void walk_init(WALK *w, const CONTEXT *c, int site)
+{
+    w->cur = *c;
+    w->site = site;
+    w->k = ktop;
+}
+
+/* Next frame of the walk: *f describes the frame w->cur is in. The caller moves on with
+ * w->cur = f->caller; w->site = 1. Returns 0 at the end of the walkable stack. */
+static int walk_step(WALK *w, FRAME *f)
+{
+    for (;;) {
+        if (w->cur.Rip == (uint64_t)aw_seh_call_ret) {
+            if (!w->k)
+                return 0;
+            w->cur = *w->k->ctx;
+            w->site = w->k->site;
+            w->k = w->k->next;
+            continue;
+        }
+        return seh_step(&w->cur, w->site, f);
+    }
+}
+
+static void dc_init(DISPATCHER_CONTEXT *dc, const FRAME *f, CONTEXT *ctx, int site, uint64_t target_ip, void *history)
+{
+    memset(dc, 0, sizeof *dc);
+    dc->ControlPc = f->pc;
+    dc->ImageBase = f->base;
+    dc->FunctionEntry = f->rf;
+    dc->EstablisherFrame = f->est;
+    dc->TargetIp = target_ip;
+    dc->ContextRecord = ctx;
+    dc->LanguageHandler = (void *)f->handler;
+    dc->HandlerData = f->hdata;
+    dc->HistoryTable = history;
+    dc->ControlPcIsUnwind = site; /* ControlPc is a return address (the call instruction is Rip-1) */
+}
+
+extern void aw_restore_context(const CONTEXT *c) __attribute__((noreturn));
+
+/* Resumes a context. The C frames of the dispatch/unwind that led here are abandoned: their
+ * records go away, and a fault dispatch that ended this way is over. */
+static void resume_ctx(const CONTEXT *c)
+{
+    stack_t ss;
+    int on_alt = !sigaltstack(NULL, &ss) && !(ss.ss_flags & SS_DISABLE) && (uint64_t)ss.ss_sp <= c->Rsp &&
+                 c->Rsp < (uint64_t)ss.ss_sp + ss.ss_size;
+    CONT *k = ktop;
+    while (k && (k->sig ? (on_alt ? (uint64_t)k < c->Rsp : 1) : (!on_alt && (uint64_t)k < c->Rsp)))
+        k = k->prev;
+    ktop = k;
+    int sig = 0;
+    for (; k; k = k->prev)
+        sig |= k->sig;
+    seh_busy = sig;
+    aw_restore_context(c);
+}
+
+/* ---- RtlUnwindEx: second pass --------------------------------------------------------- */
+/* Walks from *start (NULL: from the handler call this runs in) outwards. Calls the termination/
+ * unwind handler (UNW_FLAG_UHANDLER) of every frame with EXCEPTION_UNWINDING, plus
+ * EXCEPTION_TARGET_UNWIND on the frame whose establisher frame is `target`; then resumes at
+ * target_ip in that frame with Rax = retval, keeping what the handlers wrote into the context
+ * (libgcc sets Rdx there). Returns only when target is 0 (exit unwind: the whole stack was run). */
+static void unwind_run(uint64_t target, uint64_t target_ip, EXCEPTION_RECORD *rec, uint64_t retval,
+                       const CONTEXT *start, void *history)
+{
+    EXCEPTION_RECORD local;
+    CONTEXT here;
+    WALK w;
+    if (start) {
+        walk_init(&w, start, 1);
+    } else { /* called by a handler: its caller is the trampoline, i.e. continue at the record */
+        memset(&here, 0, sizeof here);
+        here.Rip = (uint64_t)aw_seh_call_ret;
+        walk_init(&w, &here, 1);
+    }
+    if (!rec) {
+        memset(&local, 0, sizeof local);
+        local.ExceptionCode = STATUS_UNWIND;
+        rec = &local;
+    }
+    rec->ExceptionFlags |= EXC_UNWINDING | (target ? 0 : EXC_EXIT_UNWIND);
+    rec->ExceptionFlags &= ~EXC_TARGET_UNWIND;
+    if (aw_debug)
+        fprintf(stderr, "[anywin] RtlUnwindEx: code %#x target frame %#llx ip %#llx\n", rec->ExceptionCode,
+                (unsigned long long)target, (unsigned long long)target_ip);
+    for (int depth = 0; depth < (1 << 20); depth++) {
+        FRAME f;
+        if (!walk_step(&w, &f))
+            break;
+        if (target && f.est > target) {
+            fprintf(stderr, "[anywin] RtlUnwindEx: invalid unwind target %#llx (passed frame %#llx)\n",
+                    (unsigned long long)target, (unsigned long long)f.est);
+            aw_fatal("RtlUnwindEx: invalid unwind target");
+        }
+        int is_target = target && f.est == target;
+        if (is_target)
+            rec->ExceptionFlags |= EXC_TARGET_UNWIND;
+        if (f.handler && (f.flags & UNW_FLAG_UHANDLER)) {
+            DISPATCHER_CONTEXT dc;
+            dc_init(&dc, &f, &w.cur, w.site, target_ip, history);
+            /* a disposition of ExceptionCollidedUnwind (3) means the same as continue */
+            call_handler((void *)f.handler, rec, f.est, &w.cur, &dc, &w.cur, w.site, w.k, 0);
+        }
+        if (is_target) {
+            w.cur.Rax = retval;
+            w.cur.Rip = target_ip;
+            resume_ctx(&w.cur);
+        }
+        w.cur = f.caller;
+        w.site = 1;
+    }
+    if (target) {
+        fprintf(stderr, "[anywin] RtlUnwindEx: unwind target %#llx not found on the stack\n",
+                (unsigned long long)target);
+        aw_fatal("RtlUnwindEx: unwind target not found (a frame without unwind data, e.g. runtime code?)");
+    }
+}
+
+void WINAPI aw_rtl_unwind_c(CONTEXT *cap, const uint64_t *a, const uint64_t *sa, int ex) __attribute__((used));
+void WINAPI aw_rtl_unwind_c(CONTEXT *cap, const uint64_t *a, const uint64_t *sa, int ex)
+{
+    /* a = RCX,RDX,R8,R9 = TargetFrame, TargetIp, ExceptionRecord, ReturnValue; sa = stack args:
+     * ContextRecord (ignored: Windows only uses it as a scratch buffer), HistoryTable */
+    unwind_run(a[0], a[1], (EXCEPTION_RECORD *)a[2], a[3], cap, ex ? (void *)sa[1] : NULL);
+}
+
+/* RtlUnwindEx / RtlUnwind entry: captures the caller's context (Rip = return address, Rsp after
+ * it, callee-saved registers as they are) and calls aw_rtl_unwind_c(cap, regargs, stackargs, ex). */
+#define CAPTURE_CALLER                                                                                    \
+    "\tmov %rax, CTX+0x78(%rsp)\n"                                                                       \
+    "\tmov %rcx, CTX+0x80(%rsp)\n"                                                                       \
+    "\tmov %rdx, CTX+0x88(%rsp)\n"                                                                       \
+    "\tmov %rbx, CTX+0x90(%rsp)\n"                                                                       \
+    "\tlea 0x10(%rbp), %rax\n"                                                                           \
+    "\tmov %rax, CTX+0x98(%rsp)\n"                                                                       \
+    "\tmov (%rbp), %rax\n"                                                                               \
+    "\tmov %rax, CTX+0xa0(%rsp)\n"                                                                       \
+    "\tmov %rsi, CTX+0xa8(%rsp)\n"                                                                       \
+    "\tmov %rdi, CTX+0xb0(%rsp)\n"                                                                       \
+    "\tmov %r8, CTX+0xb8(%rsp)\n"                                                                        \
+    "\tmov %r9, CTX+0xc0(%rsp)\n"                                                                        \
+    "\tmov %r10, CTX+0xc8(%rsp)\n"                                                                       \
+    "\tmov %r11, CTX+0xd0(%rsp)\n"                                                                       \
+    "\tmov %r12, CTX+0xd8(%rsp)\n"                                                                       \
+    "\tmov %r13, CTX+0xe0(%rsp)\n"                                                                       \
+    "\tmov %r14, CTX+0xe8(%rsp)\n"                                                                       \
+    "\tmov %r15, CTX+0xf0(%rsp)\n"                                                                       \
+    "\tmov 8(%rbp), %rax\n"                                                                              \
+    "\tmov %rax, CTX+0xf8(%rsp)\n"                                                                       \
+    "\tpushfq\n"                                                                                         \
+    "\tpop %rax\n"                                                                                       \
+    "\tmov %eax, CTX+0x44(%rsp)\n"                                                                       \
+    "\tmov %cs, %eax\n\tmov %ax, CTX+0x38(%rsp)\n"                                                       \
+    "\tmov %ds, %eax\n\tmov %ax, CTX+0x3a(%rsp)\n"                                                       \
+    "\tmov %es, %eax\n\tmov %ax, CTX+0x3c(%rsp)\n"                                                       \
+    "\tmov %fs, %eax\n\tmov %ax, CTX+0x3e(%rsp)\n"                                                       \
+    "\tmov %gs, %eax\n\tmov %ax, CTX+0x40(%rsp)\n"                                                       \
+    "\tmov %ss, %eax\n\tmov %ax, CTX+0x42(%rsp)\n"                                                       \
+    "\tstmxcsr CTX+0x34(%rsp)\n"                                                                         \
+    "\tfxsave CTX+0x100(%rsp)\n"                                                                         \
+    "\tmovl $0x10000f, CTX+0x30(%rsp)\n"
+
+__asm__(".text\n"
+        ".set CTX, 0x20\n"
+        ".globl __aw_ntdll_RtlUnwind\n"
+        ".globl __aw_kernel32_RtlUnwind\n"
+        "__aw_ntdll_RtlUnwind:\n"
+        "__aw_kernel32_RtlUnwind:\n"
+        "\txor %r10d, %r10d\n"
+        "\tjmp 1f\n"
+        ".globl __aw_ntdll_RtlUnwindEx\n"
+        ".globl __aw_kernel32_RtlUnwindEx\n"
+        "__aw_ntdll_RtlUnwindEx:\n"
+        "__aw_kernel32_RtlUnwindEx:\n"
+        "\tmov $1, %r10d\n"
+        "1:\n"
+        "\tpush %rbp\n"
+        "\tmov %rsp, %rbp\n"
+        "\tsub $0x520, %rsp\n"          /* 0x20 shadow space, CONTEXT (0x4d0), saved args (0x30) */
+        "\tmov %r10d, CTX+0x4f0(%rsp)\n"
+        CAPTURE_CALLER
+        "\tmov %rcx, CTX+0x4d0(%rsp)\n"
+        "\tmov %rdx, CTX+0x4d8(%rsp)\n"
+        "\tmov %r8, CTX+0x4e0(%rsp)\n"
+        "\tmov %r9, CTX+0x4e8(%rsp)\n"
+        "\tlea CTX(%rsp), %rcx\n"
+        "\tlea CTX+0x4d0(%rsp), %rdx\n"
+        "\tlea 0x30(%rbp), %r8\n"
+        "\tmov CTX+0x4f0(%rsp), %r9d\n"
+        "\tcall aw_rtl_unwind_c\n"
+        "\tleave\n"
+        "\tret\n");
+void WINAPI __aw_ntdll_RtlUnwindEx(void *target_frame, void *target_ip, void *rec, void *retval, void *ctx,
+                                   void *history);
+void WINAPI __aw_ntdll_RtlUnwind(void *target_frame, void *target_ip, void *rec, void *retval);
+void WINAPI __aw_kernel32_RtlUnwindEx(void *target_frame, void *target_ip, void *rec, void *retval, void *ctx,
+                                      void *history);
+void WINAPI __aw_kernel32_RtlUnwind(void *target_frame, void *target_ip, void *rec, void *retval);
+AW_EXPORT_ENTRY(ntdll, "RtlUnwindEx", __aw_ntdll_RtlUnwindEx)
+AW_EXPORT_ENTRY(ntdll, "RtlUnwind", __aw_ntdll_RtlUnwind)
+AW_EXPORT_ENTRY(kernel32, "RtlUnwindEx", __aw_kernel32_RtlUnwindEx)
+AW_EXPORT_ENTRY(kernel32, "RtlUnwind", __aw_kernel32_RtlUnwind)
+
+/* RtlCaptureContext(ctx): the caller's context (Rip = return address, Rsp = after the return). */
+__asm__(".text\n"
+        ".set CTX, 0\n"
+        ".globl __aw_ntdll_RtlCaptureContext\n"
+        ".globl __aw_kernel32_RtlCaptureContext\n"
+        "__aw_ntdll_RtlCaptureContext:\n"
+        "__aw_kernel32_RtlCaptureContext:\n"
+        "\tmov %rax, 0x78(%rcx)\n"
+        "\tmov %rcx, 0x80(%rcx)\n"
+        "\tmov %rdx, 0x88(%rcx)\n"
+        "\tmov %rbx, 0x90(%rcx)\n"
+        "\tlea 8(%rsp), %rax\n"
+        "\tmov %rax, 0x98(%rcx)\n"
+        "\tmov %rbp, 0xa0(%rcx)\n"
+        "\tmov %rsi, 0xa8(%rcx)\n"
+        "\tmov %rdi, 0xb0(%rcx)\n"
+        "\tmov %r8, 0xb8(%rcx)\n"
+        "\tmov %r9, 0xc0(%rcx)\n"
+        "\tmov %r10, 0xc8(%rcx)\n"
+        "\tmov %r11, 0xd0(%rcx)\n"
+        "\tmov %r12, 0xd8(%rcx)\n"
+        "\tmov %r13, 0xe0(%rcx)\n"
+        "\tmov %r14, 0xe8(%rcx)\n"
+        "\tmov %r15, 0xf0(%rcx)\n"
+        "\tmov (%rsp), %rax\n"
+        "\tmov %rax, 0xf8(%rcx)\n"
+        "\tpushfq\n"
+        "\tpop %rax\n"
+        "\tmov %eax, 0x44(%rcx)\n"
+        "\tmov %cs, %eax\n\tmov %ax, 0x38(%rcx)\n"
+        "\tmov %ds, %eax\n\tmov %ax, 0x3a(%rcx)\n"
+        "\tmov %es, %eax\n\tmov %ax, 0x3c(%rcx)\n"
+        "\tmov %fs, %eax\n\tmov %ax, 0x3e(%rcx)\n"
+        "\tmov %gs, %eax\n\tmov %ax, 0x40(%rcx)\n"
+        "\tmov %ss, %eax\n\tmov %ax, 0x42(%rcx)\n"
+        "\tstmxcsr 0x34(%rcx)\n"
+        "\tfxsave 0x100(%rcx)\n"
+        "\tmovl $0x10000f, 0x30(%rcx)\n"
+        "\tret\n");
+void WINAPI __aw_ntdll_RtlCaptureContext(void *ctx);
+void WINAPI __aw_kernel32_RtlCaptureContext(void *ctx);
+AW_EXPORT_ENTRY(ntdll, "RtlCaptureContext", __aw_ntdll_RtlCaptureContext)
+AW_EXPORT_ENTRY(kernel32, "RtlCaptureContext", __aw_kernel32_RtlCaptureContext)
+
+API(ntdll, void, RtlRestoreContext, (CONTEXT * ctx, void *rec))
+{
+    (void)rec; /* only STATUS_UNWIND_CONSOLIDATE records ask for more than a plain restore */
+    resume_ctx(ctx);
+}
+ALIAS(kernel32, RtlRestoreContext, __aw_ntdll_RtlRestoreContext)
 
 /* ---- __C_specific_handler ------------------------------------------------ */
 /* Scope table: Count, then SCOPE_ENTRY[Count] (RVAs). HandlerAddress 1 = EXECUTE_HANDLER and
  * 0 = CONTINUE_SEARCH constants; any other value is a filter funclet. JumpTarget 0 marks a
- * __finally whose HandlerAddress is the termination funclet. */
+ * __finally whose HandlerAddress is the termination funclet. Entries are ordered innermost first. */
 API(msvcrt, int, __C_specific_handler, (EXCEPTION_RECORD * rec, uint64_t frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc))
 {
     const uint32_t *hd = dc->HandlerData;
@@ -322,22 +701,23 @@ API(msvcrt, int, __C_specific_handler, (EXCEPTION_RECORD * rec, uint64_t frame, 
     const SCOPE_ENTRY *tab = (const SCOPE_ENTRY *)(hd + 1);
     uint64_t base = dc->ImageBase;
     uint32_t pc = (uint32_t)(dc->ControlPc - base) - (dc->ControlPcIsUnwind ? 1u : 0u);
-    int unwinding = (rec->ExceptionFlags & EXC_UNWINDING) != 0;
+    int unwinding = (rec->ExceptionFlags & (EXC_UNWINDING | EXC_EXIT_UNWIND)) != 0;
 
     for (uint32_t i = 0; i < count; i++) {
         const SCOPE_ENTRY *e = &tab[i];
         if (pc < e->BeginAddress || pc >= e->EndAddress)
             continue;
         if (!e->JumpTarget) { /* __finally: runs while unwinding, not inside the target scope */
-            if (!unwinding)
-                continue;
-            if (dc->TargetIp && i >= dc->ScopeIndex)
-                break;
-            ((finally_fn)(base + e->HandlerAddress))(1, frame);
+            if (unwinding)
+                call_nested((void *)(base + e->HandlerAddress), 1, frame, 0, 0);
             continue;
         }
-        if (unwinding)
+        if (unwinding) {
+            /* the scope that catches ends the unwind: the termination handlers after it stay */
+            if ((rec->ExceptionFlags & EXC_TARGET_UNWIND) && dc->TargetIp == base + e->JumpTarget)
+                break;
             continue;
+        }
         int32_t r;
         if (e->HandlerAddress == 1)
             r = EXC_EXECUTE_HANDLER;
@@ -345,84 +725,43 @@ API(msvcrt, int, __C_specific_handler, (EXCEPTION_RECORD * rec, uint64_t frame, 
             r = EXC_CONTINUE_SEARCH;
         else {
             EXCEPTION_POINTERS ep = {rec, ctx};
-            r = ((filter_fn)(base + e->HandlerAddress))(&ep, frame);
+            r = (int32_t)call_nested((void *)(base + e->HandlerAddress), (uint64_t)&ep, frame, 0, 0);
         }
         if (r == EXC_CONTINUE_SEARCH)
             continue;
         if (r == EXC_CONTINUE_EXECUTION)
             return 0; /* ExceptionContinueExecution */
-        /* EXECUTE_HANDLER: the dispatcher unwinds to this scope (see unwind_to) */
-        dc->ScopeIndex = i;
-        dc->TargetIp = base + e->JumpTarget;
-        dc->TargetFrame = frame;
-        dc->TargetFrameSet = 1;
-        return 1;
+        /* EXECUTE_HANDLER: second pass up to this frame, then the __except body with the exception
+         * code in RAX (__except bodies read GetExceptionCode() from there) */
+        unwind_run(frame, base + e->JumpTarget, rec, rec->ExceptionCode, NULL, dc->HistoryTable);
     }
     return 1; /* ExceptionContinueSearch */
 }
 
 /* ---- dispatch ---------------------------------------------------------- */
-/* Second pass: runs the termination handlers of the frames below the target, then the target
- * frame's own handler (finally blocks inside it), and leaves *resume at the __except body. */
-static int unwind_to(EXCEPTION_RECORD *rec, CONTEXT *exc, const DISPATCHER_CONTEXT *target, int call_site,
-                     CONTEXT *resume)
-{
-    CONTEXT cur = *exc;
-    uint32_t saved = rec->ExceptionFlags;
-    rec->ExceptionFlags |= EXC_UNWINDING;
-    for (int depth = 0; depth < 512; depth++) {
-        FRAME f;
-        int site = depth > 0 || call_site;
-        if (!seh_step(&cur, site, &f))
-            break;
-        if (f.est == target->TargetFrame) {
-            if (f.handler && (f.flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)))
-                call_language_handler(&f, rec, exc, site, target->TargetIp, target->TargetFrame,
-                                      target->ScopeIndex);
-            *resume = cur;
-            resume->Rip = target->TargetIp;
-            resume->Rax = rec->ExceptionCode; /* __except bodies read GetExceptionCode() from RAX */
-            rec->ExceptionFlags = saved;
-            return 1;
-        }
-        if (f.handler && (f.flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)))
-            call_language_handler(&f, rec, exc, site, 0, 0, 0);
-        cur = f.caller;
-    }
-    rec->ExceptionFlags = saved;
-    return 0;
-}
-
-/* First pass: language handlers from the faulting frame outwards. Returns 1 when *resume holds
- * the context to continue at (ExceptionContinueExecution or a unwind to an __except body). */
+/* First pass: the exception handlers (UNW_FLAG_EHANDLER) from the raising frame outwards. A
+ * handler that accepts the exception unwinds by itself (RtlUnwindEx) and never returns here. Returns
+ * 1 when *resume holds the context to continue at (ExceptionContinueExecution). */
 static int dispatch(EXCEPTION_RECORD *rec, CONTEXT *exc, int call_site, CONTEXT *resume)
 {
-    CONTEXT cur = *exc;
-    for (int depth = 0; depth < 512; depth++) {
+    WALK w;
+    walk_init(&w, exc, call_site);
+    const CONT *start_k = ktop;
+    for (int depth = 0; depth < (1 << 20); depth++) {
         FRAME f;
-        int site = depth > 0 || call_site;
-        if (!seh_step(&cur, site, &f))
+        if (!walk_step(&w, &f))
             break;
         if (f.handler && (f.flags & UNW_FLAG_EHANDLER)) {
             DISPATCHER_CONTEXT dc;
-            memset(&dc, 0, sizeof dc);
-            dc.ControlPc = f.pc;
-            dc.ImageBase = f.base;
-            dc.FunctionEntry = f.rf;
-            dc.EstablisherFrame = f.est;
-            dc.ContextRecord = exc;
-            dc.LanguageHandler = (void *)f.handler;
-            dc.HandlerData = f.hdata;
-            dc.ControlPcIsUnwind = site;
-            int d = ((lang_handler_fn)f.handler)(rec, f.est, exc, &dc);
-            if (dc.TargetFrameSet)
-                return unwind_to(rec, exc, &dc, call_site, resume);
+            dc_init(&dc, &f, exc, w.site, 0, NULL);
+            int d = call_handler((void *)f.handler, rec, f.est, exc, &dc, exc, call_site, start_k, !call_site);
             if (d == 0) { /* ExceptionContinueExecution: the filter may have edited *exc */
                 *resume = *exc;
                 return 1;
             }
         }
-        cur = f.caller;
+        w.cur = f.caller;
+        w.site = 1;
     }
     return 0;
 }
@@ -539,7 +878,6 @@ __asm__(".text\n"
         "\tmov 0x98(%r11), %rsp\n"
         "\tjmp *0xf8(%r11)\n");
 
-extern void aw_restore_context(const CONTEXT *c) __attribute__((noreturn));
 void aw_seh_raise_c(CONTEXT *ctx, const uint64_t *a) __attribute__((used, noreturn));
 
 void aw_seh_raise_c(CONTEXT *ctx, const uint64_t *a)
@@ -569,7 +907,6 @@ void WINAPI __aw_kernel32_RaiseException(DWORD code, DWORD flags, DWORD nargs, c
 AW_EXPORT_ENTRY(kernel32, "RaiseException", __aw_kernel32_RaiseException)
 
 /* ---- host signals ---------------------------------------------------------- */
-static __thread int seh_busy;
 /* a handler that resumes at the faulting instruction without changing it faults again at once;
  * after many such rounds the fault is reported instead of looping forever */
 static __thread uint64_t inplace_rip;

@@ -602,6 +602,82 @@ static int vk_of(uint32_t ks, int *ext) {
     }
 }
 
+/* PC set-1 scancode (0x100 = extended, the E0 prefix) of an X keycode.  X servers on Linux (Xorg with
+ * evdev/libinput, Xwayland, Xvfb) use keycode = evdev code + 8; evdev codes 1..88 are the set-1 codes
+ * of the main block, the rest (arrows, the navigation block, right Ctrl/Alt, ...) need this table. */
+static int scancode_of(unsigned kc) {
+    unsigned ev = kc >= 8 ? kc - 8 : 0;
+    if (ev >= 1 && ev <= 88)
+        return ev == 69 ? 0x145 : (int)ev; /* Num Lock is reported as an extended 0x45 */
+    if (ev >= 183 && ev <= 194)              /* F13..F24 */
+        return ev == 194 ? 0x76 : 0x64 + (int)(ev - 183);
+    switch (ev) {
+    case 89:  return 0x73;  /* KEY_RO (ABNT2 "/?", JIS "\\_") */
+    case 92:  return 0x79;  /* henkan */
+    case 93:  return 0x70;  /* katakana/hiragana */
+    case 94:  return 0x7B;  /* muhenkan */
+    case 96:  return 0x11C; /* keypad Enter */
+    case 97:  return 0x11D; /* right Ctrl */
+    case 98:  return 0x135; /* keypad / */
+    case 99:  return 0x137; /* Print Screen */
+    case 100: return 0x138; /* right Alt / AltGr */
+    case 102: return 0x147; /* Home */
+    case 103: return 0x148; /* Up */
+    case 104: return 0x149; /* Page Up */
+    case 105: return 0x14B; /* Left */
+    case 106: return 0x14D; /* Right */
+    case 107: return 0x14F; /* End */
+    case 108: return 0x150; /* Down */
+    case 109: return 0x151; /* Page Down */
+    case 110: return 0x152; /* Insert */
+    case 111: return 0x153; /* Delete */
+    case 113: return 0x120; /* mute */
+    case 114: return 0x12E; /* volume down */
+    case 115: return 0x130; /* volume up */
+    case 116: return 0x15E; /* power */
+    case 117: return 0x59;  /* keypad = */
+    case 119: return 0x45;  /* Pause (WM_KEYDOWN reports 0x45 without the extended bit) */
+    case 121: return 0x7E;  /* keypad , (ABNT2 keypad ".") */
+    case 122: return 0x72;  /* hangeul */
+    case 123: return 0x71;  /* hanja */
+    case 124: return 0x7D;  /* yen */
+    case 125: return 0x15B; /* left Windows */
+    case 126: return 0x15C; /* right Windows */
+    case 127: return 0x15D; /* menu (Apps) */
+    case 128: return 0x168; /* browser stop */
+    case 140: return 0x121; /* calculator */
+    case 142: return 0x15F; /* sleep */
+    case 143: return 0x163; /* wake */
+    case 155: return 0x16C; /* mail */
+    case 156: return 0x166; /* favorites */
+    case 157: return 0x16B; /* my computer */
+    case 158: return 0x16A; /* browser back */
+    case 159: return 0x169; /* browser forward */
+    case 163: return 0x119; /* next track */
+    case 164: return 0x122; /* play/pause */
+    case 165: return 0x110; /* previous track */
+    case 166: return 0x124; /* stop */
+    case 172: return 0x132; /* browser home */
+    case 173: return 0x167; /* browser refresh */
+    case 217: return 0x165; /* browser search */
+    case 226: return 0x16D; /* media select */
+    default:  return 0;
+    }
+}
+
+/* Virtual key by position for keys whose keysym has no VK of its own (non-ASCII characters and dead
+ * keys of a national layout, e.g. "ç" and the dead acute on ABNT2): the VK_OEM_* a Windows layout
+ * gives the key at that position. */
+static int oem_vk_of(int sc) {
+    switch (sc) {
+    case 0x0C: return 0xBD; case 0x0D: return 0xBB; case 0x1A: return 0xDB; case 0x1B: return 0xDD;
+    case 0x27: return 0xBA; case 0x28: return 0xDE; case 0x29: return 0xC0; case 0x2B: return 0xDC;
+    case 0x33: return 0xBC; case 0x34: return 0xBE; case 0x35: return 0xBF; case 0x56: return 0xE2;
+    case 0x73: return 0xC1; case 0x7E: return 0xC2;
+    default:   return 0;
+    }
+}
+
 /* Keysym whose level (shift / AltGr / caps lock) gives the character for a key. */
 static uint32_t text_keysym(unsigned kc, unsigned st) {
     int shift = (st & 0x01) != 0, lock = (st & 0x02) != 0;
@@ -726,7 +802,14 @@ static void key_event(const uint8_t *p, int press) {
     e.mods = mods_of(st);
     int ext = 0;
     e.vk = vk_of(keysym_at(kc, 0), &ext);
-    e.scancode = (int)(kc >= 8 ? kc - 8 : 0) | (ext ? 0x100 : 0);
+    e.scancode = scancode_of(kc);
+    if ((e.mods & AW_MOD_NUMLOCK) && !(st & 0x01)) { /* Num Lock on: the keypad gives digits, not arrows */
+        uint32_t ks1 = keysym_at(kc, 1);
+        if ((ks1 >= 0xffb0 && ks1 <= 0xffb9) || ks1 == 0xffae || ks1 == 0xffac)
+            e.vk = ks1 == 0xffac ? 0x6C : vk_of(ks1, &ext);
+    }
+    if (!e.vk)
+        e.vk = oem_vk_of(e.scancode);
     if (press) {
         e.type = PEV_KEYDOWN;
         key_text(text_keysym(kc, st), st, e.text);
@@ -1335,7 +1418,7 @@ uint32_t plat_window_create(int x, int y, int w, int h, int kind, uint32_t owner
         uint32_t o = owner;
         prop_write(id, A(A_WM_TRANSIENT_FOR), A(A_WINDOW), 32, &o, 1);
     }
-    uint32_t hints[9] = {3, 0, 1, 0, 0, 0, 0, 0, 0}; /* InputHint|StateHint, input, NormalState */
+    uint32_t hints[9] = {3, 1, 1, 0, 0, 0, 0, 0, 0}; /* flags InputHint|StateHint; input True; NormalState */
     prop_write(id, A(A_WM_HINTS), A(A_WM_HINTS), 32, hints, 9);
     write_size_hints(id, x, y, w, h, 1);
     return id;
@@ -1674,10 +1757,11 @@ static uint32_t cursor_for(int idc) {
     return cid;
 }
 
+static uint32_t x_blank_cursor(void); /* wC block at the end of the file */
 void plat_set_cursor(uint32_t win, int idc) {
     X_GUARD();
     if (X.state != 2 || !win) return;
-    uint32_t cid = idc ? cursor_for(idc) : 0;
+    uint32_t cid = idc == PLAT_CURSOR_HIDDEN ? x_blank_cursor() : idc ? cursor_for(idc) : 0;
     rq_begin(OP_ChangeWindowAttributes, 0);
     w32(win);
     w32(CW_Cursor);
@@ -1936,5 +2020,196 @@ void plat_bell(void) {
     X_GUARD();
     if (X.state != 2) return;
     rq_begin(OP_Bell, 0);
+    rq_end();
+}
+
+/* ======================================================================
+ * STK bring-up additions (worker wC): pointer confinement and warping, window opacity, blank and
+ * ARGB cursors.  Append-only block; the prototypes are in gui.h.
+ * ====================================================================== */
+#define OPX_CreatePixmap 53
+#define OPX_FreePixmap 54
+#define OPX_FreeGC 60
+#define OPX_WarpPointer 41
+#define OPX_CreateCursor 93
+
+/* Confines the pointer to `win` (GrabPointer with confine_to; events keep flowing to the app's own
+ * windows).  on = 0 releases the grab.  Returns 1 when the request was accepted. */
+static int x_confined; /* this block holds the pointer grab */
+int plat_confine_pointer(uint32_t win, int on) {
+    X_GUARD();
+    if (X.state != 2) return 0;
+    if (!on || !win) {
+        if (x_confined) { /* never release a grab that belongs to someone else (popup menus) */
+            rq_begin(OP_UngrabPointer, 0);
+            w32(0);
+            rq_end();
+            x_confined = 0;
+        }
+        return 1;
+    }
+    rq_begin(OP_GrabPointer, 1); /* owner_events */
+    w32(win);
+    w16(MASK_ButtonPress | MASK_ButtonRelease | MASK_PointerMotion | MASK_EnterWindow | MASK_LeaveWindow);
+    w8(1);
+    w8(1);
+    w32(win); /* confine_to */
+    w32(0);
+    w32(0);
+    uint32_t seq = rq_end();
+    uint8_t *r = xreply(seq, NULL);
+    int ok = r && r[1] == 0;
+    free(r);
+    if (ok) x_confined = 1;
+    return ok;
+}
+
+void plat_warp_pointer(int x, int y) {
+    X_GUARD();
+    if (X.state != 2) return;
+    rq_begin(OPX_WarpPointer, 0);
+    w32(0);      /* src window: None */
+    w32(X.root); /* dst window */
+    w16(0);
+    w16(0);
+    w16(0);
+    w16(0);
+    w16((uint32_t)(int16_t)x);
+    w16((uint32_t)(int16_t)y);
+    rq_end();
+    flush_out();
+}
+
+void plat_window_set_opacity(uint32_t win, int alpha) {
+    X_GUARD();
+    if (X.state != 2 || !win) return;
+    uint32_t atom = intern("_NET_WM_WINDOW_OPACITY", 0);
+    if (!atom) return;
+    if (alpha >= 255) {
+        rq_begin(OP_DeleteProperty, 0);
+        w32(win);
+        w32(atom);
+        rq_end();
+        return;
+    }
+    if (alpha < 0) alpha = 0;
+    uint32_t v = (uint32_t)((uint64_t)alpha * 0xFFFFFFFFull / 255u);
+    prop_write(win, atom, A(A_CARDINAL), 32, &v, 1);
+}
+
+/* 1-bit pixmap from `bits` (scanlines padded to 32 bits, least significant bit = leftmost pixel). */
+static uint32_t x_bitmap(const uint8_t *bits, int w, int h) {
+    int stride = ((w + 31) / 32) * 4;
+    uint32_t pm = rid_alloc(), gc = rid_alloc();
+    rq_begin(OPX_CreatePixmap, 1);
+    w32(pm);
+    w32(X.root);
+    w16((uint32_t)w);
+    w16((uint32_t)h);
+    rq_end();
+    rq_begin(OP_CreateGC, 0);
+    w32(gc);
+    w32(pm);
+    w32(0x4 | 0x8); /* GCForeground | GCBackground: XYBitmap draws 1 bits in the foreground, and the
+                       default GC has foreground 0 / background 1, which would invert the bitmap */
+    w32(1);
+    w32(0);
+    rq_end();
+    rq_begin(OP_PutImage, 0); /* XYBitmap */
+    w32(pm);
+    w32(gc);
+    w16((uint32_t)w);
+    w16((uint32_t)h);
+    w16(0);
+    w16(0);
+    w8(0);
+    w8(1);
+    w16(0);
+    wbytes(bits, (size_t)stride * (size_t)h);
+    rq_end();
+    rq_begin(OPX_FreeGC, 0);
+    w32(gc);
+    rq_end();
+    return pm;
+}
+
+static uint32_t x_cursor_from_bitmaps(uint32_t src, uint32_t mask, int hx, int hy) {
+    uint32_t cid = rid_alloc();
+    rq_begin(OPX_CreateCursor, 0);
+    w32(cid);
+    w32(src);
+    w32(mask);
+    w16(0xffff); /* foreground white */
+    w16(0xffff);
+    w16(0xffff);
+    w16(0); /* background black */
+    w16(0);
+    w16(0);
+    w16((uint32_t)hx);
+    w16((uint32_t)hy);
+    rq_end();
+    rq_begin(OPX_FreePixmap, 0);
+    w32(src);
+    rq_end();
+    if (mask) {
+        rq_begin(OPX_FreePixmap, 0);
+        w32(mask);
+        rq_end();
+    }
+    return cid;
+}
+
+static uint32_t x_blank_cursor(void) {
+    static uint32_t blank;
+    if (blank) return blank;
+    static const uint8_t zero[4] = {0, 0, 0, 0};
+    uint32_t src = x_bitmap(zero, 1, 1), mask = x_bitmap(zero, 1, 1);
+    blank = x_cursor_from_bitmaps(src, mask, 0, 0);
+    return blank;
+}
+
+/* Two-colour cursor (white where the image is light, black where dark) from a 0xAARRGGBB image;
+ * pixels with alpha < 128 are transparent.  Returns 0 when there is no display or the size is odd. */
+uint32_t plat_cursor_create_argb(const uint32_t *argb, int w, int h, int hotx, int hoty) {
+    X_GUARD();
+    if (X.state != 2 || !argb || w <= 0 || h <= 0 || w > 256 || h > 256) return 0;
+    int stride = ((w + 31) / 32) * 4;
+    uint8_t *src = calloc((size_t)stride, (size_t)h), *msk = calloc((size_t)stride, (size_t)h);
+    if (!src || !msk) {
+        free(src);
+        free(msk);
+        return 0;
+    }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint32_t p = argb[(size_t)y * (size_t)w + (size_t)x];
+            if ((p >> 24) < 128) continue;
+            uint32_t luma = (((p >> 16) & 255) * 30 + ((p >> 8) & 255) * 59 + (p & 255) * 11) / 100;
+            msk[y * stride + x / 8] |= (uint8_t)(1u << (x & 7));
+            if (luma >= 128) src[y * stride + x / 8] |= (uint8_t)(1u << (x & 7));
+        }
+    if (hotx < 0 || hotx >= w) hotx = 0;
+    if (hoty < 0 || hoty >= h) hoty = 0;
+    uint32_t sp = x_bitmap(src, w, h), mp = x_bitmap(msk, w, h);
+    free(src);
+    free(msk);
+    return x_cursor_from_bitmaps(sp, mp, hotx, hoty);
+}
+
+void plat_cursor_free(uint32_t cid) {
+    X_GUARD();
+    if (X.state != 2 || !cid) return;
+    rq_begin(OP_FreeCursor, 0);
+    w32(cid);
+    rq_end();
+}
+
+void plat_set_cursor_id(uint32_t win, uint32_t cid) {
+    X_GUARD();
+    if (X.state != 2 || !win) return;
+    rq_begin(OP_ChangeWindowAttributes, 0);
+    w32(win);
+    w32(CW_Cursor);
+    w32(cid);
     rq_end();
 }

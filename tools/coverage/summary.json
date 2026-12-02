@@ -1,5 +1,5 @@
 {
- "generated": "2026-11-26T17:17:25Z",
+ "generated": "2026-12-02T18:17:01Z",
  "inventory": {
   "source": "Microsoft.Windows.SDK.Win32Metadata",
   "version": "71.0.45-preview",
@@ -10,61 +10,82 @@
   "functions": 18319
  },
  "win32_coverage": {
-  "implemented": 789,
+  "implemented": 1316,
   "total": 18319,
-  "pct": 4.31
+  "pct": 7.18
  },
  "started_modules": {
-  "implemented": 789,
-  "total": 5099,
-  "pct": 15.47
+  "implemented": 1316,
+  "total": 6728,
+  "pct": 19.56
  },
  "runtime": {
-  "exports": 894,
-  "modules": 17,
-  "matched": 789,
-  "outside_inventory": 105
+  "exports": 1590,
+  "modules": 24,
+  "matched": 1316,
+  "outside_inventory": 274
  },
  "sample_imports": {
-  "covered": 572,
-  "total": 581,
-  "pct": 98.45
+  "covered": 930,
+  "total": 931,
+  "pct": 99.89
  },
- "sample_programs": 29,
+ "sample_programs": 42,
  "module_rows": [
+  {
+   "module": "opengl32",
+   "apis": 355,
+   "implemented": 355,
+   "pct": 100.0,
+   "started": true
+  },
   {
    "module": "user32",
    "apis": 780,
-   "implemented": 306,
-   "pct": 39.23,
+   "implemented": 330,
+   "pct": 42.31,
    "started": true
   },
   {
    "module": "kernel32",
    "apis": 1585,
-   "implemented": 253,
-   "pct": 15.96,
+   "implemented": 305,
+   "pct": 19.24,
    "started": true
   },
   {
    "module": "gdi32",
    "apis": 431,
-   "implemented": 81,
-   "pct": 18.79,
+   "implemented": 91,
+   "pct": 21.11,
    "started": true
   },
   {
    "module": "ws2_32",
    "apis": 160,
-   "implemented": 60,
-   "pct": 37.5,
+   "implemented": 62,
+   "pct": 38.75,
    "started": true
   },
   {
    "module": "advapi32",
    "apis": 624,
-   "implemented": 36,
-   "pct": 5.77,
+   "implemented": 44,
+   "pct": 7.05,
+   "started": true
+  },
+  {
+   "module": "winmm",
+   "apis": 176,
+   "implemented": 26,
+   "pct": 14.77,
+   "started": true
+  },
+  {
+   "module": "hid",
+   "apis": 45,
+   "implemented": 20,
+   "pct": 44.44,
    "started": true
   },
   {
@@ -77,8 +98,29 @@
   {
    "module": "shell32",
    "apis": 257,
-   "implemented": 7,
-   "pct": 2.72,
+   "implemented": 12,
+   "pct": 4.67,
+   "started": true
+  },
+  {
+   "module": "imm32",
+   "apis": 82,
+   "implemented": 11,
+   "pct": 13.41,
+   "started": true
+  },
+  {
+   "module": "ole32",
+   "apis": 319,
+   "implemented": 9,
+   "pct": 2.82,
+   "started": true
+  },
+  {
+   "module": "setupapi",
+   "apis": 334,
+   "implemented": 8,
+   "pct": 2.4,
    "started": true
   },
   {
@@ -89,10 +131,10 @@
    "started": true
   },
   {
-   "module": "ole32",
-   "apis": 319,
+   "module": "version",
+   "apis": 14,
    "implemented": 6,
-   "pct": 1.88,
+   "pct": 42.86,
    "started": true
   },
   {
@@ -110,17 +152,24 @@
    "started": true
   },
   {
-   "module": "imm32",
-   "apis": 82,
-   "implemented": 5,
-   "pct": 6.1,
+   "module": "rpcrt4",
+   "apis": 447,
+   "implemented": 2,
+   "pct": 0.45,
    "started": true
   },
   {
-   "module": "version",
-   "apis": 14,
-   "implemented": 3,
-   "pct": 21.43,
+   "module": "dnsapi",
+   "apis": 65,
+   "implemented": 2,
+   "pct": 3.08,
+   "started": true
+  },
+  {
+   "module": "iphlpapi",
+   "apis": 207,
+   "implemented": 1,
+   "pct": 0.48,
    "started": true
   },
   {
@@ -159,13 +208,6 @@
    "started": false
   },
   {
-   "module": "rpcrt4",
-   "apis": 447,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
    "module": "icuin",
    "apis": 416,
    "implemented": 0,
@@ -175,20 +217,6 @@
   {
    "module": "shlwapi",
    "apis": 360,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
-   "module": "opengl32",
-   "apis": 355,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
-   "module": "setupapi",
-   "apis": 334,
    "implemented": 0,
    "pct": 0.0,
    "started": false
@@ -264,13 +292,6 @@
    "started": false
   },
   {
-   "module": "iphlpapi",
-   "apis": 207,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
    "module": "netapi32",
    "apis": 207,
    "implemented": 0,
@@ -294,13 +315,6 @@
   {
    "module": "webservices",
    "apis": 193,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
-   "module": "winmm",
-   "apis": 176,
    "implemented": 0,
    "pct": 0.0,
    "started": false
@@ -474,13 +488,6 @@
    "started": false
   },
   {
-   "module": "dnsapi",
-   "apis": 65,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
    "module": "mf",
    "apis": 62,
    "implemented": 0,
@@ -574,13 +581,6 @@
   {
    "module": "mpr",
    "apis": 47,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
-   "module": "hid",
-   "apis": 45,
    "implemented": 0,
    "pct": 0.0,
    "started": false
@@ -2249,8 +2249,8 @@
   {
    "program": "build/Calculator.exe",
    "imports": 59,
-   "covered": 50,
-   "pct": 84.75
+   "covered": 59,
+   "pct": 100.0
   },
   {
    "program": "build/StartupSentinel.exe",
@@ -2269,6 +2269,12 @@
    "imports": 78,
    "covered": 78,
    "pct": 100.0
+  },
+  {
+   "program": "build/core_combo.exe",
+   "imports": 73,
+   "covered": 72,
+   "pct": 98.63
   },
   {
    "program": "build/core_dialog.exe",
@@ -2337,6 +2343,18 @@
    "pct": 100.0
   },
   {
+   "program": "build/core_seh/crash.exe",
+   "imports": 47,
+   "covered": 47,
+   "pct": 100.0
+  },
+  {
+   "program": "build/core_seh/try.exe",
+   "imports": 46,
+   "covered": 46,
+   "pct": 100.0
+  },
+  {
    "program": "build/core_stdio_probe.exe",
    "imports": 61,
    "covered": 61,
@@ -2367,6 +2385,12 @@
    "pct": 100.0
   },
   {
+   "program": "build/core_wsa_probe.exe",
+   "imports": 83,
+   "covered": 83,
+   "pct": 100.0
+  },
+  {
    "program": "build/core_wsize.exe",
    "imports": 59,
    "covered": 59,
@@ -2376,6 +2400,54 @@
    "program": "build/core_zorder.exe",
    "imports": 58,
    "covered": 58,
+   "pct": 100.0
+  },
+  {
+   "program": "build/dll_basic/exe_dyn.exe",
+   "imports": 53,
+   "covered": 53,
+   "pct": 100.0
+  },
+  {
+   "program": "build/dll_basic/exe_name.exe",
+   "imports": 50,
+   "covered": 50,
+   "pct": 100.0
+  },
+  {
+   "program": "build/dll_basic/exe_static.exe",
+   "imports": 53,
+   "covered": 53,
+   "pct": 100.0
+  },
+  {
+   "program": "build/dll_tls/delay.exe",
+   "imports": 51,
+   "covered": 51,
+   "pct": 100.0
+  },
+  {
+   "program": "build/dll_tls/rbexe.exe",
+   "imports": 49,
+   "covered": 49,
+   "pct": 100.0
+  },
+  {
+   "program": "build/dll_tls/sehexe.exe",
+   "imports": 50,
+   "covered": 50,
+   "pct": 100.0
+  },
+  {
+   "program": "build/dll_tls/tls.exe",
+   "imports": 52,
+   "covered": 52,
+   "pct": 100.0
+  },
+  {
+   "program": "build/exitprobe/p.exe",
+   "imports": 57,
+   "covered": 57,
    "pct": 100.0
   },
   {
@@ -2403,6 +2475,12 @@
    "pct": 100.0
   },
   {
+   "program": "build/tuxkart/build-x86_64/bin/supertuxkart.exe",
+   "imports": 618,
+   "covered": 618,
+   "pct": 100.0
+  },
+  {
    "program": "build/winsock_probe.exe",
    "imports": 72,
    "covered": 72,
@@ -2422,12 +2500,25 @@
   }
  ],
  "implemented_outside_inventory": {
+  "advapi32": [
+   "RegDeleteKeyA.part.0",
+   "RegEnumKeyExA.part.0",
+   "RegEnumValueA.part.0",
+   "RegSetValueExA.part.0"
+  ],
   "combase": [
    "CoTaskMemFree"
+  ],
+  "comdlg32": [
+   "ChooseColorA.part.0"
+  ],
+  "dnsapi": [
+   "DnsQuery_W.part.0.constprop.0"
   ],
   "kernel32": [
    "FreeEnvironmentStrings",
    "GetEnvironmentStringsA",
+   "GetFullPathNameA.part.0",
    "__C_specific_handler"
   ],
   "msvcrt": [
@@ -2436,9 +2527,14 @@
    "___lc_codepage_func",
    "___mb_cur_max_func",
    "__acrt_iob_func",
+   "__argc",
+   "__argv",
+   "__dllonexit",
+   "__doserrno",
    "__getmainargs",
    "__initenv",
    "__iob_func",
+   "__lconv_init",
    "__p___argc",
    "__p___argv",
    "__p__acmdln",
@@ -2451,85 +2547,248 @@
    "__stdio_common_vsnprintf_s",
    "__stdio_common_vsprintf",
    "_acmdln",
+   "_aligned_free",
+   "_aligned_malloc",
    "_amsg_exit",
+   "_assert",
+   "_beginthreadex",
    "_cexit",
+   "_close",
    "_commode",
    "_configthreadlocale",
    "_configure_narrow_argv",
    "_crt_atexit",
+   "_ctime64",
+   "_difftime64",
+   "_endthreadex",
    "_errno",
+   "_execute_onexit_table",
    "_exit",
+   "_fdopen",
    "_filbuf",
+   "_filelengthi64",
+   "_fileno",
+   "_findclose",
    "_flsbuf",
    "_fmode",
    "_fpreset",
+   "_fseeki64",
+   "_fstat64",
+   "_ftelli64",
+   "_getch",
+   "_getcwd",
+   "_getpid",
+   "_gmtime64",
+   "_gmtime64_s",
+   "_hypot",
+   "_i64toa",
    "_initialize_narrow_environment",
+   "_initialize_onexit_table",
    "_initterm",
    "_initterm_e",
    "_iob",
+   "_isctype",
    "_ismbblead",
+   "_itoa",
    "_localtime64",
+   "_localtime64_s",
+   "_lock",
+   "_lseeki64",
+   "_ltoa",
+   "_mktime64",
+   "_onexit",
+   "_open",
+   "_putenv",
+   "_read",
+   "_register_onexit_function",
    "_set_app_type",
    "_set_invalid_parameter_handler",
    "_set_new_mode",
+   "_setjmp",
    "_snprintf",
+   "_stat64",
+   "_strdup",
    "_stricmp",
    "_strlwr",
+   "_strnicmp",
+   "_strrev",
+   "_strupr",
+   "_sys_errlist",
+   "_sys_nerr",
    "_time64",
+   "_ui64toa",
+   "_ultoa",
+   "_unlink",
+   "_unlock",
    "_vsnprintf",
+   "_vsnwprintf",
+   "_waccess",
+   "_wchdir",
+   "_wcsicmp",
+   "_wcsnicmp",
+   "_wfindfirst64",
+   "_wfindnext64",
+   "_wfopen",
+   "_wfullpath",
+   "_wgetcwd",
+   "_wgetenv",
+   "_wmkdir",
+   "_wopen",
+   "_wremove",
+   "_wrename",
+   "_write",
+   "_wstat64",
    "abort",
+   "acos",
+   "asin",
+   "atan",
    "atexit",
+   "atof",
+   "atoi",
+   "atol",
+   "bsearch",
    "calloc",
+   "clearerr",
+   "cosh",
+   "difftime",
    "exit",
    "fclose",
+   "feof",
+   "ferror",
    "fflush",
+   "fgetc",
+   "fgetpos",
+   "fgets",
+   "fgetwc",
    "fopen",
    "fprintf",
    "fputc",
    "fputs",
+   "fputwc",
    "fread",
    "free",
+   "frexp",
+   "fseek",
+   "fsetpos",
+   "ftell",
    "fwrite",
+   "getc",
    "getenv",
+   "getwc",
+   "isalnum",
+   "isalpha",
+   "iscntrl",
+   "isgraph",
+   "islower",
+   "isprint",
+   "ispunct",
+   "isspace",
+   "isupper",
+   "iswctype",
+   "isxdigit",
    "localeconv",
+   "log10",
+   "longjmp",
    "malloc",
+   "mbstowcs",
+   "memchr",
    "memcmp",
    "memcpy",
    "memmove",
    "memset",
+   "name",
    "printf",
+   "putc",
    "putchar",
    "puts",
+   "putwc",
+   "qsort",
    "raise",
+   "rand",
    "realloc",
+   "remove",
+   "rewind",
+   "scanf",
+   "setbuf",
+   "setlocale",
    "setvbuf",
    "signal",
+   "sinh",
    "snprintf",
    "sprintf",
+   "srand",
+   "sscanf",
    "strcat",
    "strchr",
    "strcmp",
+   "strcoll",
    "strcpy",
+   "strcspn",
    "strerror",
    "strftime",
    "strlen",
    "strncmp",
    "strncpy",
+   "strpbrk",
    "strrchr",
+   "strspn",
    "strstr",
+   "strtol",
+   "strtoul",
+   "strxfrm",
+   "tan",
+   "tanh",
    "tolower",
    "toupper",
+   "towlower",
+   "towupper",
+   "ungetc",
+   "ungetwc",
    "vfprintf",
    "vprintf",
    "vsnprintf",
    "vsprintf",
    "wcscmp",
-   "wcslen"
+   "wcscoll",
+   "wcscpy",
+   "wcsftime",
+   "wcsftime.part.0",
+   "wcslen",
+   "wcsncmp",
+   "wcsstr",
+   "wcstombs",
+   "wcsxfrm"
   ],
   "ntdll": [
    "NtWriteFile",
+   "RtlCaptureContext",
    "RtlLookupFunctionEntry",
+   "RtlRestoreContext",
+   "RtlUnwind",
+   "RtlUnwindEx",
    "RtlVirtualUnwind"
+  ],
+  "opengl32": [
+   "wglChoosePixelFormat",
+   "wglChoosePixelFormatARB",
+   "wglCreateContextAttribsARB",
+   "wglDescribePixelFormat",
+   "wglGetDefaultProcAddress",
+   "wglGetExtensionsStringARB",
+   "wglGetExtensionsStringEXT",
+   "wglGetPixelFormat",
+   "wglGetPixelFormatAttribfvARB",
+   "wglGetPixelFormatAttribivARB",
+   "wglGetSwapIntervalEXT",
+   "wglSetPixelFormat",
+   "wglSwapBuffers",
+   "wglSwapIntervalEXT"
+  ],
+  "user32": [
+   "TranslateMessage.part.0"
+  ],
+  "winmm": [
+   "name"
   ],
   "ws2_32": [
    "InetNtopA",
@@ -2540,40 +2799,8 @@
  },
  "missing_imports": [
   {
-   "module": "kernel32",
-   "function": "RtlAddFunctionTable"
-  },
-  {
-   "module": "msvcrt",
-   "function": "__dllonexit"
-  },
-  {
-   "module": "msvcrt",
-   "function": "__lconv_init"
-  },
-  {
-   "module": "msvcrt",
-   "function": "_getch"
-  },
-  {
-   "module": "msvcrt",
-   "function": "_lock"
-  },
-  {
-   "module": "msvcrt",
-   "function": "_onexit"
-  },
-  {
-   "module": "msvcrt",
-   "function": "_unlock"
-  },
-  {
-   "module": "msvcrt",
-   "function": "scanf"
-  },
-  {
-   "module": "msvcrt",
-   "function": "tan"
+   "module": "user32",
+   "function": "wsprintfW"
   }
  ]
 }
