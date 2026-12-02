@@ -1,0 +1,86 @@
+# AGENTS.md
+
+Instructions for AI agents and contributors working on anywin. Read this before changing code.
+
+## What anywin is
+
+A Windows → Linux static relinker. It takes an x86-64 PE executable and the DLLs it ships with and
+produces one native Linux ELF that calls Linux implementations of the Win32 functions it imports.
+See `README.md` for the architecture and the current program list.
+
+## Goals, in priority order
+
+1. **Strictly static.** Every output must be a single static ELF with no Wine, no wineserver, no
+   prefix and no runtime loader of our own. Static is the default everywhere.
+2. **Better than Wine on performance.** anywin must beat Wine on:
+   - **memory usage** (RSS and PSS of all processes),
+   - **CPU** (idle CPU, startup CPU, runtime CPU on the CPU micro-benchmark),
+   - **size** (on-disk size of the program and everything it needs at run time).
+   Startup latency is also tracked. Wine comparisons (`tests/bench.py`) are run when a change is
+   likely to affect these numbers, when a performance claim is made, and at milestones. Not every
+   change needs a Wine benchmark. Do not add one to routine fixes that clearly cannot affect
+   performance. If a change is suspected of making a number worse, measure that number.
+3. **Dynamic only as a last resort.** Dynamic linking is an exception. It is allowed only when no
+   other option is suitable for performance. When it cannot be avoided, keep the dynamic part as
+   close to static as possible: the smallest set of host libraries, loaded the fewest ways, with
+   nothing else pulled in.
+
+Correctness comes first within each goal. A faster program that runs wrongly is not a win.
+
+## Rules for the code
+
+- **General Win32 mechanisms only.** Runtime code (`runtime/`) must never contain behavior specific to
+  one application. `tests/no_overfit.sh` enforces this for the example apps. Respect the spirit of it
+  for every app, not only the ones the script names.
+- **No app names in new files.** New runtime files are named after the Win32 area they implement
+  (`user32_*.c`, `k32_*.c`, `gdi_*.c`), not after the program that first needed them. Existing
+  `stk_*.c` files are a known exception to clean up, not a pattern to copy.
+- **Each new capability gets a regression test** under `tests/` (see the existing `core_*.sh` and
+  `*_probe.c` pairs).
+- **Keep the static path working.** Any change to the runtime must still build and run the static
+  ELF path. A feature that only works through a dynamic exception must say so explicitly.
+- **Do not add new runtime dependencies** (libraries linked, dlopened or required from the host)
+  without an entry in the exceptions table below.
+
+## Dynamic exceptions
+
+Each exception must have: what is dynamic, why no static option is acceptable, its measured cost,
+and whether a plan exists to remove it. Adding one requires measurements showing that the static
+alternative was tried and is unsuitable for performance.
+
+| Exception | What is dynamic | Why | Status |
+|---|---|---|---|
+| OpenGL programs | libc (glibc), libGL, libX11, libpulse-simple via `dlopen` at run time | The GPU driver exists only as a host shared library. `--static` makes GL fail cleanly. | Open. See below. |
+
+Known work to keep the exception minimal:
+- Find out whether GL programs can be linked against a static libc without a second libc in the
+  process, or whether the host libc is unavoidable.
+- Find out whether the X11 and audio dlopens (`libX11`, `libpulse-simple`) can be replaced by the
+  runtime's own X11 wire client and a static audio path.
+- Measure GL programs against Wine. No GL benchmark exists yet, so the GL performance goal is
+  unverified.
+
+## Build, test and measure
+
+```sh
+make                                      # build/anywin and build/libanywin.o
+make test                                 # relink and run every tests/*.exe
+tests/no_overfit.sh                       # app-specific audit of runtime/
+make coverage                             # regenerate docs/COVERAGE.md and badges
+python3 -I tests/bench.py [runs]          # anywin vs Wine: startup, RSS/PSS, idle CPU, size
+```
+
+Profiling: `tools/prof/record.sh`, `tools/prof/attribute.py`, `tools/prof/report.sh` (see README).
+
+When a performance result is reported:
+- Compare against Wine on the same machine, with the same binaries.
+- Report medians of several runs and state the machine and commit.
+- Include memory, CPU, size and startup, not only the metric that improved.
+- State what was not measured. Do not claim a win on a program that was not benchmarked.
+
+## Working with the tree
+
+- `build*/` directories are scratch output. Do not commit them. `.gitignore` already excludes them.
+- Do not commit `.exe` files except `todo.exe`, which is tracked on purpose.
+- Keep `README.md` and `docs/COVERAGE.md` in sync with the code when coverage or the program list
+  changes.
