@@ -8,14 +8,17 @@
  * environment (the same one GetEnvironmentVariableW and getenv see) whenever it has changed. */
 #include "aw.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 extern char **environ;
 extern LPWSTR WINAPI __aw_kernel32_GetCommandLineW(void);
+extern LPSTR WINAPI __aw_kernel32_GetCommandLineA(void);
 extern void WINAPI __aw_kernel32_ExitProcess(UINT code);
 extern DWORD WINAPI __aw_kernel32_WaitForSingleObject(HANDLE h, DWORD ms);
 extern BOOL WINAPI __aw_kernel32_GetExitCodeProcess(HANDLE h, DWORD *code);
@@ -195,6 +198,29 @@ API(msvcrt, WCHAR *, _get_wide_winmain_command_line, (void))
     return (WCHAR *)p;
 }
 
+/* WinMain: the command line without the program name (same rules as the wide one) */
+API(msvcrt, char *, _get_narrow_winmain_command_line, (void))
+{
+    const char *cl = __aw_kernel32_GetCommandLineA();
+    if (!cl)
+        return NULL;
+    while (*cl == ' ' || *cl == '\t')
+        cl++;
+    if (*cl == '"') {
+        cl++;
+        while (*cl && *cl != '"')
+            cl++;
+        if (*cl == '"')
+            cl++;
+    } else {
+        while (*cl && *cl != ' ' && *cl != '\t')
+            cl++;
+    }
+    while (*cl == ' ' || *cl == '\t')
+        cl++;
+    return (char *)cl;
+}
+
 /* ---- wide environment ------------------------------------------------------------------ */
 
 static WCHAR **wenv_v;
@@ -369,6 +395,35 @@ API(msvcrt, int, _register_thread_local_exe_atexit_callback, (TLSCB cb))
     return 0;
 }
 
+/* signal() number a Windows exception code maps to (0: none) */
+static int xcpt_signal(DWORD code)
+{
+    switch (code) {
+    case 0xC0000005u: /* access violation */
+        return 11;
+    case 0xC000001Du: /* illegal instruction */
+        return 4;
+    case 0xC000008Eu: case 0xC000008Fu: case 0xC0000090u: case 0xC0000091u: case 0xC0000092u:
+    case 0xC0000093u: case 0xC0000094u: case 0xC0000095u: /* floating point and integer arithmetic */
+        return 8;
+    default:
+        return 0;
+    }
+}
+
+extern int aw_msvcrt_fault_signal(int ws);
+
+/* msvcrt.dll's top-level exception filter: a handler installed with signal() runs (execution then
+ * continues, -1); an exception without one is left to the next handler (0). */
+API(msvcrt, int, _XcptFilter, (DWORD code, void *info))
+{
+    (void)info;
+    int sig = xcpt_signal(code);
+    if (sig && aw_msvcrt_fault_signal(sig))
+        return -1; /* EXCEPTION_CONTINUE_EXECUTION */
+    return 0;      /* EXCEPTION_CONTINUE_SEARCH */
+}
+
 API(msvcrt, int, _seh_filter_exe, (DWORD code, void *info))
 {
     (void)code;
@@ -480,8 +535,31 @@ API(msvcrt, void, _invalid_parameter_noinfo_noreturn, (void))
     fatal_exit("Fatal error: invalid parameter passed to a C runtime function.");
 }
 
+typedef void(AWCALL *PURECALLHANDLER)(void);
+static PURECALLHANDLER purecall_handler;
+
+API(msvcrt, PURECALLHANDLER, _set_purecall_handler, (PURECALLHANDLER fn))
+{
+    return __atomic_exchange_n(&purecall_handler, fn, __ATOMIC_SEQ_CST);
+}
+
+/* The secure CRT functions report a bad argument through the invalid-parameter handler. Without a
+ * handler the process would be terminated by the CRT; here an unset handler is treated as "returned":
+ * the caller sets errno and fails. Returns 1 when a handler ran. */
+int aw_invalid_parameter_soft(void)
+{
+    IPHANDLER h = current_ip_handler();
+    if (!h)
+        return 0;
+    h(NULL, NULL, NULL, 0, 0);
+    return 1;
+}
+
 API(msvcrt, void, _purecall, (void))
 {
+    PURECALLHANDLER h = __atomic_load_n(&purecall_handler, __ATOMIC_SEQ_CST);
+    if (h)
+        h();
     fatal_exit("R6025\n- pure virtual function call");
 }
 
@@ -503,6 +581,23 @@ API(msvcrt, int, __uncaught_exception, (void))
 API(msvcrt, int, __uncaught_exceptions, (void))
 {
     return 0;
+}
+
+extern void WINAPI __aw_msvcrt__assert(const char *msg, const char *file, unsigned line);
+
+API(msvcrt, void, _wassert, (const WCHAR *msg, const WCHAR *file, unsigned line))
+{
+    char *m = msg ? aw_w2u(msg, -1) : NULL, *f = file ? aw_w2u(file, -1) : NULL;
+    __aw_msvcrt__assert(m, f, line);
+    free(m);
+    free(f);
+}
+
+extern BOOL WINAPI __aw_kernel32_InitializeCriticalSectionEx(void *cs, DWORD spin, DWORD flags);
+
+API(msvcrt, BOOL, __vcrt_InitializeCriticalSectionEx, (void *cs, DWORD spin, DWORD flags))
+{
+    return __aw_kernel32_InitializeCriticalSectionEx(cs, spin, flags);
 }
 
 /* type_info names are released with the process */
@@ -588,12 +683,13 @@ static int sb_add(struct sbuf *b, const char *s, size_t n)
 }
 
 /* One argument as the CRT writes it into a command line: quoted when empty or when it holds
- * white space, backslashes before a quote doubled. */
+ * white space or a quote; inside the quotes a quote is escaped and the backslashes before it (or
+ * before the closing quote) are doubled. */
 static int add_arg(struct sbuf *b, const char *a)
 {
     int quote = !*a;
     for (const char *p = a; *p; p++)
-        if (*p == ' ' || *p == '\t')
+        if (*p == ' ' || *p == '\t' || *p == '"')
             quote = 1;
     if (!quote)
         return sb_add(b, a, strlen(a));
@@ -741,6 +837,228 @@ API(msvcrt, intptr_t, _cwait, (int *termstat, intptr_t handle, int action))
     if (termstat)
         *termstat = (int)code;
     return handle;
+}
+
+/* ---- _popen / _pclose ------------------------------------------------------------------ */
+
+extern BOOL WINAPI __aw_kernel32_CreatePipe(HANDLE *rd, HANDLE *wr, void *sa, DWORD size);
+extern void *WINAPI __aw_msvcrt__fdopen(int fd, const char *mode);
+extern int WINAPI __aw_msvcrt_fclose(void *f);
+extern HANDLE aw_std_handle(int which);
+
+struct popen_rec {
+    void *stream;
+    HANDLE proc;
+    struct popen_rec *next;
+};
+static struct popen_rec *popen_list;
+static pthread_mutex_t popen_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Shell syntax outside quotes (redirection, pipes, command separators, variables) means the command
+ * needs a shell, as it needs cmd.exe on Windows. */
+static int needs_shell(const char *cmd)
+{
+    int inq = 0;
+    for (const char *p = cmd; *p; p++) {
+        if (*p == '"')
+            inq = !inq;
+        else if (!inq && strchr("|&<>;$`\n", *p))
+            return 1;
+    }
+    return 0;
+}
+
+/* the first token of a command line (MSVC rules: a leading quote runs to the next quote); *rest is
+ * set to what follows it */
+static char *first_token(const char *cmd, const char **rest)
+{
+    while (*cmd == ' ' || *cmd == '\t')
+        cmd++;
+    const char *e = cmd, *after;
+    if (*cmd == '"') {
+        cmd++;
+        e = cmd;
+        while (*e && *e != '"')
+            e++;
+        after = *e ? e + 1 : e;
+    } else {
+        while (*e && *e != ' ' && *e != '\t')
+            e++;
+        after = e;
+    }
+    *rest = after;
+    return strndup(cmd, (size_t)(e - cmd));
+}
+
+static int is_exe_file(const char *path)
+{
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+}
+
+/* A program the runtime can start (an executable file) is started directly through CreateProcess
+ * with the Windows command line as given. Anything else (shell built-ins, pipelines, redirections)
+ * goes to /bin/sh, as system() does; there a leading program path in Windows form is first mapped to
+ * the file it names. */
+static int popen_start(const char *cmd, int want_read, void **stream, const char *mode)
+{
+    HANDLE rd = NULL, wr = NULL;
+    if (!__aw_kernel32_CreatePipe(&rd, &wr, NULL, 0)) {
+        errno = EMFILE;
+        return -1;
+    }
+    HANDLE child_end = want_read ? wr : rd, parent_end = want_read ? rd : wr;
+
+    const char *app = NULL, *rest = cmd;
+    char *tok = first_token(cmd, &rest), *tokpath = tok && *tok ? aw_unix_path(tok) : NULL;
+    struct sbuf cl = {0}, sh = {0};
+    int exe = is_exe_file(tokpath);
+    int shell = needs_shell(cmd) || !exe;
+    if (shell) {
+        const char *text = cmd;
+        if (exe) { /* 'C:\dir\prog.exe' args... -> '/mapped/prog' args... */
+            sb_add(&sh, "'", 1);
+            for (const char *p = tokpath; *p; p++)
+                if (*p == '\'')
+                    sb_add(&sh, "'\\''", 4);
+                else
+                    sb_add(&sh, p, 1);
+            sb_add(&sh, "'", 1);
+            sb_add(&sh, rest, strlen(rest));
+            text = sh.p;
+        }
+        app = "/bin/sh";
+        if (!text || sb_add(&cl, "sh -c ", 6) || add_arg(&cl, text)) {
+            errno = ENOMEM;
+            goto fail;
+        }
+    } else {
+        app = tok;
+        if (sb_add(&cl, cmd, strlen(cmd))) {
+            errno = ENOMEM;
+            goto fail;
+        }
+    }
+
+
+    uint8_t si[104], pi[24];
+    memset(si, 0, sizeof si);
+    memset(pi, 0, sizeof pi);
+    *(uint32_t *)si = sizeof si;
+    *(uint32_t *)(si + 60) = 0x100; /* STARTF_USESTDHANDLES */
+    *(HANDLE *)(si + 80) = want_read ? aw_std_handle(0) : child_end;
+    *(HANDLE *)(si + 88) = want_read ? child_end : aw_std_handle(1);
+    *(HANDLE *)(si + 96) = aw_std_handle(2);
+    fflush(NULL);
+    if (!__aw_kernel32_CreateProcessA(app, cl.p, NULL, NULL, TRUE, 0, NULL, NULL, si, pi)) {
+        DWORD e = aw_get_last_error();
+        errno = (e == 2 || e == 3) ? ENOENT : ENOEXEC;
+        goto fail;
+    }
+    __aw_kernel32_CloseHandle(*(HANDLE *)(pi + 8));
+    __aw_kernel32_CloseHandle(child_end); /* the parent must not hold the child's end, or EOF never comes */
+
+    int fd = fcntl(aw_handle_fd(parent_end), F_DUPFD_CLOEXEC, 3);
+    __aw_kernel32_CloseHandle(parent_end);
+    void *f = fd >= 0 ? __aw_msvcrt__fdopen(fd, mode) : NULL;
+    if (!f) {
+        if (fd >= 0)
+            close(fd);
+        HANDLE hp = *(HANDLE *)pi;
+        __aw_kernel32_WaitForSingleObject(hp, 0xffffffffu);
+        __aw_kernel32_CloseHandle(hp);
+        free(tok);
+        free(tokpath);
+        free(cl.p);
+        free(sh.p);
+        return -1;
+    }
+    struct popen_rec *r = malloc(sizeof *r);
+    if (r) {
+        r->stream = f;
+        r->proc = *(HANDLE *)pi;
+        pthread_mutex_lock(&popen_lock);
+        r->next = popen_list;
+        popen_list = r;
+        pthread_mutex_unlock(&popen_lock);
+    } else {
+        __aw_kernel32_CloseHandle(*(HANDLE *)pi); /* the exit status is lost, the stream still works */
+    }
+    free(tok);
+    free(tokpath);
+    free(cl.p);
+    free(sh.p);
+    *stream = f;
+    return 0;
+fail:
+    __aw_kernel32_CloseHandle(rd);
+    __aw_kernel32_CloseHandle(wr);
+    free(tok);
+    free(tokpath);
+    free(cl.p);
+    free(sh.p);
+    return -1;
+}
+
+API(msvcrt, void *, _popen, (const char *cmd, const char *mode))
+{
+    if (!cmd || !mode || (mode[0] != 'r' && mode[0] != 'w')) {
+        errno = EINVAL;
+        return NULL;
+    }
+    for (const char *m = mode + 1; *m; m++)
+        if (*m != 't' && *m != 'b' && *m != ' ') {
+            errno = EINVAL;
+            return NULL;
+        }
+    void *f = NULL;
+    char m[3] = {mode[0], 'b', 0};
+    return popen_start(cmd, mode[0] == 'r', &f, m) == 0 ? f : NULL;
+}
+
+API(msvcrt, void *, _wpopen, (const WCHAR *cmd, const WCHAR *mode))
+{
+    if (!cmd || !mode) {
+        errno = EINVAL;
+        return NULL;
+    }
+    char *c = aw_w2u(cmd, -1);
+    char m[8] = {0};
+    for (int i = 0; mode[i] && i < 7; i++)
+        m[i] = (char)mode[i];
+    void *f = c ? __aw_msvcrt__popen(c, m) : NULL;
+    free(c);
+    return f;
+}
+
+/* closes the stream, waits for the command and returns its exit status */
+API(msvcrt, int, _pclose, (void *f))
+{
+    if (!f) {
+        errno = EINVAL;
+        return -1;
+    }
+    HANDLE proc = NULL;
+    pthread_mutex_lock(&popen_lock);
+    for (struct popen_rec **pp = &popen_list; *pp; pp = &(*pp)->next)
+        if ((*pp)->stream == f) {
+            struct popen_rec *r = *pp;
+            *pp = r->next;
+            proc = r->proc;
+            free(r);
+            break;
+        }
+    pthread_mutex_unlock(&popen_lock);
+    if (!proc) {
+        errno = ECHILD;
+        return -1;
+    }
+    __aw_msvcrt_fclose(f);
+    DWORD code = 0;
+    __aw_kernel32_WaitForSingleObject(proc, 0xffffffffu);
+    __aw_kernel32_GetExitCodeProcess(proc, &code);
+    __aw_kernel32_CloseHandle(proc);
+    return (int)code;
 }
 
 /* ---- time ----------------------------------------------------------------------------- */

@@ -621,7 +621,8 @@ API(kernel32, DWORD, ExpandEnvironmentStringsA, (const char *src, char *dst, DWO
 /* ------------------------------------------------------------------ */
 #define FAKE_MAGIC 0x46414b45u
 typedef struct aw_fake_module {
-    uint8_t hdr[0x400];
+    uint8_t *image; /* the HMODULE: PE headers and an export directory of the runtime's exports */
+    size_t image_size;
     uint32_t magic;
     int refs;
     char name[64];
@@ -631,29 +632,163 @@ typedef struct aw_fake_module {
 static aw_fake_module *fakes;
 static pthread_mutex_t fake_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static void fake_fill(aw_fake_module *fm, const char *name)
+void aw_ldr_add_module(void *base, uint32_t size, void *entry, const char *winpath); /* ntdll_ldr.c */
+
+/* ---- in-memory images of the system modules ----
+ * A system module (kernel32, ntdll, user32, ...) is a small PE image the runtime builds on first use:
+ * MZ/PE headers and one .edata section whose export directory lists every runtime export of the
+ * namespace, sorted by name (as the Windows loader requires for its binary search). Programs that
+ * walk the export table themselves (found through PEB.Ldr or GetModuleHandle) then reach the
+ * runtime's functions and data. Export addresses are 32-bit RVAs, so the image is placed below the
+ * runtime's own ELF image, within 4 GiB of every export; when no such address is free the image
+ * keeps its headers and an empty export table. */
+extern char __executable_start[], _end[];
+
+typedef struct {
+    const char *name;
+    void *addr;
+} fake_exp;
+
+static int fake_exp_cmp(const void *a, const void *b)
 {
-    uint8_t *h = fm->hdr;
-    memset(h, 0, sizeof fm->hdr);
-    h[0] = 'M';
-    h[1] = 'Z';
-    *(uint32_t *)(h + 0x3c) = 0x80;
-    memcpy(h + 0x80, "PE\0\0", 4);
-    uint8_t *coff = h + 0x84;
+    return strcmp(((const fake_exp *)a)->name, ((const fake_exp *)b)->name);
+}
+
+/* a 64 KiB-aligned free range of `size` bytes below the runtime image; fake_lock held */
+static uint8_t *low_image_alloc(size_t size)
+{
+    static uintptr_t next; /* images are placed downwards from the runtime image */
+    uintptr_t top = next ? next : ((uintptr_t)__executable_start & ~(uintptr_t)0xffff);
+    for (uintptr_t a = (top - size) & ~(uintptr_t)0xffff; a >= 0x10000 && a < top; a -= 0x10000) {
+        void *p = mmap((void *)a, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                       -1, 0);
+        if (p == (void *)a) {
+            next = a;
+            return p;
+        }
+        if (p != MAP_FAILED)
+            munmap(p, size);
+    }
+    return NULL;
+}
+
+static aw_fake_module *fake_build(const char *name)
+{
+    size_t nexp = 0, cap = 64, strbytes = 0;
+    fake_exp *ex = malloc(cap * sizeof *ex);
+    if (!ex)
+        return NULL;
+    for (const struct aw_export *e = __start_aw_exports; e < __stop_aw_exports; e++)
+        if (!strcmp(e->module, name)) {
+            if (nexp == cap) {
+                fake_exp *n = realloc(ex, (cap *= 2) * sizeof *ex);
+                if (!n) {
+                    free(ex);
+                    return NULL;
+                }
+                ex = n;
+            }
+            ex[nexp++] = (fake_exp){e->name, e->addr};
+        }
+    qsort(ex, nexp, sizeof *ex, fake_exp_cmp);
+    size_t k = 0; /* one entry per name (an export can be registered twice, e.g. an alias) */
+    for (size_t i = 0; i < nexp; i++)
+        if (!k || strcmp(ex[k - 1].name, ex[i].name))
+            ex[k++] = ex[i];
+    nexp = k;
+    for (size_t i = 0; i < nexp; i++)
+        strbytes += strlen(ex[i].name) + 1;
+    char dllname[80];
+    snprintf(dllname, sizeof dllname, "%s.dll", name);
+
+    const uint32_t edata = 0x1000;
+    size_t esize = 40 + nexp * 10 + strlen(dllname) + 1 + strbytes;
+    size_t total = (edata + esize + 0xfff) & ~(size_t)0xfff;
+    uint8_t *img = low_image_alloc(total);
+    int with_exports = img && (uintptr_t)_end - (uintptr_t)img < 0xffffffffu;
+    if (!img) {
+        total = 0x1000;
+        img = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (img == MAP_FAILED) {
+            free(ex);
+            return NULL;
+        }
+        TRACE("system module %s: no address below the runtime, no export directory", dllname);
+    }
+
+    /* headers */
+    img[0] = 'M';
+    img[1] = 'Z';
+    *(uint32_t *)(img + 0x3c) = 0x80;
+    memcpy(img + 0x80, "PE\0\0", 4);
+    uint8_t *coff = img + 0x84;
     *(uint16_t *)(coff) = 0x8664;
-    *(uint16_t *)(coff + 16) = 0xf0;
-    *(uint16_t *)(coff + 18) = 0x2022;
+    *(uint16_t *)(coff + 2) = with_exports ? 1 : 0; /* NumberOfSections */
+    *(uint16_t *)(coff + 16) = 0xf0;                /* SizeOfOptionalHeader */
+    *(uint16_t *)(coff + 18) = 0x2022;              /* EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL */
     uint8_t *opt = coff + 20;
     *(uint16_t *)opt = 0x20b;
     *(uint8_t *)(opt + 2) = 14;
-    *(uint64_t *)(opt + 24) = (uint64_t)(uintptr_t)fm;
-    *(uint32_t *)(opt + 32) = 0x1000;
-    *(uint32_t *)(opt + 36) = 0x200;
-    *(uint32_t *)(opt + 56) = 0x1000;
-    *(uint32_t *)(opt + 60) = 0x200;
-    *(uint16_t *)(opt + 68) = 3;
-    *(uint32_t *)(opt + 108) = 16;
+    *(uint64_t *)(opt + 24) = (uint64_t)(uintptr_t)img; /* ImageBase */
+    *(uint32_t *)(opt + 32) = 0x1000;                   /* SectionAlignment */
+    *(uint32_t *)(opt + 36) = 0x200;                    /* FileAlignment */
+    *(uint16_t *)(opt + 40) = 10;                       /* MajorOperatingSystemVersion */
+    *(uint16_t *)(opt + 44) = 10;                       /* MajorImageVersion */
+    *(uint16_t *)(opt + 48) = 10;                       /* MajorSubsystemVersion */
+    *(uint32_t *)(opt + 56) = (uint32_t)total;          /* SizeOfImage */
+    *(uint32_t *)(opt + 60) = 0x400;                    /* SizeOfHeaders */
+    *(uint16_t *)(opt + 68) = 3;                        /* IMAGE_SUBSYSTEM_WINDOWS_CUI */
+    *(uint16_t *)(opt + 70) = 0x4160;                   /* DYNAMIC_BASE | NX_COMPAT | HIGH_ENTROPY_VA | GUARD_CF */
+    *(uint32_t *)(opt + 108) = 16;                      /* NumberOfRvaAndSizes */
+
+    if (with_exports) {
+        *(uint32_t *)(opt + 112) = edata; /* DataDirectory[EXPORT] */
+        *(uint32_t *)(opt + 116) = (uint32_t)esize;
+        uint8_t *sh = opt + 0xf0; /* the .edata section header */
+        memcpy(sh, ".edata", 6);
+        *(uint32_t *)(sh + 8) = (uint32_t)esize;
+        *(uint32_t *)(sh + 12) = edata;
+        *(uint32_t *)(sh + 16) = (uint32_t)((esize + 0x1ff) & ~(size_t)0x1ff);
+        *(uint32_t *)(sh + 20) = 0x400;
+        *(uint32_t *)(sh + 36) = 0x40000040u; /* INITIALIZED_DATA | MEM_READ */
+
+        uint8_t *ed = img + edata;
+        uint32_t eat = edata + 40, enpt = eat + (uint32_t)nexp * 4, eot = enpt + (uint32_t)nexp * 4;
+        uint32_t estr = eot + (uint32_t)nexp * 2;
+        *(uint32_t *)(ed + 12) = estr;            /* Name */
+        *(uint32_t *)(ed + 16) = 1;               /* Base (ordinal of the first function) */
+        *(uint32_t *)(ed + 20) = (uint32_t)nexp;  /* NumberOfFunctions */
+        *(uint32_t *)(ed + 24) = (uint32_t)nexp;  /* NumberOfNames */
+        *(uint32_t *)(ed + 28) = eat;             /* AddressOfFunctions */
+        *(uint32_t *)(ed + 32) = enpt;            /* AddressOfNames */
+        *(uint32_t *)(ed + 36) = eot;             /* AddressOfNameOrdinals */
+        uint32_t sp = estr;
+        size_t l = strlen(dllname) + 1;
+        memcpy(img + sp, dllname, l);
+        sp += (uint32_t)l;
+        for (size_t i = 0; i < nexp; i++) {
+            *(uint32_t *)(img + eat + i * 4) = (uint32_t)((uintptr_t)ex[i].addr - (uintptr_t)img);
+            *(uint32_t *)(img + enpt + i * 4) = sp;
+            *(uint16_t *)(img + eot + i * 2) = (uint16_t)i;
+            l = strlen(ex[i].name) + 1;
+            memcpy(img + sp, ex[i].name, l);
+            sp += (uint32_t)l;
+        }
+    }
+    free(ex);
+    mprotect(img, total, PROT_READ);
+
+    aw_fake_module *fm = calloc(1, sizeof *fm);
+    if (!fm) {
+        munmap(img, total);
+        return NULL;
+    }
+    fm->image = img;
+    fm->image_size = total;
+    fm->magic = FAKE_MAGIC;
+    fm->refs = 1;
     snprintf(fm->name, sizeof fm->name, "%s", name);
+    return fm;
 }
 
 static aw_fake_module *fake_get(const char *name, int create)
@@ -666,14 +801,18 @@ static aw_fake_module *fake_get(const char *name, int create)
         }
     aw_fake_module *fm = NULL;
     if (create && has_exports(name)) {
-        fm = calloc(1, sizeof *fm);
-        fake_fill(fm, name);
-        fm->magic = FAKE_MAGIC;
-        fm->refs = 1;
-        fm->next = fakes;
-        fakes = fm;
+        fm = fake_build(name);
+        if (fm) {
+            fm->next = fakes;
+            fakes = fm;
+        }
     }
     pthread_mutex_unlock(&fake_lock);
+    if (fm) { /* a new system module is listed in PEB.Ldr like a loaded DLL */
+        char path[128];
+        snprintf(path, sizeof path, "C:\\windows\\system32\\%s.dll", fm->name);
+        aw_ldr_add_module(fm->image, (uint32_t)fm->image_size, NULL, path);
+    }
     return fm;
 }
 
@@ -683,7 +822,7 @@ static aw_fake_module *fake_from_handle(HMODULE h)
         return NULL;
     pthread_mutex_lock(&fake_lock);
     for (aw_fake_module *fm = fakes; fm; fm = fm->next)
-        if ((HMODULE)fm == h && fm->magic == FAKE_MAGIC) {
+        if ((HMODULE)fm->image == h && fm->magic == FAKE_MAGIC) {
             pthread_mutex_unlock(&fake_lock);
             return fm;
         }
@@ -692,7 +831,11 @@ static aw_fake_module *fake_from_handle(HMODULE h)
 }
 
 /* ---- system fakes for modules.c (embedded modules are looked up first there) ---- */
-HMODULE aw_fake_load(const char *name) { return (HMODULE)fake_get(aw_normalize_module(name), 1); }
+HMODULE aw_fake_load(const char *name)
+{
+    aw_fake_module *fm = fake_get(aw_normalize_module(name), 1);
+    return fm ? (HMODULE)fm->image : NULL;
+}
 int aw_fake_is(const void *h) { return fake_from_handle((HMODULE)h) != NULL; }
 const char *aw_fake_name(const void *h)
 {
@@ -711,8 +854,10 @@ int aw_fake_free(const void *h)
 HMODULE aw_fake_from_addr(uint64_t a)
 {
     for (const struct aw_export *e = __start_aw_exports; e < __stop_aw_exports; e++)
-        if ((uint64_t)(uintptr_t)e->addr == a)
-            return (HMODULE)fake_get(e->module, 1);
+        if ((uint64_t)(uintptr_t)e->addr == a) {
+            aw_fake_module *fm = fake_get(e->module, 1);
+            return fm ? (HMODULE)fm->image : NULL;
+        }
     return NULL;
 }
 void *aw_fake_proc(const void *h, const char *name, uint32_t ord, int by_ord)
@@ -870,6 +1015,8 @@ void aw_file_close(aw_object *o)
 {
     int fd = aw_obj_fd(o);
     char **path = aw_obj_path(o);
+    if (aw_obj_type(o) == H_FILE)
+        aw_dirwatch_release(o);
     if (aw_obj_type(o) == H_FIND) {
         aw_find_release(*aw_obj_ext(o)); /* file.c: DIR and pattern of a FindFirstFile handle */
         *aw_obj_ext(o) = NULL;

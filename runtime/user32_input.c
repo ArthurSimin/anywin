@@ -564,6 +564,16 @@ void aw_input_dispatch(aw_plat_event *ev)
 {
     if (aw_tray_handle_event && aw_tray_handle_event(ev))
         return;
+    if (aw_hook_mask & (AW_HOOK_BIT(13) | AW_HOOK_BIT(14))) { /* low-level hooks see input first */
+        if (ev->type == PEV_KEYDOWN || ev->type == PEV_KEYUP) {
+            if ((aw_hook_mask & AW_HOOK_BIT(13)) && aw_hooks_ll_key(ev))
+                return;
+        } else if (ev->type == PEV_BUTTONDOWN || ev->type == PEV_BUTTONUP || ev->type == PEV_MOTION ||
+                   ev->type == PEV_WHEEL) {
+            if ((aw_hook_mask & AW_HOOK_BIT(14)) && aw_hooks_ll_mouse(ev))
+                return;
+        }
+    }
     aw_win *w = aw_win_from_xwin(ev->win);
     switch (ev->type) {
     case PEV_EXPOSE:

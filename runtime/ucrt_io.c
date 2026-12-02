@@ -44,6 +44,85 @@ static pthread_mutex_t fd_lock = PTHREAD_MUTEX_INITIALIZER;
 #define O_U16TEXT_ 0x20000
 #define O_U8TEXT_ 0x40000
 
+/* ---- msvcrt.dll's low-level io table ---------------------------------------------------------
+ * The old CRT's headers expose its descriptor table: __pioinfo[fd >> 5] points at 32 ioinfo
+ * structures (0x58 bytes on x64) and _osfile(fd) / _pioinfo(fd) read them directly. The table here
+ * mirrors the runtime's descriptors for fds below 2048: osfile has FOPEN (and FTEXT / FDEV / FPIPE
+ * where known) for an open descriptor, osfhnd the kernel32 HANDLE once _get_osfhandle or
+ * _open_osfhandle has bound one (-1 before that, as for a closed descriptor). Blocks beyond the
+ * first are allocated when a descriptor in them is first opened; every other slot is NULL, as in the
+ * old CRT. __badioinfo is the entry for a descriptor that is not open. */
+
+typedef struct {
+    intptr_t osfhnd;        /* 0x00 */
+    unsigned char osfile;   /* 0x08 */
+    char pipech;            /* 0x09 */
+    int lockinitflag;       /* 0x0c */
+    unsigned char lock[40]; /* 0x10 CRITICAL_SECTION */
+    char textmode;          /* 0x38 */
+    char pipech2[2];        /* 0x39 */
+    int64_t startpos;       /* 0x40 */
+    int utf8translations;   /* 0x48 */
+    char dbcsBuffer;        /* 0x4c */
+    int dbcsBufferUsed;     /* 0x50 */
+} aw_ioinfo;
+_Static_assert(sizeof(aw_ioinfo) == 0x58, "msvcrt ioinfo size");
+typedef aw_ioinfo *aw_pioinfo_tab[64];
+typedef aw_ioinfo aw_badioinfo_arr[32];
+
+#define IOI_FOPEN 0x01
+#define IOI_FPIPE 0x08
+#define IOI_FDEV 0x40
+#define IOI_FTEXT 0x80
+
+static aw_ioinfo ioinfo_block0[32];
+APIDATA(msvcrt, aw_pioinfo_tab, __pioinfo);
+APIDATA(msvcrt, aw_badioinfo_arr, __badioinfo);
+
+static void ioinfo_reset(aw_ioinfo *e)
+{
+    memset(e, 0, sizeof *e);
+    e->osfhnd = -1;
+    e->pipech = 10;
+    e->textmode = 0;
+}
+
+/* fd opened (osfile != 0) or closed (osfile == 0); h is the bound HANDLE or NULL when none yet */
+static void ioinfo_update(int fd, HANDLE h, unsigned char osfile)
+{
+    if (fd < 0 || fd >= 64 * 32)
+        return;
+    aw_ioinfo **slot = &__aw_msvcrt___pioinfo[fd >> 5];
+    if (!*slot) {
+        if (!osfile)
+            return;
+        *slot = malloc(32 * sizeof(aw_ioinfo));
+        if (!*slot)
+            return;
+        for (int i = 0; i < 32; i++)
+            ioinfo_reset(*slot + i);
+    }
+    aw_ioinfo *e = *slot + (fd & 31);
+    if (!osfile) {
+        ioinfo_reset(e);
+        return;
+    }
+    e->osfile = osfile;
+    if (h)
+        e->osfhnd = (intptr_t)h;
+}
+
+__attribute__((constructor)) static void ioinfo_init(void)
+{
+    for (int i = 0; i < 32; i++) {
+        ioinfo_reset(&ioinfo_block0[i]);
+        ioinfo_reset(&__aw_msvcrt___badioinfo[i]);
+    }
+    __aw_msvcrt___pioinfo[0] = ioinfo_block0;
+    for (int fd = 0; fd < 3; fd++)
+        ioinfo_block0[fd].osfile = (unsigned char)(IOI_FOPEN | (isatty(fd) ? IOI_FDEV : 0));
+}
+
 static void set_doserr(void)
 {
     *__aw_msvcrt___doserrno() = (int)aw_errno_to_win(errno);
@@ -69,6 +148,7 @@ void aw_crt_note_open(int fd, int oflag)
     pthread_mutex_lock(&fd_lock);
     fd_mode[fd] = m;
     fd_handle[fd] = NULL;
+    ioinfo_update(fd, NULL, (unsigned char)(IOI_FOPEN | ((m & O_BINARY_) || !(m & O_TEXT_) ? 0 : IOI_FTEXT)));
     pthread_mutex_unlock(&fd_lock);
 }
 
@@ -82,6 +162,7 @@ int aw_crt_close(int fd)
         h = fd_handle[fd];
         fd_handle[fd] = NULL;
         fd_mode[fd] = 0;
+        ioinfo_update(fd, NULL, 0);
         pthread_mutex_unlock(&fd_lock);
     }
     if (h && aw_handle_fd(h) == fd) {
@@ -104,8 +185,10 @@ API(msvcrt, intptr_t, _get_osfhandle, (int fd))
     }
     if (fd < 3) {
         HANDLE h = aw_std_handle(fd);
-        if (h && aw_handle_fd(h) == fd)
+        if (h && aw_handle_fd(h) == fd) {
+            ioinfo_update(fd, h, (unsigned char)(IOI_FOPEN | (isatty(fd) ? IOI_FDEV : 0)));
             return (intptr_t)h;
+        }
     }
     pthread_mutex_lock(&fd_lock);
     HANDLE h = fd < MAXFD ? fd_handle[fd] : NULL;
@@ -130,6 +213,8 @@ API(msvcrt, intptr_t, _get_osfhandle, (int fd))
     }
     if (fd < MAXFD)
         fd_handle[fd] = h;
+    if (fd < 2048)
+        ioinfo_update(fd, h, (unsigned char)(IOI_FOPEN | (isatty(fd) ? IOI_FDEV : 0)));
     pthread_mutex_unlock(&fd_lock);
     return (intptr_t)h;
 }
@@ -146,6 +231,8 @@ API(msvcrt, int, _open_osfhandle, (intptr_t handle, int flags))
         pthread_mutex_lock(&fd_lock);
         fd_handle[fd] = (HANDLE)handle;
         fd_mode[fd] = (unsigned)flags & (O_TEXT_ | O_BINARY_ | O_WTEXT_ | O_U16TEXT_ | O_U8TEXT_);
+        ioinfo_update(fd, (HANDLE)handle,
+                      (unsigned char)(IOI_FOPEN | ((flags & O_TEXT_) ? IOI_FTEXT : 0) | (isatty(fd) ? IOI_FDEV : 0)));
         pthread_mutex_unlock(&fd_lock);
     }
     return fd;

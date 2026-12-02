@@ -134,7 +134,50 @@ static BOOL unlock_mem(void *h)
     return FALSE;
 }
 
+/* GlobalReAlloc / LocalReAlloc. A moveable block keeps its handle and its memory may move. A fixed
+ * block moves only when GMEM_MOVEABLE is passed, otherwise it must fit where it is. GMEM_ZEROINIT
+ * clears the bytes past the old size; GMEM_MODIFY changes only the flags (a no-op here). */
+#ifndef GMEM_MODIFY
+#define GMEM_MODIFY 0x80
+#endif
+static void *realloc_mem(void *h, SIZE_T bytes, DWORD flags)
+{
+    if (!h)
+        return fail(ERR_INVALID_HANDLE), NULL;
+    if (flags & GMEM_MODIFY)
+        return h;
+    SIZE_T want = bytes ? bytes : 1;
+    pthread_mutex_lock(&mem_lock);
+    struct moveable *m = find_moveable(h);
+    if (m) {
+        void *p = realloc(m->ptr, want);
+        if (!p) {
+            pthread_mutex_unlock(&mem_lock);
+            return fail(ERR_NOT_ENOUGH_MEMORY), NULL;
+        }
+        if ((flags & GMEM_ZEROINIT) && want > m->size)
+            memset((char *)p + m->size, 0, want - m->size);
+        m->ptr = p;
+        m->size = bytes;
+        pthread_mutex_unlock(&mem_lock);
+        return h;
+    }
+    pthread_mutex_unlock(&mem_lock);
+    SIZE_T old = malloc_usable_size(h);
+    if (want <= old) /* fits in place */
+        return h;
+    if (!(flags & GMEM_MOVEABLE))
+        return fail(ERR_NOT_ENOUGH_MEMORY), NULL;
+    void *p = realloc(h, want);
+    if (!p)
+        return fail(ERR_NOT_ENOUGH_MEMORY), NULL;
+    if (flags & GMEM_ZEROINIT)
+        memset((char *)p + old, 0, want - old);
+    return p;
+}
+
 API(kernel32, HGLOBAL, GlobalAlloc, (DWORD flags, SIZE_T bytes)) { return alloc_mem(flags, bytes); }
+API(kernel32, HGLOBAL, GlobalReAlloc, (HGLOBAL h, SIZE_T bytes, DWORD flags)) { return realloc_mem(h, bytes, flags); }
 API(kernel32, HGLOBAL, GlobalFree, (HGLOBAL h)) { return free_mem(h); }
 API(kernel32, LPVOID, GlobalLock, (HGLOBAL h)) { return lock_mem(h); }
 API(kernel32, BOOL, GlobalUnlock, (HGLOBAL h)) { return unlock_mem(h); }
@@ -150,6 +193,7 @@ API(kernel32, SIZE_T, GlobalSize, (HGLOBAL h))
     return m ? n : malloc_usable_size(h);
 }
 API(kernel32, HLOCAL, LocalAlloc, (DWORD flags, SIZE_T bytes)) { return alloc_mem(flags, bytes); }
+API(kernel32, HLOCAL, LocalReAlloc, (HLOCAL h, SIZE_T bytes, DWORD flags)) { return realloc_mem(h, bytes, flags); }
 API(kernel32, HLOCAL, LocalFree, (HLOCAL h)) { return free_mem(h); }
 API(kernel32, LPVOID, LocalLock, (HLOCAL h)) { return lock_mem(h); }
 API(kernel32, BOOL, LocalUnlock, (HLOCAL h)) { return unlock_mem(h); }
@@ -257,13 +301,11 @@ API(kernel32, BOOL, Beep, (DWORD freq, DWORD dur))
 }
 
 /* ---- unwinding ----------------------------------------------------------------- */
-/* Module lookup by program counter is not kept by the runtime: no module is reported. */
+/* module lookup by program counter: the module table answers (modules.c) */
+void *WINAPI __aw_ntdll_RtlPcToFileHeader(void *pc, void **base);
 API(kernel32, void *, RtlPcToFileHeader, (void *pc, void **base))
 {
-    (void)pc;
-    if (base)
-        *base = NULL;
-    return NULL;
+    return __aw_ntdll_RtlPcToFileHeader(pc, base);
 }
 
 /* ---- time ------------------------------------------------------------------------- */
@@ -287,6 +329,56 @@ API(kernel32, BOOL, LocalFileTimeToFileTime, (const FILETIME *local, FILETIME *u
         return fail(ERR_INVALID_PARAMETER), FALSE;
     int64_t delta = (int64_t)lt.tm_gmtoff * 10000000ll;
     ft_store(utc, (uint64_t)((int64_t)v - delta));
+    return TRUE;
+}
+
+/* UTC to local time with the UTC offset in force at that instant (inverse of LocalFileTimeToFileTime) */
+API(kernel32, BOOL, FileTimeToLocalFileTime, (const FILETIME *utc, FILETIME *local))
+{
+    if (!utc || !local)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    uint64_t v = ft_value(*utc);
+    if (v >= 0x8000000000000000ull)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    time_t secs = (time_t)(v / 10000000ull) - (time_t)11644473600ll;
+    struct tm lt;
+    if (!localtime_r(&secs, &lt))
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    int64_t r = (int64_t)v + (int64_t)lt.tm_gmtoff * 10000000ll;
+    if (r < 0)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    ft_store(local, (uint64_t)r);
+    return TRUE;
+}
+
+/* FILETIME (100 ns ticks since 1601-01-01) to calendar fields, proleptic Gregorian, no time zone */
+API(kernel32, BOOL, FileTimeToSystemTime, (const FILETIME *ft, SYSTEMTIME *st))
+{
+    if (!ft || !st)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    uint64_t v = ft_value(*ft);
+    if (v >= 0x8000000000000000ull)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    uint64_t ms_total = v / 10000ull;
+    uint64_t days = ms_total / 86400000ull, ms_day = ms_total % 86400000ull;
+    st->wDayOfWeek = (WORD)((days + 1) % 7); /* 1601-01-01 was a Monday */
+    /* days since 1600-03-01, the start of a 400-year cycle with the leap day last */
+    int64_t zz = (int64_t)days + 306;
+    int64_t era = (zz >= 0 ? zz : zz - 146096) / 146097;
+    int64_t doe = zz - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    int64_t d = doy - (153 * mp + 2) / 5 + 1;
+    int64_t m = mp < 10 ? mp + 3 : mp - 9;
+    int64_t y = 1600 + yoe + era * 400 + (m <= 2);
+    st->wYear = (WORD)y;
+    st->wMonth = (WORD)m;
+    st->wDay = (WORD)d;
+    st->wHour = (WORD)(ms_day / 3600000ull);
+    st->wMinute = (WORD)(ms_day / 60000ull % 60);
+    st->wSecond = (WORD)(ms_day / 1000ull % 60);
+    st->wMilliseconds = (WORD)(ms_day % 1000ull);
     return TRUE;
 }
 

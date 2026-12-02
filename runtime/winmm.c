@@ -255,9 +255,11 @@ typedef struct wo {
     WAVEHDR *head, *tail, *cur;
     int paused, closing, exited, io_failed;
     uint64_t bytes_done;
+    uint32_t vol;            /* waveOutSetVolume: left in the low word, right in the high word */
 } wo;
 
 static wo *g_wo_list;
+static uint32_t g_dev_vol = 0xFFFFFFFFu; /* waveOutSetVolume on the device (id), applied to every stream */
 
 static wo *wo_get(HANDLE h)
 {
@@ -297,9 +299,24 @@ static void hdr_done(wo *w, WAVEHDR *h)
     notify(w, WOM_DONE, (DWORD_PTR)h, 0);
 }
 
+/* winmm_volume.c: scales PCM / float samples by the stream and device volumes */
+void aw_wave_apply_volume(int nch, int bytes, int is_float, uint8_t *buf, size_t len, uint32_t v1, uint32_t v2);
+
+static void apply_volume(const WAVEFORMATEX_ *f, uint8_t *buf, size_t len, uint32_t v1, uint32_t v2)
+{
+    WORD tag = f->wFormatTag;
+    if (tag == WAVE_FORMAT_EXTENSIBLE && f->cbSize >= 22) {
+        const uint8_t *sub = (const uint8_t *)f + 24;
+        tag = (WORD)((uint32_t)sub[0] | (uint32_t)sub[1] << 8);
+    }
+    aw_wave_apply_volume(f->nChannels, f->wBitsPerSample / 8, tag == WAVE_FORMAT_IEEE_FLOAT, buf, len, v1, v2);
+}
+
 static DWORD AWCALL wo_thread(LPVOID arg)
 {
     wo *w = arg;
+    uint8_t *scaled = NULL;
+    size_t scaled_cap = 0;
     for (;;) {
         pthread_mutex_lock(&w->m);
         while (!w->closing && (!w->head || w->paused))
@@ -319,8 +336,23 @@ static DWORD AWCALL wo_thread(LPVOID arg)
             len -= len % w->fmt.nBlockAlign;
         if (!w->io_failed) {
             int err = 0;
+            const void *data = h->lpData;
+            uint32_t sv = __atomic_load_n(&w->vol, __ATOMIC_RELAXED), dv = __atomic_load_n(&g_dev_vol, __ATOMIC_RELAXED);
+            if (len && (sv != 0xFFFFFFFFu || dv != 0xFFFFFFFFu)) {
+                /* the application's buffer is not ours to change: scale a copy */
+                if (len > scaled_cap) {
+                    free(scaled);
+                    scaled = malloc(len);
+                    scaled_cap = scaled ? len : 0;
+                }
+                if (scaled) {
+                    memcpy(scaled, h->lpData, len);
+                    apply_volume(&w->fmt, scaled, len, sv, dv);
+                    data = scaled;
+                }
+            }
             pthread_mutex_lock(&w->iom);
-            if (len && p_write(w->pa, h->lpData, len, &err) < 0)
+            if (len && p_write(w->pa, data, len, &err) < 0)
                 w->io_failed = 1;
             pthread_mutex_unlock(&w->iom);
         }
@@ -333,6 +365,7 @@ static DWORD AWCALL wo_thread(LPVOID arg)
         pthread_mutex_unlock(&w->m);
         hdr_done(w, h);
     }
+    free(scaled);
     w->exited = 1;
     pthread_cond_broadcast(&w->cv);
     pthread_mutex_unlock(&w->m);
@@ -420,6 +453,7 @@ API(winmm, UINT, waveOutOpen,
     if (!w)
         return MMSYSERR_NOMEM;
     w->magic = WO_MAGIC;
+    w->vol = 0xFFFFFFFFu;
     memcpy(&w->fmt, fmt, sizeof w->fmt);
     w->cb = cb;
     w->inst = inst;
@@ -635,3 +669,40 @@ WAVEIN_INVALID(waveInAddBuffer, (HANDLE h, void *hdr, UINT size))
 WAVEIN_INVALID(waveInReset, (HANDLE h))
 WAVEIN_INVALID(waveInStart, (HANDLE h))
 WAVEIN_INVALID(waveInStop, (HANDLE h))
+
+/* ---- volume ------------------------------------------------------------------------------ */
+/* hwo is a waveOut handle (that stream's volume) or a device id (the volume of every stream on the
+ * device: id 0 or WAVE_MAPPER). The volume is applied to the samples before they are written. */
+API(winmm, UINT, waveOutSetVolume, (HANDLE hwo, DWORD volume))
+{
+    wo *w = wo_get(hwo);
+    if (w) {
+        __atomic_store_n(&w->vol, volume, __ATOMIC_RELAXED);
+        return MMSYSERR_NOERROR;
+    }
+    uintptr_t id = (uintptr_t)hwo;
+    if (id != 0 && (UINT)id != WAVE_MAPPER)
+        return id < 0x10000 ? MMSYSERR_BADDEVICEID : MMSYSERR_INVALHANDLE;
+    if (!audio_available())
+        return MMSYSERR_NODRIVER;
+    __atomic_store_n(&g_dev_vol, volume, __ATOMIC_RELAXED);
+    return MMSYSERR_NOERROR;
+}
+
+API(winmm, UINT, waveOutGetVolume, (HANDLE hwo, DWORD *volume))
+{
+    if (!volume)
+        return MMSYSERR_INVALPARAM;
+    wo *w = wo_get(hwo);
+    if (w) {
+        *volume = __atomic_load_n(&w->vol, __ATOMIC_RELAXED);
+        return MMSYSERR_NOERROR;
+    }
+    uintptr_t id = (uintptr_t)hwo;
+    if (id != 0 && (UINT)id != WAVE_MAPPER)
+        return id < 0x10000 ? MMSYSERR_BADDEVICEID : MMSYSERR_INVALHANDLE;
+    if (!audio_available())
+        return MMSYSERR_NODRIVER;
+    *volume = __atomic_load_n(&g_dev_vol, __ATOMIC_RELAXED);
+    return MMSYSERR_NOERROR;
+}

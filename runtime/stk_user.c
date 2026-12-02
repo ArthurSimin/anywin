@@ -6,7 +6,6 @@
  *  - ClipCursor / GetClipCursor: pointer confinement with an X pointer grab (plat_confine_pointer)
  *  - raw input: RegisterRawInputDevices fails cleanly, so SDL falls back to warp-based relative
  *    mouse mode (SetCursorPos warps the X pointer); the device list is empty
- *  - hooks: SetWindowsHookEx hands out valid handles but never calls the hook procedure
  *  - icons: CreateIconIndirect, CreateIconFromResource, CopyImage
  *  - IMM32: no input method, "nothing" answers; SHELL32 drag and drop: accepted, never delivered
  */
@@ -318,52 +317,7 @@ API(user32, UINT, GetRawInputDeviceInfoA, (HANDLE dev, UINT cmd, void *data, UIN
 /* hooks, device notifications, thread input, misc                          */
 /* ====================================================================== */
 
-#define HOOK_MAGIC 0x4b4f4f48u
-typedef struct {
-    uint32_t magic;
-    int id;
-    void *proc;
-} aw_hook;
-
-API(user32, HANDLE, SetWindowsHookExW, (int id, void *proc, HINSTANCE mod, DWORD tid))
-{
-    (void)mod;
-    (void)tid;
-    if (!proc || id < -1 || id > 14) {
-        aw_set_last_error(E_INVALID_PARAMETER);
-        return NULL;
-    }
-    /* A valid handle whose procedure is never called: low-level keyboard / mouse hooks (SDL's
-     * keyboard grab) would only intercept system shortcuts, which X11 does not give us anyway. */
-    aw_hook *h = calloc(1, sizeof *h);
-    if (!h)
-        return NULL;
-    h->magic = HOOK_MAGIC;
-    h->id = id;
-    h->proc = proc;
-    return h;
-}
-
-API(user32, BOOL, UnhookWindowsHookEx, (HANDLE hook))
-{
-    aw_hook *h = hook;
-    if (!h || h->magic != HOOK_MAGIC) {
-        aw_set_last_error(E_INVALID_HANDLE);
-        return FALSE;
-    }
-    h->magic = 0;
-    free(h);
-    return TRUE;
-}
-
-API(user32, LRESULT, CallNextHookEx, (HANDLE hook, int code, WPARAM wp, LPARAM lp))
-{
-    (void)hook;
-    (void)code;
-    (void)wp;
-    (void)lp;
-    return 0; /* no further hook in the chain */
-}
+/* Windows hooks live in user32_hook.c */
 
 typedef struct {
     uint32_t magic;

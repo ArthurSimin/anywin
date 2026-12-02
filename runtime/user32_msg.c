@@ -169,13 +169,27 @@ LRESULT aw_call_conv(WNDPROC fn, HWND h, UINT msg, WPARAM wp, LPARAM lp, int src
 }
 
 /* Runs proc(h, msg, w, l) where the params are in src_unicode charset and the proc wants its own. */
+static LRESULT call_proc_raw(aw_win *w, UINT msg, WPARAM wp, LPARAM lp, int src_unicode)
+{
+    if (src_unicode == w->unicode)
+        return w->proc(w->hwnd, msg, wp, lp);
+    return aw_call_conv(w->proc, w->hwnd, msg, wp, lp, src_unicode, w->unicode);
+}
+
 LRESULT aw_call_proc(aw_win *w, UINT msg, WPARAM wp, LPARAM lp, int src_unicode)
 {
     if (!w || !w->proc)
         return 0;
-    if (src_unicode == w->unicode)
-        return w->proc(w->hwnd, msg, wp, lp);
-    return aw_call_conv(w->proc, w->hwnd, msg, wp, lp, src_unicode, w->unicode);
+    if (__builtin_expect(aw_hook_mask & (AW_HOOK_BIT(4) | AW_HOOK_BIT(12)), 0)) {
+        HWND h = w->hwnd;
+        if (aw_hook_mask & AW_HOOK_BIT(4))
+            aw_hooks_callwnd(h, msg, wp, lp);
+        LRESULT r = call_proc_raw(w, msg, wp, lp, src_unicode);
+        if (aw_hook_mask & AW_HOOK_BIT(12))
+            aw_hooks_callwndret(h, msg, wp, lp, r);
+        return r;
+    }
+    return call_proc_raw(w, msg, wp, lp, src_unicode);
 }
 
 /* Converted copy of the string param of a message for posting to a window of another charset. */
@@ -603,8 +617,24 @@ static void idle_wait(aw_queue *q, int max_ms)
     pthread_mutex_unlock(&aw_wnd_lock);
 }
 
-/* Returns 1 with *m filled (message removed when `remove`), or 0 when nothing is ready and !block. */
+static int get_message_core(aw_queue *q, MSG *m, HWND filter, UINT min, UINT max, int remove, int block);
+
+/* Returns 1 with *m filled (message removed when `remove`), or 0 when nothing is ready and !block.
+ * Message hooks (WH_KEYBOARD, WH_MOUSE, WH_GETMESSAGE) see every message handed out, and may
+ * discard one that is being removed. */
 int aw_get_message(aw_queue *q, MSG *m, HWND filter, UINT min, UINT max, int remove, int block)
+{
+    for (;;) {
+        int r = get_message_core(q, m, filter, min, max, remove, block);
+        if (!r || !(aw_hook_mask & (AW_HOOK_BIT(2) | AW_HOOK_BIT(3) | AW_HOOK_BIT(7))))
+            return r;
+        if (!aw_hooks_on_message(m, remove))
+            return r;
+        /* discarded: look for the next one */
+    }
+}
+
+static int get_message_core(aw_queue *q, MSG *m, HWND filter, UINT min, UINT max, int remove, int block)
 {
     aw_user_init();
     for (;;) {

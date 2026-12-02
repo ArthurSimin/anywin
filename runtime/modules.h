@@ -30,6 +30,15 @@ const char *aw_fake_name(const void *h);
 int aw_fake_free(const void *h);             /* -1 if h is not a fake module, else 0 */
 void *aw_fake_proc(const void *h, const char *name, uint32_t ord, int by_ord);
 HMODULE aw_fake_from_addr(uint64_t addr);    /* fake module that exports addr, NULL if none */
+
+/* PEB.Ldr (ntdll_ldr.c) */
+void *aw_ldr_init(void);                     /* startup: lists the exe, ntdll, kernel32; returns PEB_LDR_DATA */
+void aw_ldr_add_module(void *base, uint32_t size, void *entry, const char *winpath);
+void aw_ldr_remove_module(const void *base);
+
+/* KUSER_SHARED_DATA (ntdll_kusd.c) */
+void aw_kusd_init(void);                     /* startup: reserves the page at 0x7ffe0000 */
+int aw_kusd_fault(const void *addr);         /* fault handler: 1 when a first read was served */
 void **aw_teb_tls_array(void);              /* start.c: this thread's ThreadLocalStoragePointer */
 
 #endif

@@ -117,6 +117,32 @@ API(crypt32, void *, CertEnumCRLsInStore, (void *store, void *prev))
 API(crypt32, BOOL, CertFreeCertificateContext, (void *ctx)) { (void)ctx; return TRUE; }
 API(crypt32, BOOL, CertFreeCRLContext, (void *ctx)) { (void)ctx; return TRUE; }
 
+/* A store holds no certificate, so a search ends the way an exhausted one does on Windows:
+ * NULL with CRYPT_E_NOT_FOUND (ERROR_INVALID_HANDLE for a store that is not one). */
+API(crypt32, void *, CertFindCertificateInStore,
+    (void *store, DWORD enc, DWORD flags, DWORD type, const void *para, void *prev))
+{
+    (void)enc;
+    (void)flags;
+    (void)type;
+    (void)para;
+    (void)prev;
+    struct cert_store *s = store;
+    aw_set_last_error(s && s->magic == CERT_STORE_MAGIC ? CRYPT_E_NOT_FOUND : 6);
+    return NULL;
+}
+
+/* No certificate context can exist, so no property can be read: a null context is a bad
+ * parameter, any other pointer is a context Windows would not know a property of. */
+API(crypt32, BOOL, CertGetCertificateContextProperty, (const void *ctx, DWORD id, void *data, DWORD *cb))
+{
+    (void)id;
+    (void)data;
+    (void)cb;
+    aw_set_last_error(ctx ? CRYPT_E_NOT_FOUND : 87);
+    return FALSE;
+}
+
 /* no certificate context can exist, so there is never an extension to read */
 API(crypt32, BOOL, CertGetEnhancedKeyUsage, (const void *ctx, DWORD flags, void *usage, DWORD *cb))
 {

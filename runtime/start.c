@@ -70,7 +70,7 @@ struct aw_teb {
 };
 #define TEB_FIELD(teb, off, type) (*(type *)((teb)->raw + (off)))
 
-static uint8_t peb[0x400] __attribute__((aligned(16)));
+static uint8_t peb[0x1000] __attribute__((aligned(4096))); /* the Windows 10 PEB is 0x7c8 bytes */
 static uint8_t proc_params[0x400] __attribute__((aligned(16)));
 
 aw_teb *aw_teb_current(void)
@@ -189,9 +189,11 @@ int main(int argc, char **argv, char **envp)
     *(uint16_t *)(peb + 0x120) = 19045; /* OSBuildNumber */
     *(uint32_t *)(peb + 0x124) = 2;     /* VER_PLATFORM_WIN32_NT */
 
+    aw_kusd_init();     /* KUSER_SHARED_DATA at 0x7ffe0000 (filled on first read) */
     aw_modules_init();  /* module table: TLS indices (before the main thread's TEB) */
     aw_teb_create((uint8_t *)stackaddr + stacksize, stacksize);
     aw_kernel32_init(argc, argv, envp);
+    *(void **)(peb + 0x18) = aw_ldr_init(); /* PEB.Ldr: module lists, before any DllMain */
     aw_msvcrt_init();
     aw_seh_init();
 

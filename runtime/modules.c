@@ -269,6 +269,25 @@ static HMODULE base_handle(int i) { return (HMODULE)(uintptr_t)mods[i].m->base; 
 /* the exe is always loaded; a DLL is loaded while something holds a reference to it */
 static int is_loaded(int i) { return i == 0 || mods[i].refs > 0; }
 
+/* The base address of the loaded module (embedded image, or the fake module that exports the
+ * address, i.e. a runtime function) containing pc, or NULL.  RtlPcToFileHeader's answer. */
+static void *module_base_of_pc(uint64_t pc)
+{
+    ensure();
+    int i = aw_mod_find_addr(pc);
+    if (i >= 0 && is_loaded(i))
+        return base_handle(i);
+    return aw_fake_from_addr(pc);
+}
+
+API(ntdll, void *, RtlPcToFileHeader, (void *pc, void **base))
+{
+    void *b = module_base_of_pc((uint64_t)(uintptr_t)pc);
+    if (base)
+        *base = b;
+    return b;
+}
+
 static const char *display_name(int i)
 {
     const char *n = mods[i].m->name;
@@ -332,6 +351,18 @@ static int attach_one(int i)
 
 static void ref_down(int i);
 
+/* an attached DLL appears in PEB.Ldr under the path GetModuleFileName reports for it */
+extern DWORD WINAPI __aw_kernel32_GetModuleFileNameA(HMODULE h, char *buf, DWORD n);
+static void ldr_list(int i)
+{
+    const aw_module *m = mods[i].m;
+    char path[4096];
+    if (!__aw_kernel32_GetModuleFileNameA((HMODULE)(uintptr_t)m->base, path, sizeof path))
+        snprintf(path, sizeof path, "%s", m->name ? m->name : "");
+    aw_ldr_add_module((void *)(uintptr_t)m->base, m->size, m->entry_rva ? (void *)(uintptr_t)(m->base + m->entry_rva) : NULL,
+                      path);
+}
+
 /* Takes one reference on module i. The first one attaches it, after its dependencies.
  * Returns 0 when a DllMain answered FALSE: the references taken on the way are given back. */
 static int ref_up(int i)
@@ -357,6 +388,7 @@ static int ref_up(int i)
     }
     r->attached = 1;
     r->seq = ++attach_seq;
+    ldr_list(i);
     return 1;
 }
 
@@ -370,6 +402,7 @@ static void ref_down(int i)
         run_tls(i, 0);
         call_dllmain(i, 0, NULL);
         r->attached = 0;
+        aw_ldr_remove_module((const void *)(uintptr_t)r->m->base);
     }
     for (uint32_t k = 0; k < r->m->ndeps; k++)
         ref_down(r->m->deps[k]);

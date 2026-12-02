@@ -341,6 +341,9 @@ static int prov_ok(ULONG_PTR h)
     return i >= 0 && prov_used[i];
 }
 
+/* advapi32_crypt.c validates the provider handle of CryptGenKey and friends with this */
+int aw_crypt_prov_ok(ULONG_PTR h) { return prov_ok(h); }
+
 static BOOL cfail(DWORD e)
 {
     aw_set_last_error(e);

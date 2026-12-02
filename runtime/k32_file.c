@@ -143,18 +143,38 @@ API(kernel32, BOOL, SetHandleInformation, (HANDLE h, DWORD mask, DWORD flags))
     return TRUE;
 }
 
-/* OVERLAPPED: Internal (NTSTATUS) at +0, InternalHigh (bytes transferred) at +8. Reads and writes
- * complete before they return, so the result is always final. */
+/* OVERLAPPED: Internal (NTSTATUS) at +0, InternalHigh (bytes transferred) at +8, hEvent at +24.
+ * Reads and writes complete before they return, so their result is always final. Requests that
+ * finish later (ReadDirectoryChangesW) leave Internal at STATUS_PENDING until they complete and
+ * then signal hEvent. */
+#define STATUS_PENDING 0x103u
+#define STATUS_CANCELLED 0xC0000120u
+#define ERR_IO_INCOMPLETE 996
+#define ERR_OPERATION_ABORTED 995
+DWORD WINAPI __aw_kernel32_WaitForSingleObject(HANDLE h, DWORD ms);
+
 API(kernel32, BOOL, GetOverlappedResult, (HANDLE h, void *ov, DWORD *transferred, BOOL wait))
 {
-    (void)wait;
     if (!ov || !aw_handle_object(h))
         return fail_err(ERR_INVALID_HANDLE), FALSE;
-    uint64_t status = *(uint64_t *)((char *)ov + 0);
-    if (status) {
+    volatile uint64_t *status = (volatile uint64_t *)((char *)ov + 0);
+    if (*status == STATUS_PENDING) {
+        if (!wait)
+            return fail_err(ERR_IO_INCOMPLETE), FALSE;
+        /* the low bit of hEvent only says "no completion port packet" */
+        HANDLE ev = (HANDLE)(*(uintptr_t *)((char *)ov + 24) & ~(uintptr_t)1);
+        while (*status == STATUS_PENDING) {
+            if (ev && aw_handle_object(ev))
+                __aw_kernel32_WaitForSingleObject(ev, 50);
+            else
+                usleep(10000); /* no event to wait on: check every 10 ms */
+        }
+    }
+    uint64_t st = *status;
+    if (st) {
         if (transferred)
             *transferred = 0;
-        return fail_err(aw_errno_to_win(EIO)), FALSE;
+        return fail_err(st == STATUS_CANCELLED ? ERR_OPERATION_ABORTED : aw_errno_to_win(EIO)), FALSE;
     }
     if (transferred)
         *transferred = (DWORD)*(uint64_t *)((char *)ov + 8);
@@ -258,6 +278,20 @@ API(kernel32, HANDLE, FindFirstFileA, (const char *name, FIND_DATA_AL *data))
     return h;
 }
 
+API(kernel32, HANDLE, FindFirstFileExA, (const char *name, DWORD level, FIND_DATA_AL *data, DWORD op, void *filter,
+                                         DWORD flags))
+{
+    if (!name || !data || level > 1) /* FindExInfoStandard and FindExInfoBasic both fill WIN32_FIND_DATA */
+        return fail_err(ERR_INVALID_PARAMETER), INVALID_HANDLE_VALUE;
+    WCHAR *w = aw_u2w(name, -1);
+    FIND_DATA_WL wd;
+    HANDLE h = __aw_kernel32_FindFirstFileExW(w, level, &wd, op, filter, flags);
+    free(w);
+    if (h != INVALID_HANDLE_VALUE)
+        find_to_a(&wd, data);
+    return h;
+}
+
 API(kernel32, BOOL, FindNextFileA, (HANDLE h, FIND_DATA_AL *data))
 {
     FIND_DATA_WL wd;
@@ -282,6 +316,44 @@ static DWORD copy_ansi(const char *s, DWORD len, char *buf)
 API(kernel32, UINT, GetSystemDirectoryA, (char *buf, UINT len))
 {
     return copy_ansi("C:\\Windows\\System32", len, buf);
+}
+
+API(kernel32, UINT, GetSystemDirectoryW, (WCHAR *buf, UINT len))
+{
+    static const char sys[] = "C:\\Windows\\System32";
+    UINT need = (UINT)sizeof sys; /* with the terminating NUL */
+    if (!buf || len < need)
+        return need;
+    for (UINT i = 0; i < need; i++)
+        buf[i] = (WCHAR)(unsigned char)sys[i];
+    return need - 1;
+}
+
+BOOL WINAPI __aw_kernel32_GetComputerNameExW(DWORD type, WCHAR *buf, DWORD *size);
+
+API(kernel32, BOOL, GetComputerNameExA, (DWORD type, char *buf, DWORD *size))
+{
+    WCHAR w[512];
+    DWORD wn = 512;
+    if (!size)
+        return fail_err(ERR_INVALID_PARAMETER), FALSE;
+    if (!__aw_kernel32_GetComputerNameExW(type, w, &wn))
+        return FALSE;
+    char *u = aw_w2u(w, -1);
+    if (!u)
+        return fail_err(8), FALSE;
+    DWORD n = (DWORD)strlen(u);
+    BOOL ok = TRUE;
+    if (!buf || *size <= n) {
+        *size = n + 1;
+        aw_set_last_error(234); /* ERROR_MORE_DATA */
+        ok = FALSE;
+    } else {
+        memcpy(buf, u, n + 1);
+        *size = n;
+    }
+    free(u);
+    return ok;
 }
 
 API(kernel32, UINT, GetWindowsDirectoryA, (char *buf, UINT len))

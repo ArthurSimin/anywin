@@ -71,11 +71,18 @@ struct aw_export {
 /* Exported variadic function (ms_abi varargs) */
 #define APIV API
 
+/* Export an existing C symbol `cname` under a name that is not a C identifier (decorated C++ names:
+ * "?f@ns@@YAXXZ"). The runtime symbol is __aw_<mod>_<expname>; it is emitted by the assembler as a
+ * quoted alias because the compiler does not quote asm labels. */
+#define AW_EXPORT_ASM(mod, expname, cname)                                                                 \
+    __asm__(".globl \"__aw_" #mod "_" expname "\"\n\t.set \"__aw_" #mod "_" expname "\", " #cname "\n"); \
+    static const struct aw_export __aw_exp_##cname __attribute__((used, section("aw_exports"), aligned(8))) = \
+        {#mod, expname, (void *)&cname}
+
 /* Exported function with a symbol name that isn't a C identifier */
 #define API_ASM(mod, expname, ret, cname, args)                                                            \
-    ret WINAPI cname args __asm__("__aw_" #mod "_" expname);                                               \
-    static const struct aw_export __aw_exp_##cname __attribute__((used, section("aw_exports"), aligned(8))) = \
-        {#mod, expname, (void *)&cname};                                                                   \
+    ret WINAPI cname args;                                                                                 \
+    AW_EXPORT_ASM(mod, expname, cname);                                                                    \
     ret WINAPI cname args
 
 /* Exported data */
@@ -83,6 +90,12 @@ struct aw_export {
     extern type __aw_##mod##_##name;                                                                       \
     AW_EXPORT_ENTRY(mod, #name, __aw_##mod##_##name)                                                       \
     type __aw_##mod##_##name
+
+/* Exported data with a symbol name that isn't a C identifier: APIDATA_ASM(mod, "?x@@3HA", int, cname) = v; */
+#define APIDATA_ASM(mod, expname, type, cname)                                                             \
+    extern type cname;                                                                                     \
+    AW_EXPORT_ASM(mod, expname, cname);                                                                    \
+    type cname
 
 /* Export an existing function under another module/name */
 #define ALIAS(mod, name, target)                                                                           \
@@ -118,6 +131,7 @@ WCHAR *aw_u2w(const char *s, int len);       /* malloc'd utf-16 */
 int aw_u2w_buf(const char *s, int len, WCHAR *out, int outlen); /* returns chars written (no nul) */
 int aw_w2u_buf(const WCHAR *w, int len, char *out, int outlen);
 int aw_w2u_term(const WCHAR *w, int len, char *out, int outlen);
+int aw_invalid_parameter_soft(void);       /* ucrt_rt.c: the installed invalid-parameter handler, if any (secure CRT functions) */
 #define IS_INTRESOURCE(p) (((uintptr_t)(p) >> 16) == 0)
 
 /* paths */

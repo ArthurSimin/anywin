@@ -96,3 +96,11 @@ API(ws2_32, uintptr_t, WSASocketW, (int af, int type, int protocol, void *info, 
     }
     return __aw_ws2_32_socket(af, type, protocol);
 }
+
+/* The protocol info record's fields used above all precede the protocol name, so the ANSI and
+ * wide layouts (WSAPROTOCOL_INFOA / W) are interchangeable here. WSA_FLAG_OVERLAPPED needs nothing:
+ * every socket is usable for overlapped calls (they complete inside the call). */
+API(ws2_32, uintptr_t, WSASocketA, (int af, int type, int protocol, void *info, DWORD group, DWORD flags))
+{
+    return __aw_ws2_32_WSASocketW(af, type, protocol, info, group, flags);
+}

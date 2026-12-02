@@ -289,3 +289,15 @@ API(advapi32, BOOL, ReportEventW, (HANDLE h, WORD type, WORD category, DWORD id,
     syslog(prio, "%s", msg);
     return TRUE;
 }
+
+/* Event tracing (ETW): no trace session can be started, so a trace handle is never valid and a
+ * message is never delivered. TraceMessage (WPP tracing) reports that with ERROR_INVALID_HANDLE
+ * (the logger handle names no session), the answer Windows gives when no session is running. */
+APIV(advapi32, ULONG, TraceMessage, (uint64_t logger, ULONG flags, const void *guid, WORD number, ...))
+{
+    (void)logger;
+    (void)flags;
+    (void)guid;
+    (void)number;
+    return ERR_INVALID_HANDLE;
+}

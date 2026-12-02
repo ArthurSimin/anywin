@@ -413,6 +413,40 @@ API(kernel32, HANDLE, OpenProcess, (DWORD access, BOOL inherit, DWORD pid))
     return h;
 }
 
+/* pid of a process handle: this process for the pseudo handle (-1); 0 when h is not a process */
+int aw_process_pid(HANDLE h)
+{
+    if (h == (HANDLE)-1)
+        return (int)getpid();
+    aw_object *o = aw_handle_get(h, H_PROCESS);
+    struct child *c = o ? *aw_obj_ext(o) : NULL;
+    return c && !c->reaped ? (int)c->pid : 0; /* a reaped child's pid may belong to another process now */
+}
+
+/* The priority class is read back from the process's nice value (what Windows priority classes
+ * map to on Linux); nothing in anywin changes it, so a fresh process reports NORMAL. */
+API(kernel32, DWORD, GetPriorityClass, (HANDLE h))
+{
+    int pid = aw_process_pid(h);
+    if (!pid)
+        return fail(ERR_INVALID_HANDLE);
+    errno = 0;
+    int nice = getpriority(PRIO_PROCESS, (id_t)pid);
+    if (nice == -1 && errno)
+        return fail(map_errno(errno));
+    if (nice <= -15)
+        return 0x00000100; /* REALTIME_PRIORITY_CLASS */
+    if (nice <= -8)
+        return 0x00000080; /* HIGH_PRIORITY_CLASS */
+    if (nice < 0)
+        return 0x00008000; /* ABOVE_NORMAL_PRIORITY_CLASS */
+    if (nice == 0)
+        return 0x00000020; /* NORMAL_PRIORITY_CLASS */
+    if (nice < 10)
+        return 0x00004000; /* BELOW_NORMAL_PRIORITY_CLASS */
+    return 0x00000040;     /* IDLE_PRIORITY_CLASS */
+}
+
 /* ---- times ---------------------------------------------------------------------------- */
 static void put_ft(FILETIME *ft, uint64_t v)
 {
