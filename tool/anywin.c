@@ -174,6 +174,8 @@ typedef struct {
     char *path, *name;
     char *real, *dir; /* canonical path and folder */
     int dirno;        /* 0: the exe's folder tree, then --dll-path DIR */
+    int x64;          /* a PE image for x86-64; other files are never used */
+    int warned;       /* the "not an x86-64 image" note was printed for it */
 } DllFile;
 
 static Module *mods;
@@ -515,6 +517,24 @@ static int want_file(const char *path, int why)
     return add_module(path, why, 0);
 }
 
+/* is the file a PE image for x86-64 (the only machine this relinker takes)? A game folder can
+ * hold a 32-bit copy of a runtime DLL (e.g. msvcp140.dll); it must not stop the relink */
+static int pe_is_x64(const char *path)
+{
+    uint8_t b[6];
+    int ok = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    if (fread(b, 1, 2, f) == 2 && rd16(b) == 0x5a4d && !fseek(f, 0x3c, SEEK_SET) && fread(b, 1, 4, f) == 4) {
+        uint32_t pe = rd32(b);
+        if (!fseek(f, (long)pe, SEEK_SET) && fread(b, 1, 6, f) == 6)
+            ok = rd32(b) == 0x4550 && rd16(b + 4) == 0x8664;
+    }
+    fclose(f);
+    return ok;
+}
+
 /* the exe's folder is indexed with its subfolders (programs keep DLLs and extension modules
  * there and add them to the search path at run time); --dll-path folders are not */
 #define INDEX_MAX_DEPTH 8
@@ -552,6 +572,8 @@ static void index_dir(const char *dir, int dirno, int depth)
         dllfiles[ndllfiles].real = real_of(p);
         dllfiles[ndllfiles].dir = real_of(dir);
         dllfiles[ndllfiles].dirno = dirno;
+        dllfiles[ndllfiles].x64 = pe_is_x64(p);
+        dllfiles[ndllfiles].warned = 0;
         ndllfiles++;
     }
     closedir(d);
@@ -572,15 +594,24 @@ static char *find_dll_file_from(const char *from, const char *name)
         snprintf(cand[nc++], sizeof cand[0], "%s.dll", b);
     for (int pass = 0; pass < 4; pass++)
         for (int i = 0; i < ndllfiles; i++) {
-            const DllFile *f = &dllfiles[i];
+            DllFile *f = &dllfiles[i];
             int ok = pass == 0   ? from && !strcmp(f->dir, from)
                      : pass == 1 ? f->dirno == 0 && !strcmp(f->dir, exe_dir_real)
                      : pass == 2 ? f->dirno > 0
                                  : opt_bundle_all;
             if (ok)
                 for (int c = 0; c < nc; c++)
-                    if (!strcasecmp(f->name, cand[c]))
-                        return f->path;
+                    if (!strcasecmp(f->name, cand[c])) {
+                        if (f->x64)
+                            return f->path;
+                        /* a 32-bit copy is not used, and the search goes on (a 64-bit copy
+                         * elsewhere still wins); say so once, since the import then stays missing */
+                        if (!f->warned) {
+                            f->warned = 1;
+                            fprintf(stderr, "anywin: note: ignoring %s: not an x86-64 PE image\n", f->path);
+                        }
+                        break;
+                    }
         }
     return NULL;
 }
@@ -1480,7 +1511,7 @@ int main(int argc, char **argv)
         }
         if (opt_bundle_all)
             for (int j = 0; j < ndllfiles; j++)
-                if (dllfiles[j].dirno == 0 && !is_system_dll(dllfiles[j].name))
+                if (dllfiles[j].dirno == 0 && dllfiles[j].x64 && !is_system_dll(dllfiles[j].name))
                     want_file(dllfiles[j].path, AW_WHY_BUNDLE_ALL);
         /* discovery: every module's imports and literals, until nothing new turns up */
         for (;;) {
@@ -1496,7 +1527,8 @@ int main(int argc, char **argv)
             /* Python extension modules are only ever loaded by computed path */
             int left = 0;
             for (int j = 0; j < ndllfiles; j++)
-                if (dllfiles[j].dirno == 0 && !has_dll_ext(dllfiles[j].name) && find_path(dllfiles[j].path) < 0)
+                if (dllfiles[j].dirno == 0 && dllfiles[j].x64 && !has_dll_ext(dllfiles[j].name) &&
+                    find_path(dllfiles[j].path) < 0)
                     left++;
             if (left)
                 fprintf(stderr,
