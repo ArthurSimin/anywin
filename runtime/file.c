@@ -798,7 +798,8 @@ API(kernel32, void *, MapViewOfFile, (HANDLE h, DWORD access, DWORD off_hi, DWOR
     uint64_t base = off - off % pg;
     size_t delta = (size_t)(off - base);
     int prot = PROT_READ | ((access & FILE_MAP_WRITE) ? PROT_WRITE : 0);
-    int flags = (access & FILE_MAP_COPY) ? MAP_PRIVATE : MAP_SHARED;
+    /* FILE_MAP_COPY (1) alone is copy-on-write; FILE_MAP_ALL_ACCESS contains that bit but also WRITE */
+    int flags = ((access & 0x7) == FILE_MAP_COPY) ? MAP_PRIVATE : MAP_SHARED;
     void *p = mmap(NULL, len + delta, prot, flags, aw_obj_fd(o), (off_t)base);
     if (p == MAP_FAILED)
         return fail_errno(), NULL;

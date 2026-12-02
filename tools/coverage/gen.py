@@ -31,6 +31,10 @@ IMG = ROOT / "docs" / "img"
 GREEN, AMBER, RED, GREY, BG, TEXT = "#2ea043", "#d29922", "#da3633", "#6e7681", "#0d1117", "#ffffff"
 COL = {"covered": GREEN, "implemented": AMBER, "done": GREEN, "todo": GREY, "missing": RED}
 
+# ordinal imports the relinker binds by name: rows {"module", ordinal, "name"} of aw_ordinals
+ORDINALS = {(m, int(o)): n for m, o, n in re.findall(
+    r'\{"(\w+)",\s*(\d+),\s*"(\w+)"\}', (ROOT / "runtime" / "modmap.h").read_text(encoding="utf-8"))}
+
 MACROS = {"API", "APIV", "API_ASM", "APIDATA", "ALIAS"}
 
 
@@ -207,7 +211,8 @@ def pe_imports(path):
                 if not val:
                     break
                 if val >> 63:
-                    name = "#%d" % (val & 0xFFFF)
+                    # named the way the relinker names it (runtime/modmap.h ordinal table)
+                    name = ORDINALS.get((module, val & 0xFFFF), "#%d" % (val & 0xFFFF))
                 else:
                     name = cstr((val & 0x7FFFFFFF) + 2) or ""
                 if name:
@@ -224,7 +229,19 @@ def program_name(path):
     return str(rel)
 
 
-def load_corpus():
+def program_imports(path):
+    """Imports of a program relinked with the DLLs and Python extension modules of its folder
+    tree (anywin --bundle-all): the union over all of them, minus the imports they satisfy
+    among themselves."""
+    mods = sorted(p for p in path.parent.rglob("*") if p.suffix.lower() in (".dll", ".pyd") and p.is_file())
+    own = {normalize_module(d.name) for d in mods}
+    imports = set()
+    for p in [path] + mods:
+        imports.update(i for i in pe_imports(p) if i[0] not in own)
+    return sorted(imports)
+
+
+def load_corpus(extra=()):
     snap = DATA / "corpus.json"
     known = json.loads(snap.read_text(encoding="utf-8"))["programs"] if snap.exists() else {}
     programs = dict(known)
@@ -239,13 +256,17 @@ def load_corpus():
     # program is relinked, so its imports are the union over the exe and those DLLs, minus the
     # imports the bundled DLLs satisfy among themselves.
     for path in sorted((ROOT / "build").glob("*/**/*.exe")):
-        dlls = sorted(path.parent.glob("*.dll"))
-        own = {normalize_module(d.name) for d in dlls}
-        imports = set()
-        for p in [path] + dlls:
-            imports.update(i for i in pe_imports(p) if i[0] not in own)
+        imports = program_imports(path)
         if imports:
-            programs[program_name(path)] = sorted(imports)
+            programs[program_name(path)] = imports
+            found = True
+    # programs outside the tree (--program PATH): named "<folder>/<exe>"
+    for path in extra:
+        path = Path(path).resolve()
+        imports = program_imports(path)
+        if imports:
+            programs[f"{path.parent.parent.name}/{path.name}" if path.parent.name == "release"
+                     else f"{path.parent.name}/{path.name}"] = imports
             found = True
     if found:
         DATA.mkdir(parents=True, exist_ok=True)
@@ -421,9 +442,17 @@ def update_readme(summary, version):
 
 
 def main():
+    extra = []
+    args = sys.argv[1:]
+    while args:
+        a = args.pop(0)
+        if a == "--program" and args:
+            extra.append(args.pop(0))  # add a program (exe + its folder tree) to the corpus snapshot
+        else:
+            sys.exit(f"usage: {sys.argv[0]} [--program PATH.exe]...")
     exports = runtime_exports()
     inventory_source, inventory = load_inventory()
-    corpus = load_corpus()
+    corpus = load_corpus(extra)
     module_imports = {}
     for imports in corpus.values():
         for module, name in imports:

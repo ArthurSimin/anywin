@@ -6,10 +6,10 @@ Inventory: **Microsoft.Windows.SDK.Win32Metadata 71.0.45-preview** ([release](ht
 
 | Metric | Implemented | Total | Coverage |
 |---|---:|---:|---:|
-| Windows APIs | 1,316 | 18,319 | 7.18% |
-| Windows APIs in started modules | 1,316 | 6,728 | 19.56% |
-| Sample-program imports | 930 | 931 | 99.89% |
-| Runtime exports (including C runtime) | 1,590 | 1,590 | 100.00% |
+| Windows APIs | 1,493 | 18,319 | 8.15% |
+| Windows APIs in started modules | 1,493 | 7,513 | 19.87% |
+| Sample-program imports | 1,230 | 1,231 | 99.92% |
+| Runtime exports (including C runtime) | 2,276 | 2,276 | 100.00% |
 
 The first map section is the full Win32 inventory. The second zooms in on the modules where anywin has started. Green means an implementation exists in the runtime; grey means the function is known but not implemented. The third section is the union of imports across the sample programs, so it answers a different question: whether those particular programs can resolve everything they import.
 
@@ -17,28 +17,33 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 
 | Module | Windows APIs | Implemented | Coverage |
 |---|---:|---:|---:|
+| `kernel32` | 1585 | 391 | 24.7% |
 | `opengl32` | 355 | 355 | 100.0% |
-| `user32` | 780 | 330 | 42.3% |
-| `kernel32` | 1585 | 305 | 19.2% |
-| `gdi32` | 431 | 91 | 21.1% |
-| `ws2_32` | 160 | 62 | 38.8% |
-| `advapi32` | 624 | 44 | 7.0% |
-| `winmm` | 176 | 26 | 14.8% |
+| `user32` | 780 | 335 | 43.0% |
+| `gdi32` | 431 | 93 | 21.6% |
+| `ws2_32` | 160 | 64 | 40.0% |
+| `advapi32` | 624 | 61 | 9.8% |
+| `winmm` | 176 | 57 | 32.4% |
 | `hid` | 45 | 20 | 44.4% |
+| `shell32` | 257 | 13 | 5.1% |
 | `winspool` | 172 | 13 | 7.6% |
-| `shell32` | 257 | 12 | 4.7% |
+| `ole32` | 319 | 12 | 3.8% |
 | `imm32` | 82 | 11 | 13.4% |
-| `ole32` | 319 | 9 | 2.8% |
+| `rpcrt4` | 447 | 8 | 1.8% |
 | `setupapi` | 334 | 8 | 2.4% |
+| `crypt32` | 229 | 8 | 3.5% |
+| `oleaut32` | 405 | 7 | 1.7% |
 | `comdlg32` | 21 | 7 | 33.3% |
+| `iphlpapi` | 207 | 6 | 2.9% |
 | `version` | 14 | 6 | 42.9% |
-| `oleaut32` | 405 | 5 | 1.2% |
 | `comctl32` | 115 | 5 | 4.3% |
-| `rpcrt4` | 447 | 2 | 0.5% |
+| `usp10` | 40 | 4 | 10.0% |
+| `cfgmgr32` | 239 | 3 | 1.3% |
 | `dnsapi` | 65 | 2 | 3.1% |
-| `iphlpapi` | 207 | 1 | 0.5% |
+| `propsys` | 218 | 1 | 0.5% |
 | `ntdll` | 72 | 1 | 1.4% |
 | `wintrust` | 62 | 1 | 1.6% |
+| `bcrypt` | 59 | 1 | 1.7% |
 | `gdiplus` | 629 | 0 | 0.0% |
 | `msajapi` | 547 | 0 | 0.0% |
 | `icuuc` | 542 | 0 | 0.0% |
@@ -49,10 +54,7 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `msi` | 264 | 0 | 0.0% |
 | `tapi32` | 249 | 0 | 0.0% |
 | `wldap32` | 243 | 0 | 0.0% |
-| `cfgmgr32` | 239 | 0 | 0.0% |
-| `crypt32` | 229 | 0 | 0.0% |
 | `esent` | 229 | 0 | 0.0% |
-| `propsys` | 218 | 0 | 0.0% |
 | `dbghelp` | 217 | 0 | 0.0% |
 | `netapi32` | 207 | 0 | 0.0% |
 | `dhcpsapi` | 196 | 0 | 0.0% |
@@ -86,7 +88,6 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `rpcns4` | 61 | 0 | 0.0% |
 | `avifil32` | 60 | 0 | 0.0% |
 | `wlanapi` | 60 | 0 | 0.0% |
-| `bcrypt` | 59 | 0 | 0.0% |
 | `clfsw32` | 59 | 0 | 0.0% |
 | `computecore` | 59 | 0 | 0.0% |
 | `winhttp` | 59 | 0 | 0.0% |
@@ -106,7 +107,6 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `bluetoothapis` | 41 | 0 | 0.0% |
 | `rtutils` | 41 | 0 | 0.0% |
 | `sensorsutilsv2` | 40 | 0 | 0.0% |
-| `usp10` | 40 | 0 | 0.0% |
 | `ktmw32` | 39 | 0 | 0.0% |
 | `dxva2` | 38 | 0 | 0.0% |
 | `inkobjcore` | 38 | 0 | 0.0% |
@@ -340,14 +340,16 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 
 | Module | Exports | Functions |
 |---|---:|---|
-| `advapi32` | 4 | `RegDeleteKeyA.part.0`, `RegEnumKeyExA.part.0`, `RegEnumValueA.part.0`, `RegSetValueExA.part.0` |
+| `advapi32` | 6 | `GetUserNameW.part.0`, `RegDeleteKeyA.part.0`, `RegEnumKeyExA.part.0`, `RegEnumValueA.part.0`, `RegSetValueExA.part.0`, `ReportEventW.part.0` |
 | `combase` | 1 | `CoTaskMemFree` |
 | `comdlg32` | 1 | `ChooseColorA.part.0` |
 | `dnsapi` | 1 | `DnsQuery_W.part.0.constprop.0` |
-| `kernel32` | 4 | `FreeEnvironmentStrings`, `GetEnvironmentStringsA`, `GetFullPathNameA.part.0`, `__C_specific_handler` |
-| `msvcrt` | 236 | `_Exit`, `__C_specific_handler`, `___lc_codepage_func`, `___mb_cur_max_func`, `__acrt_iob_func`, `__argc`, `__argv`, `__dllonexit` … (+228) |
+| `iphlpapi` | 1 | `GetIfTable2Ex.part.0` |
+| `kernel32` | 6 | `FreeEnvironmentStrings`, `GetComputerNameExW.part.0`, `GetEnvironmentStringsA`, `GetFullPathNameA.part.0`, `GetVolumePathNameW.part.0`, `__C_specific_handler` |
+| `msvcrt` | 737 | `_Cbuild`, `_Cmulcc`, `_Cmulcr`, `_CxxThrowException`, `_Exit`, `_FCbuild`, `_FCmulcc`, `_FCmulcr` … (+729) |
 | `ntdll` | 7 | `NtWriteFile`, `RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlRestoreContext`, `RtlUnwind`, `RtlUnwindEx`, `RtlVirtualUnwind` |
 | `opengl32` | 14 | `wglChoosePixelFormat`, `wglChoosePixelFormatARB`, `wglCreateContextAttribsARB`, `wglDescribePixelFormat`, `wglGetDefaultProcAddress`, `wglGetExtensionsStringARB`, `wglGetExtensionsStringEXT`, `wglGetPixelFormat` … (+6) |
+| `setupapi` | 3 | `CM_Get_Device_IDA`, `CM_Get_Parent`, `CM_Locate_DevNodeA` |
 | `user32` | 1 | `TranslateMessage.part.0` |
 | `winmm` | 1 | `name` |
 | `ws2_32` | 4 | `InetNtopA`, `InetPtonA`, `htonll`, `ntohll` |
@@ -392,11 +394,17 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/exitprobe/p.exe` | 57 | 57 | 100.0% |
 | `build/hello_console.exe` | 46 | 46 | 100.0% |
 | `build/hello_gui.exe` | 68 | 68 | 100.0% |
+| `build/k32_more_probe.exe` | 155 | 155 | 100.0% |
 | `build/nethello.exe` | 48 | 48 | 100.0% |
+| `build/perf_crt.exe` | 50 | 50 | 100.0% |
+| `build/perf_sync.exe` | 68 | 68 | 100.0% |
 | `build/putty.exe` | 348 | 348 | 100.0% |
 | `build/tuxkart/build-x86_64/bin/supertuxkart.exe` | 618 | 618 | 100.0% |
+| `build/ucrt_io_probe.exe` | 122 | 122 | 100.0% |
+| `build/ucrt_math_probe.exe` | 103 | 103 | 100.0% |
 | `build/winsock_probe.exe` | 72 | 72 | 100.0% |
 | `build/winsocktest.exe` | 56 | 56 | 100.0% |
+| `fogocruzado/main.exe` | 611 | 611 | 100.0% |
 | `todo.exe` | 108 | 108 | 100.0% |
 
 ## Missing sample imports

@@ -62,6 +62,10 @@ run dll_basic     --tool x86_64-w64-mingw32-gcc -- "$root/tests/dll_basic.sh" "$
 run dll_tls       --tool x86_64-w64-mingw32-gcc -- "$root/tests/dll_tls.sh" "$build"
 run dll_regress      --tool Xvfb -- "$root/tests/dll_regress.sh" "$build"
 run perf_rt       --tool x86_64-w64-mingw32-gcc -- "$root/tests/perf_rt.sh" "$build"
+run ucrt_math     --tool x86_64-w64-mingw32-gcc -- "$root/tests/ucrt_math.sh" "$build"
+run ucrt_io       --tool x86_64-w64-mingw32-gcc -- "$root/tests/ucrt_io.sh" "$build"
+
+run k32_more       --tool x86_64-w64-mingw32-gcc -- "$root/tests/k32_more.sh" "$build"
 
 echo "---- pass=$pass fail=$fail skip=$skip"
 [ $fail -eq 0 ]

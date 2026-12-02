@@ -1,0 +1,745 @@
+/* kernel32: file system extras: long and final path names, attributes, copy and links, volumes
+ * and drives, PathCch helpers and named file mappings.
+ *
+ * Drives follow util.c: Z: is the Unix root, any other letter exists when its root directory
+ * does (ANYWIN_DRIVE_X or ~/.anywin/drive_x). Volume GUID paths are derived from the drive letter. */
+#include "aw.h"
+#include "k32.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+#define ERR_FILE_NOT_FOUND 2
+#define ERR_PATH_NOT_FOUND 3
+#define ERR_ACCESS_DENIED 5
+#define ERR_INVALID_HANDLE 6
+#define ERR_NOT_ENOUGH_MEMORY 8
+#define ERR_FILE_EXISTS 80
+#define ERR_INVALID_PARAMETER 87
+#define ERR_INSUFFICIENT_BUFFER 122
+#define ERR_FILENAME_EXCED_RANGE 206
+#define ERR_MORE_DATA 234
+#define ERR_NO_MORE_FILES 18
+#define ERR_ALREADY_EXISTS 183
+#define ERR_INVALID_NAME 123
+
+#define HR_WIN32(e) ((HRESULT)(0x80070000u | (e)))
+#define S_OK 0
+#define E_INVALIDARG ((HRESULT)0x80070057u)
+#define E_OUTOFMEMORY ((HRESULT)0x8007000Eu)
+#define STRSAFE_E_INSUFFICIENT_BUFFER ((HRESULT)0x8007007Au)
+
+DWORD WINAPI __aw_kernel32_GetFullPathNameW(const WCHAR *name, DWORD len, WCHAR *buf, WCHAR **filepart);
+DWORD WINAPI __aw_kernel32_GetFileAttributesW(const WCHAR *name);
+
+static DWORD fail(DWORD e)
+{
+    aw_set_last_error(e);
+    return 0;
+}
+
+static DWORD path_err(int e)
+{
+    return e == ENOENT ? ERR_FILE_NOT_FOUND : aw_errno_to_win(e);
+}
+
+/* copy a UTF-8 string out as UTF-16 with the GetXxxPathName length convention:
+ * returns chars written (no NUL) or the size needed (with NUL) when the buffer is too small */
+static DWORD put_wide(const char *s, WCHAR *buf, DWORD cch)
+{
+    WCHAR *w = aw_u2w(s, -1);
+    if (!w)
+        return fail(ERR_NOT_ENOUGH_MEMORY);
+    DWORD n = (DWORD)aw_wcslen(w);
+    DWORD r;
+    if (!buf || cch <= n) {
+        r = n + 1;
+    } else {
+        memcpy(buf, w, (n + 1) * sizeof(WCHAR));
+        r = n;
+    }
+    free(w);
+    return r;
+}
+
+/* ---- long and final path names ---- */
+API(kernel32, DWORD, GetLongPathNameW, (const WCHAR *path, WCHAR *buf, DWORD cch))
+{
+    if (!path || !*path)
+        return fail(ERR_INVALID_PARAMETER);
+    char *u = aw_unix_pathW(path); /* matches components case-insensitively against the disk */
+    struct stat st;
+    if (!u)
+        return fail(ERR_INVALID_PARAMETER);
+    if (lstat(u, &st) != 0) {
+        int e = errno;
+        free(u);
+        return fail(e == ENOENT ? ERR_FILE_NOT_FOUND : path_err(e));
+    }
+    char *w = aw_win_path(u); /* a relative input has a relative Unix form: the result stays relative */
+    DWORD r = put_wide(w, buf, cch);
+    free(w);
+    free(u);
+    return r;
+}
+
+API(kernel32, DWORD, GetFinalPathNameByHandleW, (HANDLE h, WCHAR *buf, DWORD cch, DWORD flags))
+{
+    int fd = aw_handle_fd(h);
+    if (fd < 0) {
+        if ((intptr_t)h == -1 || !aw_handle_object(h))
+            return fail(ERR_INVALID_HANDLE);
+        return fail(ERR_INVALID_HANDLE);
+    }
+    char proc[64], target[4096];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(proc, target, sizeof target - 1);
+    if (n <= 0 || target[0] != '/')
+        return fail(ERR_INVALID_HANDLE);
+    target[n] = 0;
+    char *sfx = strstr(target, " (deleted)");
+    if (sfx && sfx[10] == 0)
+        *sfx = 0;
+    char *w = aw_win_path(target); /* "X:\dir\file" */
+    char out[4400];
+    switch (flags & 0xf) {
+    case 0: /* VOLUME_NAME_DOS */
+        snprintf(out, sizeof out, "\\\\?\\%s", w);
+        break;
+    case 4: /* VOLUME_NAME_NONE */
+        snprintf(out, sizeof out, "%s", w + 2);
+        break;
+    case 1: { /* VOLUME_NAME_GUID */
+        int idx = (w[0] | 32) - 'a';
+        snprintf(out, sizeof out, "\\\\?\\Volume{0e8f2a00-0000-0000-0000-0000000000%02x}%s", idx & 0xff, w + 2);
+        break;
+    }
+    case 2: /* VOLUME_NAME_NT */
+        snprintf(out, sizeof out, "\\Device\\HarddiskVolume%d%s", (w[0] | 32) - 'a' + 1, w + 2);
+        break;
+    default:
+        free(w);
+        return fail(ERR_INVALID_PARAMETER);
+    }
+    free(w);
+    return put_wide(out, buf, cch);
+}
+
+/* ---- attributes, copy, links ---- */
+API(kernel32, BOOL, SetFileAttributesW, (const WCHAR *path, DWORD attrs))
+{
+    if (!path || !*path)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    char *u = aw_unix_pathW(path);
+    struct stat st;
+    if (!u)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    if (stat(u, &st) != 0) {
+        int e = errno;
+        free(u);
+        return fail(path_err(e)), FALSE;
+    }
+    /* only FILE_ATTRIBUTE_READONLY has a Unix counterpart: the write bits */
+    mode_t m = st.st_mode & 07777;
+    mode_t nm = (attrs & 1) ? (m & ~(mode_t)0222) : (m | S_IWUSR);
+    BOOL ok = TRUE;
+    if (nm != m && chmod(u, nm) != 0) {
+        fail(aw_errno_to_win(errno));
+        ok = FALSE;
+    }
+    free(u);
+    return ok;
+}
+
+static DWORD copy_files(const char *src, const char *dst, int fail_if_exists)
+{
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    if (in < 0)
+        return path_err(errno);
+    struct stat st;
+    if (fstat(in, &st) != 0 || S_ISDIR(st.st_mode)) {
+        int e = errno;
+        close(in);
+        return S_ISDIR(st.st_mode) ? ERR_ACCESS_DENIED : aw_errno_to_win(e);
+    }
+    struct stat dst_st;
+    if (stat(dst, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+        close(in);
+        return ERR_ACCESS_DENIED;
+    }
+    int out = open(dst, O_WRONLY | O_CREAT | O_CLOEXEC | (fail_if_exists ? O_EXCL : O_TRUNC), st.st_mode & 0777);
+    if (out < 0) {
+        int e = errno;
+        close(in);
+        return e == EEXIST ? ERR_FILE_EXISTS : path_err(e);
+    }
+    DWORD err = 0;
+    char buf[65536];
+    for (;;) {
+        ssize_t r = read(in, buf, sizeof buf);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0) {
+            if (r < 0)
+                err = aw_errno_to_win(errno);
+            break;
+        }
+        for (ssize_t off = 0; off < r;) {
+            ssize_t w = write(out, buf + off, (size_t)(r - off));
+            if (w < 0 && errno == EINTR)
+                continue;
+            if (w < 0) {
+                err = aw_errno_to_win(errno);
+                r = 0;
+                break;
+            }
+            off += w;
+        }
+        if (err)
+            break;
+    }
+    close(in);
+    if (close(out) != 0 && !err)
+        err = aw_errno_to_win(errno);
+    if (err)
+        unlink(dst);
+    return err;
+}
+
+API(kernel32, BOOL, CopyFileW, (const WCHAR *src, const WCHAR *dst, BOOL fail_if_exists))
+{
+    if (!src || !dst)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    char *s = aw_unix_pathW(src), *d = aw_unix_pathW(dst);
+    DWORD err = s && d ? copy_files(s, d, fail_if_exists) : ERR_INVALID_PARAMETER;
+    free(s);
+    free(d);
+    if (err)
+        return fail(err), FALSE;
+    return TRUE;
+}
+
+/* COPYFILE2_EXTENDED_PARAMETERS: dwSize, dwCopyFlags (COPY_FILE_FAIL_IF_EXISTS = 1), pfCancel, ... */
+API(kernel32, HRESULT, CopyFile2, (const WCHAR *src, const WCHAR *dst, const void *params))
+{
+    DWORD flags = params ? ((const DWORD *)params)[1] : 0;
+    const BOOL *cancel = params ? *(BOOL *const *)((const char *)params + 8) : NULL;
+    if (cancel && *cancel)
+        return HR_WIN32(1235); /* ERROR_REQUEST_ABORTED */
+    if (!src || !dst)
+        return E_INVALIDARG;
+    char *s = aw_unix_pathW(src), *d = aw_unix_pathW(dst);
+    DWORD err = s && d ? copy_files(s, d, (flags & 1) != 0) : ERR_INVALID_PARAMETER;
+    free(s);
+    free(d);
+    return err ? HR_WIN32(err) : S_OK;
+}
+
+API(kernel32, BOOL, CreateHardLinkW, (const WCHAR *link, const WCHAR *existing, void *sa))
+{
+    (void)sa;
+    if (!link || !existing)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    char *l = aw_unix_pathW(link), *e = aw_unix_pathW(existing);
+    int r = l && e ? linkat(AT_FDCWD, e, AT_FDCWD, l, 0) : -1;
+    int er = r ? (l && e ? errno : EINVAL) : 0;
+    free(l);
+    free(e);
+    if (r)
+        return fail(er == EEXIST ? ERR_ALREADY_EXISTS : path_err(er)), FALSE;
+    return TRUE;
+}
+
+API(kernel32, BYTE, CreateSymbolicLinkW, (const WCHAR *link, const WCHAR *target, DWORD flags))
+{
+    (void)flags; /* SYMBOLIC_LINK_FLAG_DIRECTORY / ALLOW_UNPRIVILEGED_CREATE: no distinction on Unix */
+    if (!link || !target || !*link || !*target)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    char *l = aw_unix_pathW(link), *t8 = aw_w2u(target, -1);
+    char *t;
+    int absolute = t8 && (t8[0] == '\\' || t8[0] == '/' || (t8[0] && t8[1] == ':'));
+    if (absolute) {
+        t = aw_unix_path(t8);
+    } else {
+        t = t8 ? strdup(t8) : NULL;
+        for (char *p = t; p && *p; p++)
+            if (*p == '\\')
+                *p = '/';
+    }
+    int r = l && t ? symlink(t, l) : -1;
+    int er = r ? (l && t ? errno : EINVAL) : 0;
+    free(l);
+    free(t);
+    free(t8);
+    if (r)
+        return fail(er == EEXIST ? ERR_ALREADY_EXISTS : path_err(er)), FALSE;
+    return TRUE;
+}
+
+API(kernel32, BOOL, GetDiskFreeSpaceExW, (const WCHAR *dir, uint64_t *avail, uint64_t *total, uint64_t *freeb))
+{
+    char *u = dir && *dir ? aw_unix_pathW(dir) : strdup(".");
+    struct statvfs sv;
+    if (!u)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    int r = statvfs(u, &sv), e = errno;
+    if (r && dir && dir[0] && dir[1] == ':' && (!dir[2] || ((dir[2] == '\\' || dir[2] == '/') && !dir[3])) &&
+        e == ENOENT) { /* a drive root that is created on demand: report the home file system */
+        const char *home = getenv("HOME");
+        r = statvfs(home && *home ? home : "/", &sv);
+    }
+    free(u);
+    if (r)
+        return fail(path_err(e)), FALSE;
+    uint64_t fr = sv.f_frsize ? sv.f_frsize : sv.f_bsize;
+    if (avail)
+        *avail = (uint64_t)sv.f_bavail * fr;
+    if (total)
+        *total = (uint64_t)sv.f_blocks * fr;
+    if (freeb)
+        *freeb = (uint64_t)sv.f_bfree * fr;
+    return TRUE;
+}
+
+/* ---- drives and volumes ---- */
+static int drive_exists(int letter)
+{
+    char root[4] = {(char)letter, ':', '\\', 0};
+    char *u = aw_unix_path(root);
+    struct stat st;
+    int ok = u && stat(u, &st) == 0 && S_ISDIR(st.st_mode);
+    free(u);
+    return ok;
+}
+
+API(kernel32, DWORD, GetLogicalDrives, (void))
+{
+    DWORD m = 0;
+    for (int l = 'A'; l <= 'Z'; l++)
+        if (l == 'Z' || drive_exists(l))
+            m |= 1u << (l - 'A');
+    return m;
+}
+
+API(kernel32, DWORD, GetLogicalDriveStringsW, (DWORD cch, WCHAR *buf))
+{
+    DWORD m = __aw_kernel32_GetLogicalDrives(), n = 0;
+    for (int i = 0; i < 26; i++)
+        if (m & (1u << i))
+            n += 4;
+    if (!buf || cch < n + 1)
+        return n + 1;
+    WCHAR *p = buf;
+    for (int i = 0; i < 26; i++)
+        if (m & (1u << i)) {
+            *p++ = (WCHAR)('A' + i);
+            *p++ = ':';
+            *p++ = '\\';
+            *p++ = 0;
+        }
+    *p = 0;
+    return n;
+}
+
+API(kernel32, UINT, GetDriveTypeW, (const WCHAR *root))
+{
+    int letter;
+    if (!root) {
+        letter = aw_curdir_win[0] ? aw_curdir_win[0] : 'Z';
+    } else if (root[0] && root[1] == ':') {
+        letter = root[0];
+    } else {
+        return 1; /* DRIVE_NO_ROOT_DIR: UNC and device names are not drives */
+    }
+    letter = toupper(letter);
+    if (letter < 'A' || letter > 'Z')
+        return 1;
+    return (letter == 'Z' || drive_exists(letter)) ? 3 : 1; /* DRIVE_FIXED */
+}
+
+API(kernel32, BOOL, GetVolumePathNameW, (const WCHAR *file, WCHAR *buf, DWORD cch))
+{
+    if (!file || !buf)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    WCHAR full[1024];
+    DWORD n = __aw_kernel32_GetFullPathNameW(file, 1024, full, NULL);
+    if (!n || n >= 1024)
+        return fail(n ? ERR_FILENAME_EXCED_RANGE : aw_get_last_error()), FALSE;
+    WCHAR *p = full;
+    if (!memcmp(p, (WCHAR[]){'\\', '\\', '?', '\\'}, 8) || !memcmp(p, (WCHAR[]){'\\', '\\', '.', '\\'}, 8))
+        p += 4;
+    DWORD len;
+    if (p[0] && p[1] == ':') {
+        len = 3;
+    } else if (p[0] == '\\' && p[1] == '\\') { /* \\server\share\ */
+        DWORD seen = 0;
+        len = 2;
+        while (p[len] && seen < 2) {
+            if (p[len] == '\\')
+                seen++;
+            if (seen < 2)
+                len++;
+        }
+        len++;
+    } else {
+        len = 1;
+    }
+    if (cch < len + 1)
+        return fail(ERR_INSUFFICIENT_BUFFER), FALSE;
+    memcpy(buf, p, len * sizeof(WCHAR));
+    if (len == 3 && buf[2] != '\\')
+        buf[2] = '\\';
+    buf[len] = 0;
+    return TRUE;
+}
+
+static void volume_name(int letter, char *out, size_t n)
+{
+    snprintf(out, n, "\\\\?\\Volume{0e8f2a00-0000-0000-0000-0000000000%02x}\\", (toupper(letter) - 'A') & 0xff);
+}
+
+static int volume_letter(const WCHAR *name)
+{
+    char *u = aw_w2u(name, -1);
+    int letter = -1;
+    const char *p = u ? strstr(u, "-0000000000") : NULL;
+    if (p && strlen(p) >= 13) {
+        int idx = (int)strtol((char[]){p[11], p[12], 0}, NULL, 16);
+        if (idx >= 0 && idx < 26 && !strncmp(u, "\\\\?\\Volume{", 11))
+            letter = 'A' + idx;
+    }
+    free(u);
+    return letter;
+}
+
+#define VOLFIND_MAGIC 0x564f4c46u
+struct volfind {
+    DWORD magic;
+    int next; /* next letter index to examine */
+};
+
+API(kernel32, BOOL, FindNextVolumeW, (HANDLE h, WCHAR *name, DWORD cch))
+{
+    struct volfind *f = h;
+    if (!f || h == INVALID_HANDLE_VALUE || f->magic != VOLFIND_MAGIC)
+        return fail(ERR_INVALID_HANDLE), FALSE;
+    while (f->next < 26) {
+        int l = 'A' + f->next++;
+        if (l != 'Z' && !drive_exists(l))
+            continue;
+        char v[96];
+        volume_name(l, v, sizeof v);
+        if (cch < strlen(v) + 1)
+            return fail(ERR_FILENAME_EXCED_RANGE), FALSE;
+        aw_u2w_buf(v, -1, name, (int)cch);
+        name[strlen(v)] = 0;
+        return TRUE;
+    }
+    return fail(ERR_NO_MORE_FILES), FALSE;
+}
+
+API(kernel32, HANDLE, FindFirstVolumeW, (WCHAR *name, DWORD cch))
+{
+    struct volfind *f = calloc(1, sizeof *f);
+    if (!f)
+        return fail(ERR_NOT_ENOUGH_MEMORY), INVALID_HANDLE_VALUE;
+    f->magic = VOLFIND_MAGIC;
+    if (!__aw_kernel32_FindNextVolumeW(f, name, cch)) {
+        free(f);
+        return INVALID_HANDLE_VALUE;
+    }
+    return f;
+}
+
+API(kernel32, BOOL, FindVolumeClose, (HANDLE h))
+{
+    struct volfind *f = h;
+    if (!f || h == INVALID_HANDLE_VALUE || f->magic != VOLFIND_MAGIC)
+        return fail(ERR_INVALID_HANDLE), FALSE;
+    f->magic = 0;
+    free(f);
+    return TRUE;
+}
+
+API(kernel32, BOOL, GetVolumePathNamesForVolumeNameW, (const WCHAR *vol, WCHAR *buf, DWORD cch, DWORD *needed))
+{
+    int l = vol ? volume_letter(vol) : -1;
+    if (l < 0 || !(l == 'Z' || drive_exists(l)))
+        return fail(ERR_FILE_NOT_FOUND), FALSE;
+    if (needed)
+        *needed = 5; /* "X:\" NUL NUL */
+    if (!buf || cch < 5)
+        return fail(ERR_MORE_DATA), FALSE;
+    buf[0] = (WCHAR)l;
+    buf[1] = ':';
+    buf[2] = '\\';
+    buf[3] = 0;
+    buf[4] = 0;
+    return TRUE;
+}
+
+API(kernel32, BOOL, GetVolumeNameForVolumeMountPointW, (const WCHAR *mp, WCHAR *buf, DWORD cch))
+{
+    if (!mp || !mp[0] || mp[1] != ':' || mp[2] != '\\' || mp[3])
+        return fail(ERR_INVALID_NAME), FALSE;
+    int l = toupper(mp[0]);
+    if (!(l == 'Z' || (l >= 'A' && l <= 'Y' && drive_exists(l))))
+        return fail(ERR_FILE_NOT_FOUND), FALSE;
+    char v[96];
+    volume_name(l, v, sizeof v);
+    if (cch < strlen(v) + 1)
+        return fail(ERR_FILENAME_EXCED_RANGE), FALSE;
+    aw_u2w_buf(v, -1, buf, (int)cch);
+    buf[strlen(v)] = 0;
+    return TRUE;
+}
+
+API(kernel32, BOOL, NeedCurrentDirectoryForExePathW, (const WCHAR *exe))
+{
+    (void)exe;
+    const char *v = getenv("NoDefaultCurrentDirectoryInExePath");
+    return v ? FALSE : TRUE;
+}
+
+/* ---- PathCch ---- */
+/* length of the root of a path (drive, UNC share, \\?\ forms, or a lone backslash); 0 when none */
+static size_t root_len(const WCHAR *p)
+{
+    size_t n = 0;
+    if (p[0] == '\\' && p[1] == '\\' && (p[2] == '?' || p[2] == '.') && p[3] == '\\') {
+        n = 4;
+        if (p[n] && p[n + 1] == ':')
+            return p[n + 2] == '\\' ? n + 3 : n + 2;
+        if ((p[n] | 32) == 'u' && (p[n + 1] | 32) == 'n' && (p[n + 2] | 32) == 'c' && p[n + 3] == '\\') {
+            n += 4;
+            int seen = 0;
+            while (p[n] && seen < 2) {
+                if (p[n] == '\\')
+                    seen++;
+                n++;
+            }
+            return n;
+        }
+        return n;
+    }
+    if (p[0] == '\\' && p[1] == '\\') { /* \\server\share\ */
+        int seen = 0;
+        n = 2;
+        while (p[n] && seen < 2) {
+            if (p[n] == '\\')
+                seen++;
+            n++;
+        }
+        return n;
+    }
+    if (p[0] && p[1] == ':')
+        return p[2] == '\\' ? 3 : 0; /* C:foo has no root in the PathCch sense */
+    if (p[0] == '\\')
+        return 1;
+    return 0;
+}
+
+API(kernel32, HRESULT, PathCchSkipRoot, (const WCHAR *path, const WCHAR **end))
+{
+    if (!path || !end)
+        return E_INVALIDARG;
+    size_t n = root_len(path);
+    if (!n)
+        return E_INVALIDARG;
+    *end = path + n;
+    return S_OK;
+}
+
+/* canonical form of path (slashes made backslashes, "." and ".." resolved, no repeated
+ * separators) into out, which holds cap chars; returns its length */
+static size_t canonicalize(const WCHAR *path, WCHAR *out, size_t cap)
+{
+    size_t rl = root_len(path), n = 0, plen = aw_wcslen(path);
+    for (size_t i = 0; i < rl && n + 1 < cap; i++)
+        out[n++] = path[i] == '/' ? '\\' : path[i];
+    size_t floor = n; /* the root is never popped */
+    const WCHAR *p = path + rl;
+    while (*p) {
+        while (*p == '\\' || *p == '/')
+            p++;
+        if (!*p)
+            break;
+        const WCHAR *s = p;
+        while (*p && *p != '\\' && *p != '/')
+            p++;
+        size_t len = (size_t)(p - s);
+        if (len == 1 && s[0] == '.')
+            continue;
+        if (len == 2 && s[0] == '.' && s[1] == '.') {
+            while (n > floor && out[n - 1] != '\\')
+                n--;
+            if (n > floor)
+                n--; /* the separator before the popped component */
+            continue;
+        }
+        if (n && out[n - 1] != '\\' && n + 1 < cap)
+            out[n++] = '\\';
+        for (size_t i = 0; i < len && n + 1 < cap; i++)
+            out[n++] = s[i];
+    }
+    if (n > floor && plen && (path[plen - 1] == '\\' || path[plen - 1] == '/') && n + 1 < cap)
+        out[n++] = '\\';
+    out[n] = 0;
+    return n;
+}
+
+API(kernel32, HRESULT, PathCchCombineEx, (WCHAR *out, size_t cch, const WCHAR *p1, const WCHAR *p2, ULONG flags))
+{
+    if (!out || !cch || (!p1 && !p2))
+        return E_INVALIDARG;
+    size_t l1 = p1 ? aw_wcslen(p1) : 0, l2 = p2 ? aw_wcslen(p2) : 0;
+    if (l1 > 32767 || l2 > 32767)
+        return HR_WIN32(ERR_FILENAME_EXCED_RANGE);
+    WCHAR *joined = malloc((l1 + l2 + 4) * sizeof(WCHAR));
+    if (!joined)
+        return E_OUTOFMEMORY;
+    size_t n = 0;
+    if (!l2) {
+        memcpy(joined, p1, l1 * sizeof(WCHAR));
+        n = l1;
+    } else if (!l1 || root_len(p2) > 1) { /* p2 is fully qualified, or there is no p1 */
+        memcpy(joined, p2, l2 * sizeof(WCHAR));
+        n = l2;
+    } else {
+        size_t keep = l1;
+        if (p2[0] == '\\' || p2[0] == '/') { /* rooted p2: p1's drive or share, then p2 */
+            keep = root_len(p1);
+            while (keep && (p1[keep - 1] == '\\' || p1[keep - 1] == '/'))
+                keep--;
+        }
+        memcpy(joined, p1, keep * sizeof(WCHAR));
+        n = keep;
+        if (n && joined[n - 1] != '\\' && joined[n - 1] != '/' && p2[0] != '\\' && p2[0] != '/')
+            joined[n++] = '\\';
+        memcpy(joined + n, p2, l2 * sizeof(WCHAR));
+        n += l2;
+    }
+    joined[n] = 0;
+    WCHAR *tmp = malloc((n + 4) * sizeof(WCHAR));
+    if (!tmp) {
+        free(joined);
+        return E_OUTOFMEMORY;
+    }
+    size_t cn = canonicalize(joined, tmp, n + 3);
+    free(joined);
+    HRESULT hr = S_OK;
+    if (cn >= 260 && !(flags & 1 /* PATHCCH_ALLOW_LONG_PATHS */))
+        hr = HR_WIN32(ERR_FILENAME_EXCED_RANGE);
+    else if (cn + 1 > cch)
+        hr = STRSAFE_E_INSUFFICIENT_BUFFER;
+    else
+        memcpy(out, tmp, (cn + 1) * sizeof(WCHAR));
+    if (hr != S_OK)
+        out[0] = 0;
+    free(tmp);
+    return hr;
+}
+
+/* ---- named file mappings (page-file backed) ----
+ * A named mapping is a file in /dev/shm. Every holder keeps flock(LOCK_SH) on it, so an exclusive
+ * try-lock succeeding means no one holds the mapping any more: the file is stale and is reset. */
+static char *shm_path(const WCHAR *name)
+{
+    char *u = aw_w2u(name, -1);
+    if (!u)
+        return NULL;
+    char *p = u;
+    if (!strncasecmp(p, "Global\\", 7))
+        p += 7;
+    else if (!strncasecmp(p, "Local\\", 6))
+        p += 6;
+    char path[512];
+    int n = snprintf(path, sizeof path, "/dev/shm/anywin-map-%u-", (unsigned)getuid());
+    for (; *p && n < (int)sizeof path - 1; p++)
+        path[n++] = (*p == '\\' || *p == '/' || *p == ':') ? '_' : *p;
+    path[n] = 0;
+    free(u);
+    return strdup(path);
+}
+
+static HANDLE mapping_handle(int fd, uint64_t size)
+{
+    aw_object *o = aw_object_new(H_MAPPING);
+    aw_obj_set_fd(o, fd);
+    *aw_obj_ext(o) = (void *)(uintptr_t)size;
+    HANDLE h = aw_handle_alloc(H_MAPPING, o);
+    if (!h) {
+        close(fd);
+        free(o);
+        return NULL;
+    }
+    return h;
+}
+
+/* CreateFileMappingW with a name and no file; NULL with last error set on failure */
+HANDLE aw_named_mapping_create(uint64_t size, const WCHAR *name)
+{
+    char *path = shm_path(name);
+    if (!path || !size)
+        return free(path), (HANDLE)(uintptr_t)fail(ERR_INVALID_PARAMETER);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    free(path);
+    if (fd < 0)
+        return (HANDLE)(uintptr_t)fail(aw_errno_to_win(errno));
+    DWORD err = 0;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) { /* nobody else holds it: fresh object */
+        if (ftruncate(fd, 0) != 0 || ftruncate(fd, (off_t)size) != 0) {
+            err = aw_errno_to_win(errno);
+        }
+        flock(fd, LOCK_SH);
+    } else if (errno == EWOULDBLOCK) { /* alive: this is another handle to the existing mapping */
+        flock(fd, LOCK_SH);
+        struct stat st;
+        fstat(fd, &st);
+        size = (uint64_t)st.st_size;
+        err = ERR_ALREADY_EXISTS;
+    } else {
+        err = aw_errno_to_win(errno);
+        close(fd);
+        return (HANDLE)(uintptr_t)fail(err);
+    }
+    if (err && err != ERR_ALREADY_EXISTS) {
+        close(fd);
+        return (HANDLE)(uintptr_t)fail(err);
+    }
+    HANDLE h = mapping_handle(fd, size);
+    aw_set_last_error(h ? err : ERR_NOT_ENOUGH_MEMORY);
+    return h;
+}
+
+API(kernel32, HANDLE, OpenFileMappingW, (DWORD access, BOOL inherit, const WCHAR *name))
+{
+    (void)access;
+    (void)inherit;
+    if (!name || !*name)
+        return (HANDLE)(uintptr_t)fail(ERR_INVALID_PARAMETER);
+    char *path = shm_path(name);
+    if (!path)
+        return (HANDLE)(uintptr_t)fail(ERR_INVALID_PARAMETER);
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    free(path);
+    if (fd < 0)
+        return (HANDLE)(uintptr_t)fail(path_err(errno));
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) { /* no holder: the file is left over from a closed mapping */
+        flock(fd, LOCK_UN);
+        close(fd);
+        return (HANDLE)(uintptr_t)fail(ERR_FILE_NOT_FOUND);
+    }
+    flock(fd, LOCK_SH);
+    struct stat st;
+    fstat(fd, &st);
+    HANDLE h = mapping_handle(fd, (uint64_t)st.st_size);
+    if (!h)
+        return (HANDLE)(uintptr_t)fail(ERR_NOT_ENOUGH_MEMORY);
+    return h;
+}

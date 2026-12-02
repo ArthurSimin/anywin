@@ -414,11 +414,60 @@ static void seed_hkcu(struct hive *h)
     seed_keys(h, keys, sizeof keys / sizeof *keys);
 }
 
+/* HKLM\...\Fonts: the installed fonts (font_list.c), kept in memory like the other seeds.
+ * The UTF-16 data is built once per process; the hive is reloaded on every call. */
+#define FONTS_KEY "Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"
+int aw_font_list(const char *const **names, const char *const **paths);
+
+static void seed_fonts(struct hive *h)
+{
+    static uint8_t **data;
+    static DWORD *sizes;
+    static int n = -1;
+    static const char *const *names;
+    if (n < 0) {
+        const char *const *paths;
+        int c = aw_font_list(&names, &paths);
+        data = calloc(c ? c : 1, sizeof *data);
+        sizes = calloc(c ? c : 1, sizeof *sizes);
+        for (int i = 0; i < c; i++)
+            data[i] = to_stored(REG_SZ, (const uint8_t *)paths[i], (DWORD)strlen(paths[i]), &sizes[i]);
+        n = c;
+    }
+    int stored = 0; /* values the program wrote there itself (rare): then de-duplicate */
+    for (int i = 0; i < h->nvals && !stored; i++)
+        stored = !strcasecmp(h->vals[i].keypath, FONTS_KEY);
+    if (stored) {
+        for (int i = 0; i < n; i++)
+            if (val_find(h, FONTS_KEY, names[i]) < 0) {
+                uint8_t *d = malloc(sizes[i]);
+                memcpy(d, data[i], sizes[i]);
+                val_put(h, FONTS_KEY, names[i], REG_SZ, d, sizes[i], 1);
+            }
+        return;
+    }
+    if (h->nvals + n > h->capvals) {
+        h->capvals = h->nvals + n + 32;
+        h->vals = realloc(h->vals, h->capvals * sizeof *h->vals);
+    }
+    for (int i = 0; i < n; i++) {
+        struct rval *v = &h->vals[h->nvals++];
+        v->keypath = strdup(FONTS_KEY);
+        v->name = strdup(names[i]);
+        v->type = REG_SZ;
+        v->size = sizes[i];
+        v->data = malloc(sizes[i]);
+        memcpy(v->data, data[i], sizes[i]);
+        v->builtin = 1;
+    }
+}
+
 static void seed_hklm(struct hive *h)
 {
     static const char *const keys[] = {"Software", "Software\\Microsoft", "Software\\Microsoft\\Windows NT",
-                                       "Software\\Microsoft\\Windows NT\\CurrentVersion"};
+                                       "Software\\Microsoft\\Windows NT\\CurrentVersion", FONTS_KEY};
     seed_keys(h, keys, sizeof keys / sizeof *keys);
+    seed_fonts(h);
     const char *cv = "Software\\Microsoft\\Windows NT\\CurrentVersion";
     static const struct {
         const char *name, *text;
@@ -1347,4 +1396,91 @@ API(advapi32, LONG, RegEnumValueW, (HKEY hkey, DWORD index, WCHAR *name, DWORD *
     }
     free(tmp);
     return rc;
+}
+
+/* ---- RegQueryInfoKey: counts and maxima of a key's children ---------------------------- */
+static LONG query_info(HKEY hkey, int wide, void *cls, DWORD *cchCls, DWORD *subkeys, DWORD *maxSub, DWORD *maxCls,
+                       DWORD *values, DWORD *maxName, DWORD *maxData, DWORD *sdlen, FILETIME *ft)
+{
+    char path[4096];
+    reg_begin();
+    int root = key_resolve(hkey, path, sizeof path);
+    LONG rc = ERR_SUCCESS;
+    if (root < 0) {
+        rc = ERR_INVALID_HANDLE;
+    } else {
+        struct hive h;
+        hive_load(&h, root);
+        if (path[0] && key_find(&h, path) < 0) {
+            rc = ERR_FILE_NOT_FOUND; /* the key was deleted after it was opened */
+        } else {
+            DWORD ns = 0, nv = 0, ms = 0, mn = 0, md = 0;
+            for (int i = 0; i < h.nkeys; i++)
+                if (is_child_of(h.keys[i].path, path)) {
+                    const char *leaf = leaf_of(h.keys[i].path);
+                    DWORD l = wide ? (DWORD)aw_u2w_buf(leaf, -1, NULL, 0) : (DWORD)strlen(leaf);
+                    ns++;
+                    if (l > ms)
+                        ms = l;
+                }
+            for (int i = 0; i < h.nvals; i++)
+                if (!strcasecmp(h.vals[i].keypath, path)) {
+                    const char *nm = h.vals[i].name;
+                    DWORD l = wide ? (DWORD)aw_u2w_buf(nm, -1, NULL, 0) : (DWORD)strlen(nm);
+                    DWORD d = h.vals[i].size;
+                    if (!wide && is_string_type(h.vals[i].type))
+                        d /= 2; /* A callers see UTF-8, at most half the UTF-16 size */
+                    nv++;
+                    if (l > mn)
+                        mn = l;
+                    if (d > md)
+                        md = d;
+                }
+            if (cchCls && *cchCls) {
+                if (cls) {
+                    if (wide)
+                        *(WCHAR *)cls = 0;
+                    else
+                        *(char *)cls = 0;
+                }
+            }
+            if (cchCls)
+                *cchCls = 0;
+            if (subkeys)
+                *subkeys = ns;
+            if (maxSub)
+                *maxSub = ms;
+            if (maxCls)
+                *maxCls = 0;
+            if (values)
+                *values = nv;
+            if (maxName)
+                *maxName = mn;
+            if (maxData)
+                *maxData = md;
+            if (sdlen)
+                *sdlen = 0;
+            if (ft)
+                write_filetime(ft);
+        }
+        hive_free(&h);
+    }
+    reg_end();
+    return rc;
+}
+
+API(advapi32, LONG, RegQueryInfoKeyW, (HKEY hkey, LPWSTR cls, DWORD *cchCls, DWORD *reserved, DWORD *subkeys, DWORD *maxSub,
+                                      DWORD *maxCls, DWORD *values, DWORD *maxName, DWORD *maxData, DWORD *sdlen,
+                                      FILETIME *ft))
+{
+    (void)reserved;
+    return query_info(hkey, 1, cls, cchCls, subkeys, maxSub, maxCls, values, maxName, maxData, sdlen, ft);
+}
+
+API(advapi32, LONG, RegQueryInfoKeyA, (HKEY hkey, LPSTR cls, DWORD *cchCls, DWORD *reserved, DWORD *subkeys, DWORD *maxSub,
+                                      DWORD *maxCls, DWORD *values, DWORD *maxName, DWORD *maxData, DWORD *sdlen,
+                                      FILETIME *ft))
+{
+    (void)reserved;
+    return query_info(hkey, 0, cls, cchCls, subkeys, maxSub, maxCls, values, maxName, maxData, sdlen, ft);
 }

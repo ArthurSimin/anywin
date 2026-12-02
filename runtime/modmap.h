@@ -62,6 +62,8 @@ static const aw_ordinal_entry aw_ordinals[] = {
     {"oleaut32", 2, "SysAllocString"}, {"oleaut32", 4, "SysAllocStringLen"},
     {"oleaut32", 6, "SysFreeString"}, {"oleaut32", 7, "SysStringLen"},
     {"oleaut32", 8, "VariantInit"}, {"oleaut32", 9, "VariantClear"},
+    {"ws2_32", 53, "getprotobyname"}, {"ws2_32", 54, "getprotobynumber"}, {"ws2_32", 55, "getservbyname"},
+    {"ws2_32", 56, "getservbyport"}, {"oleaut32", 200, "GetErrorInfo"},
     {NULL, 0, NULL}};
 
 static inline const char *aw_ordinal_name(const char *module, int ord)

@@ -1,6 +1,7 @@
 /* anywin platform layer (gui.h plat_*): raw X11 core-protocol client over a unix socket.
- * No libX11 / libxcb.  Scope and deferrals: PLAN-CORE.md 3.8 (no TCP, BIG-REQUESTS, MIT-SHM,
- * INCR, ARGB tray visual, tray re-dock).  Requests are buffered; plat_flush / plat_poll /
+ * No libX11 / libxcb.  Scope and deferrals: PLAN-CORE.md 3.8 (no TCP, BIG-REQUESTS,
+ * INCR, ARGB tray visual, tray re-dock).  Window contents go through MIT-SHM when the server
+ * offers it (ANYWIN_NO_SHM=1 forces PutImage over the socket).  Requests are buffered; plat_flush / plat_poll /
  * blocking replies send them.  Nothing here is application specific. */
 #include "gui.h"
 
@@ -8,6 +9,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -107,6 +110,8 @@ static struct {
     uint32_t sel_prop;
     struct { uint32_t win; int size; uint32_t *bg; } tray[MAX_TRAY];
     int ntray;
+    uint16_t err_seq;      /* sequence number of the last X error seen */
+    int err_seen;
 } X;
 
 /* output buffer */
@@ -282,6 +287,7 @@ static size_t pkt_ready(void) {
 }
 
 static void dispatch(const uint8_t *p);
+static void x_error_seen(uint16_t seq);
 
 /* Process every complete packet already buffered.  Returns 1 if any was processed. */
 static int drain_packets(void) {
@@ -292,8 +298,10 @@ static int drain_packets(void) {
         if (!p) x_fatal("out of memory");
         memcpy(p, ib + ibpos, n);
         ibpos += n;
-        if (p[0] == 0) TRACE("X error code %u major %u seq %u\n", p[1], p[10], u16(p + 2));
-        else if (p[0] != 1) dispatch(p);
+        if (p[0] == 0) {
+            TRACE("X error code %u major %u seq %u\n", p[1], p[10], u16(p + 2));
+            x_error_seen((uint16_t)u16(p + 2));
+        } else if (p[0] != 1) dispatch(p);
         free(p);
         any = 1;
     }
@@ -322,6 +330,7 @@ static uint8_t *xreply(uint32_t req, size_t *len) {
             TRACE("unexpected reply seq %u\n", u16(p + 2));
         } else if (p[0] == 0) {
             TRACE("X error code %u major %u seq %u\n", p[1], p[10], u16(p + 2));
+            x_error_seen((uint16_t)u16(p + 2));
             if (u16(p + 2) == seq) {
                 free(p);
                 return NULL;
@@ -865,8 +874,15 @@ static void button_event(const uint8_t *p, int press) {
     q_push(&e, 0);
 }
 
+static void shm_completion(const uint8_t *p);
+static int shm_event_base = -1;
+
 static void dispatch(const uint8_t *p) {
     aw_plat_event e;
+    if (shm_event_base > 0 && (p[0] & 0x7f) == shm_event_base) {
+        shm_completion(p);
+        return;
+    }
     switch (p[0] & 0x7f) {
     case EV_KeyPress:
         key_event(p, 1);
@@ -1589,19 +1605,22 @@ static void put_block(uint32_t win, int x, int y, int w, int h, const uint32_t *
     w8(0);
     w8((uint32_t)X.root_depth);
     w16(0);
+    size_t rowb = (size_t)w * 4;
+    ob_grow(rowb * (size_t)h);
     for (int r = 0; r < h; r++) {
         const uint32_t *row = base + (ptrdiff_t)r * stride;
-        for (int i = 0; i < w; i++) {
-            uint32_t v = row[i];
-            if (X.img_msb) {
-                w8(v >> 24);
-                w8(v >> 16);
-                w8(v >> 8);
-                w8(v);
-            } else {
-                w32(v);
+        uint8_t *o = ob + obn;
+        if (X.img_msb)
+            for (int i = 0; i < w; i++) {
+                uint32_t v = row[i];
+                o[4 * i] = (uint8_t)(v >> 24);
+                o[4 * i + 1] = (uint8_t)(v >> 16);
+                o[4 * i + 2] = (uint8_t)(v >> 8);
+                o[4 * i + 3] = (uint8_t)v;
             }
-        }
+        else
+            memcpy(o, row, rowb); /* little-endian host and server: the pixels as they are */
+        obn += rowb;
     }
     rq_end();
 }
@@ -1627,6 +1646,153 @@ static void put_rect(uint32_t win, int x, int y, int w, int h, const uint32_t *b
     }
 }
 
+/* ---- MIT-SHM ----------------------------------------------------------------
+ * Two SysV segments used in turn. A frame's pixels are copied into a segment and drawn with
+ * ShmPutImage (send_event = 1); the segment is written again only after its ShmCompletion
+ * event, so the server never reads a half-written frame and the client never runs more than
+ * one frame ahead of it. Any failure (no extension, attach refused: e.g. a server in another
+ * IPC namespace) falls back to PutImage over the socket for the rest of the session. */
+#define SHM_BUFS 2
+static struct {
+    int state; /* 0 unknown, 1 ready, 2 unavailable */
+    int major;
+    struct { uint32_t seg; int id; uint8_t *p; size_t size; int busy; uint16_t seq; } b[SHM_BUFS];
+    int next;
+} shm;
+
+static uint32_t x_sync(void) {
+    rq_begin(43, 0); /* GetInputFocus: a round trip */
+    uint32_t seq = rq_end();
+    uint8_t *rp = xreply(seq, NULL);
+    free(rp);
+    return seq;
+}
+
+/* an error ends a ShmPutImage too (no completion event follows) */
+static void x_error_seen(uint16_t seq) {
+    X.err_seq = seq;
+    X.err_seen = 1;
+    for (int i = 0; i < SHM_BUFS; i++)
+        if (shm.b[i].busy && shm.b[i].seq == seq) shm.b[i].busy = 0;
+}
+
+static void shm_completion(const uint8_t *p) {
+    /* ShmCompletion: drawable(4) at 4, minor_event(2) at 8, major(1) at 10, shmseg(4) at 12 */
+    uint32_t seg = u32(p + 12);
+    for (int i = 0; i < SHM_BUFS; i++)
+        if (shm.b[i].seg == seg) shm.b[i].busy = 0;
+}
+
+static void shm_init(void) {
+    shm.state = 2;
+    const char *off = getenv("ANYWIN_NO_SHM");
+    if (off && *off && *off != '0') return;
+    static const char name[] = "MIT-SHM";
+    rq_begin(98, 0); /* QueryExtension */
+    w16(sizeof name - 1);
+    w16(0);
+    wbytes(name, sizeof name - 1);
+    uint32_t seq = rq_end();
+    uint8_t *rp = xreply(seq, NULL);
+    if (!rp) return;
+    int present = rp[8], major = rp[9], ev = rp[10];
+    free(rp);
+    if (!present) return;
+    shm.major = major;
+    shm_event_base = ev;
+    shm.state = 1;
+}
+
+/* a segment of at least n bytes in slot i; 0 when shared memory cannot be used */
+static int shm_buf(int i, size_t n) {
+    if (shm.b[i].p && shm.b[i].size >= n) return 1;
+    if (shm.b[i].p) {
+        rq_begin((uint8_t)shm.major, 2); /* ShmDetach */
+        w32(shm.b[i].seg);
+        rq_end();
+        shmdt(shm.b[i].p);
+        shm.b[i].p = NULL;
+    }
+    size_t sz = (n + 0xfffff) & ~(size_t)0xfffff;
+    int id = shmget(IPC_PRIVATE, sz, IPC_CREAT | 0600);
+    if (id < 0) return 0;
+    void *p = shmat(id, NULL, 0);
+    if (p == (void *)-1) {
+        shmctl(id, IPC_RMID, NULL);
+        return 0;
+    }
+    uint32_t seg = rid_alloc();
+    rq_begin((uint8_t)shm.major, 1); /* ShmAttach(shmseg, shmid, read_only) */
+    w32(seg);
+    w32((uint32_t)id);
+    w8(1);
+    w8(0);
+    w16(0);
+    uint16_t aseq = (uint16_t)rq_end();
+    X.err_seen = 0;
+    x_sync(); /* the server has attached (or refused) once this returns */
+    shmctl(id, IPC_RMID, NULL); /* freed when both sides detach */
+    if (X.err_seen && X.err_seq == aseq) {
+        shmdt(p);
+        return 0;
+    }
+    shm.b[i].seg = seg;
+    shm.b[i].id = id;
+    shm.b[i].p = p;
+    shm.b[i].size = sz;
+    shm.b[i].busy = 0;
+    return 1;
+}
+
+/* draws [x,y,w,h] of the surface rows at base; 0 when the caller must use PutImage */
+static int shm_put(uint32_t win, int x, int y, int w, int h, const uint32_t *base, ptrdiff_t stride) {
+    if (shm.state == 0) shm_init();
+    if (shm.state != 1 || w > 0x7fff || h > 0x7fff) return 0;
+    int i = shm.next;
+    size_t rowb = (size_t)w * 4;
+    if (!shm_buf(i, rowb * (size_t)h)) {
+        shm.state = 2;
+        return 0;
+    }
+    /* wait until the server is done with this segment's previous frame */
+    while (shm.b[i].busy) {
+        if (drain_packets()) continue;
+        flush_out();
+        if (drain_packets()) continue;
+        struct pollfd pf = {X.fd, POLLIN, 0};
+        if (poll(&pf, 1, 1000) > 0) ib_fill();
+        else {
+            TRACE("MIT-SHM: no completion event, falling back to PutImage\n");
+            shm.state = 2;
+            return 0;
+        }
+    }
+    for (int r = 0; r < h; r++)
+        memcpy(shm.b[i].p + rowb * (size_t)r, base + (ptrdiff_t)r * stride, rowb);
+    rq_begin((uint8_t)shm.major, 3); /* ShmPutImage */
+    w32(win);
+    w32(X.gc);
+    w16((uint32_t)w); /* total width / height of the image in the segment */
+    w16((uint32_t)h);
+    w16(0); /* src x, y */
+    w16(0);
+    w16((uint32_t)w);
+    w16((uint32_t)h);
+    w16((uint32_t)x);
+    w16((uint32_t)y);
+    w8((uint32_t)X.root_depth);
+    w8(2); /* ZPixmap */
+    w8(1); /* send_event: ShmCompletion */
+    w8(0);
+    w32(shm.b[i].seg);
+    w32(0);
+    shm.b[i].seq = (uint16_t)rq_end();
+    shm.b[i].busy = 1;
+    shm.next = (i + 1) % SHM_BUFS;
+    flush_out();
+    return 1;
+}
+
 void plat_put(uint32_t win, const aw_surface *s, const RECT *r) {
     X_GUARD();
     if (X.state != 2 || !win || !s) return;
@@ -1638,7 +1804,8 @@ void plat_put(uint32_t win, const aw_surface *s, const RECT *r) {
         if (r->bottom < y1) y1 = (int)r->bottom;
     }
     if (x0 >= x1 || y0 >= y1) return;
-    put_rect(win, x0, y0, x1 - x0, y1 - y0, surface_row(s, y0) + x0, s->stride);
+    if (X.img_msb || !shm_put(win, x0, y0, x1 - x0, y1 - y0, surface_row(s, y0) + x0, s->stride))
+        put_rect(win, x0, y0, x1 - x0, y1 - y0, surface_row(s, y0) + x0, s->stride);
 }
 
 void plat_flush(void) {

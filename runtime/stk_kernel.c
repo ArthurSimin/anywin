@@ -66,6 +66,7 @@ BOOL WINAPI __aw_kernel32_SetEvent(HANDLE h);
 void WINAPI __aw_kernel32_RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args);
 void WINAPI __aw_oleaut32_SysFreeString(WCHAR *bstr);
 int aw_view_extent(const void *addr, size_t *len);             /* file.c */
+HANDLE aw_named_mapping_create(uint64_t size, const WCHAR *name); /* k32_fs.c */
 int aw_seh_add_function_table(const void *table, uint32_t count, uint64_t base);   /* seh.c */
 int aw_seh_delete_function_table(const void *table);
 
@@ -418,7 +419,8 @@ API(kernel32, BOOL, GetDiskFreeSpaceA, (const char *root, DWORD *spc, DWORD *bps
 API(kernel32, HANDLE, CreateFileMappingW, (HANDLE file, void *sa, DWORD protect, DWORD hi, DWORD lo,
                                            const WCHAR *name))
 {
-    (void)name; /* named (shared) mappings are not supported; the mapping is private to this process */
+    if (name && *name && file == INVALID_HANDLE_VALUE) /* page-file backed and named: shared (k32_fs.c) */
+        return aw_named_mapping_create(((uint64_t)hi << 32) | lo, name);
     return __aw_kernel32_CreateFileMappingA(file, sa, protect, hi, lo, NULL);
 }
 
@@ -939,7 +941,8 @@ API(kernel32, BOOL, SystemTimeToFileTime, (const SYSTEMTIME *st, FILETIME *ft))
 
 /* ---- execution state / error mode / debugging ------------------------------------ */
 static DWORD exec_state = 0x80000000u; /* ES_CONTINUOUS */
-static DWORD error_mode;
+DWORD aw_error_mode; /* read by GetErrorMode (k32_sysinfo.c) */
+#define error_mode aw_error_mode
 
 /* Returns the previous state, as Windows does; there is no idle timer to hold off. */
 API(kernel32, DWORD, SetThreadExecutionState, (DWORD flags))

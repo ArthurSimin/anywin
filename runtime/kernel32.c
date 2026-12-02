@@ -318,7 +318,7 @@ static void std_handles_init(void)
     for (int fd = 0; fd < 3; fd++) {
         aw_object *o = aw_object_new(H_FILE);
         aw_obj_set_fd(o, fd);
-        *aw_obj_console(o) = isatty(fd) ? 1 : 0;
+        *aw_obj_console(o) = isatty(fd) ? (fd == 0 ? 2 : 1) : 0; /* 2: console input buffer */
         *aw_obj_inherit(o) = 1;
         std_handles[fd] = aw_handle_alloc(H_FILE, o);
     }
@@ -385,11 +385,71 @@ static void ensure_env_block(void)
         env_block_w = make_env_block();
 }
 
+/* Names that start with '=' ("=C:", the per-drive current directories cmd.exe and the CRT
+ * keep) are valid on Windows but cannot be in the Unix environment: they live here and are not
+ * part of the environment blocks (the CRT's environ hides them too). */
+static struct {
+    char *name, *value;
+} *hidden_env;
+static int nhidden_env;
+static pthread_mutex_t hidden_env_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static char *hidden_env_get(const char *name)
+{
+    char *r = NULL;
+    pthread_mutex_lock(&hidden_env_lock);
+    for (int i = 0; i < nhidden_env && !r; i++)
+        if (!strcasecmp(hidden_env[i].name, name))
+            r = strdup(hidden_env[i].value);
+    pthread_mutex_unlock(&hidden_env_lock);
+    return r;
+}
+
+static void hidden_env_set(const char *name, const char *value)
+{
+    pthread_mutex_lock(&hidden_env_lock);
+    int i = 0;
+    while (i < nhidden_env && strcasecmp(hidden_env[i].name, name))
+        i++;
+    if (i < nhidden_env) {
+        free(hidden_env[i].value);
+        if (value)
+            hidden_env[i].value = strdup(value);
+        else {
+            free(hidden_env[i].name);
+            hidden_env[i] = hidden_env[--nhidden_env];
+        }
+    } else if (value) {
+        hidden_env = realloc(hidden_env, (nhidden_env + 1) * sizeof *hidden_env);
+        hidden_env[nhidden_env].name = strdup(name);
+        hidden_env[nhidden_env].value = strdup(value);
+        nhidden_env++;
+    }
+    pthread_mutex_unlock(&hidden_env_lock);
+}
+
 API(kernel32, DWORD, GetEnvironmentVariableA, (const char *name, char *buf, DWORD n))
 {
     if (!name || !*name) {
         aw_set_last_error(87);
         return 0;
+    }
+    if (name[0] == '=') {
+        char *v = hidden_env_get(name);
+        if (!v) {
+            aw_set_last_error(203);
+            return 0;
+        }
+        DWORD need = (DWORD)strlen(v) + 1;
+        if (n < need) {
+            if (buf && n)
+                buf[0] = 0;
+            free(v);
+            return need;
+        }
+        memcpy(buf, v, need);
+        free(v);
+        return need - 1;
     }
     char *v = env_find(name, NULL);
     if (!v) {
@@ -408,13 +468,15 @@ API(kernel32, DWORD, GetEnvironmentVariableA, (const char *name, char *buf, DWOR
 API(kernel32, DWORD, GetEnvironmentVariableW, (const WCHAR *name, WCHAR *buf, DWORD n))
 {
     char *nm = aw_w2u(name, -1);
-    char *v = nm ? env_find(nm, NULL) : NULL;
+    char *hid = nm && nm[0] == '=' ? hidden_env_get(nm) : NULL;
+    char *v = hid ? hid : nm && nm[0] != '=' ? env_find(nm, NULL) : NULL;
     free(nm);
     if (!v) {
         aw_set_last_error(203);
         return 0;
     }
     WCHAR *w = aw_u2w(v, -1);
+    free(hid);
     DWORD need = (DWORD)aw_wcslen(w) + 1;
     if (n < need) {
         if (buf && n)
@@ -429,9 +491,13 @@ API(kernel32, DWORD, GetEnvironmentVariableW, (const WCHAR *name, WCHAR *buf, DW
 
 API(kernel32, BOOL, SetEnvironmentVariableA, (const char *name, const char *value))
 {
-    if (!name || !*name || strchr(name, '=') || !strncmp(name, "=", 1)) {
+    if (!name || !*name || strchr(name + 1, '=')) {
         aw_set_last_error(87);
         return FALSE;
+    }
+    if (name[0] == '=') {
+        hidden_env_set(name, value);
+        return TRUE;
     }
     char *entry = NULL;
     env_find(name, &entry);
@@ -1110,12 +1176,17 @@ static size_t alloc_lo(const struct mapset *m, size_t i)
     return lo;
 }
 
+int aw_vmem_query(uintptr_t addr, void *out);                             /* k32_mem.c */
+int aw_vmem_protect(uintptr_t addr, size_t size, DWORD prot, DWORD *old); /* k32_mem.c */
+
 API(kernel32, SIZE_T, VirtualQuery, (const void *addr, void *buf, SIZE_T len))
 {
     if (!buf || len < sizeof(MBI_X64)) {
         aw_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    if (aw_vmem_query((uintptr_t)addr, buf)) /* VirtualAlloc'd memory: reserved vs committed pages */
+        return sizeof(MBI_X64);
     uintptr_t a = (uintptr_t)addr;
     uintptr_t pg = a & ~(PGSZ - 1);
     MBI_X64 mbi;
@@ -1153,6 +1224,11 @@ API(kernel32, BOOL, VirtualProtect, (void *addr, SIZE_T size, DWORD prot, DWORD 
 {
     uintptr_t a = (uintptr_t)addr;
     int up = unix_prot_of(prot);
+    if (old) {
+        int vr = aw_vmem_protect(a, size, prot, old);
+        if (vr >= 0)
+            return vr;
+    }
     if (!old || !size || up < 0 || a + size < a) {
         aw_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

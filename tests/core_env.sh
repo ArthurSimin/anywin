@@ -69,7 +69,7 @@ if [ -n "$stubs" ]; then
 fi
 ANYWIN_LDFLAGS=-Wl,--unresolved-symbols=ignore-all "$bin" "$exe" -o "$work" -r "$rtl" >"$work.relink.log" 2>&1 \
     || { cat "$work.relink.log" >&2; fail "relink failed (log $work.relink.log)"; }
-grep -q ', 0 unimplemented)' "$work.relink.log" || fail "relink left unimplemented imports: $(cat "$work.relink.log")"
+grep -qE ', 0 unimplemented[,)]' "$work.relink.log" || fail "relink left unimplemented imports: $(cat "$work.relink.log")"
 echo "core_env: relink ok, 0 unimplemented imports"
 
 # 3. runs

@@ -1,0 +1,369 @@
+/* kernel32: virtual memory (VirtualAlloc / VirtualFree / VirtualLock / VirtualUnlock).
+ *
+ * An allocation is a PROT_NONE, MAP_NORESERVE mmap of the whole reservation (64 KiB aligned like
+ * Windows). Committing a range is mprotect(); decommitting replaces the pages with a fresh
+ * PROT_NONE mapping, so they are zero when committed again. The page states (reserved or the
+ * Windows protection of a committed page) are kept here, because /proc/self/maps cannot tell a
+ * reserved page from a committed PROT_NONE one. VirtualQuery and VirtualProtect (kernel32.c) call
+ * aw_vmem_query / aw_vmem_protect first, so they agree with what VirtualAlloc did. */
+#include "aw.h"
+#include "k32.h"
+#include <errno.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define MEM_COMMIT 0x1000u
+#define MEM_RESERVE 0x2000u
+#define MEM_DECOMMIT 0x4000u
+#define MEM_RELEASE 0x8000u
+#define MEM_RESET 0x80000u
+#define MEM_TOP_DOWN 0x100000u
+#define MEM_WRITE_WATCH 0x200000u
+#define MEM_PHYSICAL 0x400000u
+#define MEM_RESET_UNDO 0x1000000u
+#define MEM_LARGE_PAGES 0x20000000u
+#define MEM_PRIVATE 0x20000u
+
+#define ERR_INVALID_PARAMETER 87
+#define ERR_INVALID_ADDRESS 487
+#define ERR_NOT_ENOUGH_MEMORY 8
+#define ERR_PRIVILEGE_NOT_HELD 1314
+#define ERR_WORKING_SET_QUOTA 1453
+#define ERR_NOT_LOCKED 158
+
+#define GRAN 0x10000ul
+#define PG ((uintptr_t)4096)
+
+struct valloc {
+    uintptr_t base;
+    size_t npages;
+    DWORD alloc_prot;
+    uint16_t *pg; /* 0: reserved; else the Windows protection of the committed page */
+};
+
+static struct valloc *vtab;
+static size_t vn, vcap;
+static pthread_mutex_t vlock = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    void *BaseAddress, *AllocationBase;
+    DWORD AllocationProtect;
+    WORD PartitionId;
+    SIZE_T RegionSize;
+    DWORD State, Protect, Type;
+} MBI;
+
+static int unix_prot(DWORD p)
+{
+    if (p & ~0x7ffu)
+        return -1;
+    switch (p & 0xffu) {
+    case 0x01: return PROT_NONE;
+    case 0x02: return PROT_READ;
+    case 0x04:
+    case 0x08: return PROT_READ | PROT_WRITE;
+    case 0x10: return PROT_EXEC;
+    case 0x20: return PROT_READ | PROT_EXEC;
+    case 0x40:
+    case 0x80: return PROT_READ | PROT_WRITE | PROT_EXEC;
+    default: return -1;
+    }
+}
+
+static DWORD fail(DWORD e)
+{
+    aw_set_last_error(e);
+    return 0;
+}
+
+static void *failp(DWORD e)
+{
+    aw_set_last_error(e);
+    return NULL;
+}
+
+/* under vlock */
+static struct valloc *find_alloc(uintptr_t a)
+{
+    for (size_t i = 0; i < vn; i++)
+        if (a >= vtab[i].base && a < vtab[i].base + vtab[i].npages * PG)
+            return &vtab[i];
+    return NULL;
+}
+
+/* the allocation holding all of [lo, hi), or NULL */
+static struct valloc *find_range(uintptr_t lo, uintptr_t hi)
+{
+    struct valloc *v = find_alloc(lo);
+    return v && hi <= v->base + v->npages * PG ? v : NULL;
+}
+
+static int add_alloc(uintptr_t base, size_t npages, DWORD prot)
+{
+    if (vn == vcap) {
+        size_t nc = vcap ? vcap * 2 : 64;
+        struct valloc *nt = realloc(vtab, nc * sizeof *nt);
+        if (!nt)
+            return -1;
+        vtab = nt;
+        vcap = nc;
+    }
+    uint16_t *pg = calloc(npages, sizeof *pg);
+    if (!pg)
+        return -1;
+    vtab[vn++] = (struct valloc){base, npages, prot, pg};
+    return 0;
+}
+
+static void *reserve_range(uintptr_t hint, size_t len)
+{
+    int fl = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+    if (hint) {
+        void *r = mmap((void *)hint, len, PROT_NONE, fl | MAP_FIXED_NOREPLACE, -1, 0);
+        if (r == MAP_FAILED)
+            return NULL;
+        if ((uintptr_t)r != hint) { /* kernel without MAP_FIXED_NOREPLACE: it treated the hint as advice */
+            munmap(r, len);
+            errno = EEXIST;
+            return NULL;
+        }
+        return r;
+    }
+    void *r = mmap(NULL, len + GRAN, PROT_NONE, fl, -1, 0);
+    if (r == MAP_FAILED)
+        return NULL;
+    uintptr_t a = ((uintptr_t)r + GRAN - 1) & ~(GRAN - 1);
+    if (a > (uintptr_t)r)
+        munmap(r, a - (uintptr_t)r);
+    uintptr_t end = a + len, rend = (uintptr_t)r + len + GRAN;
+    if (rend > end)
+        munmap((void *)end, rend - end);
+    return (void *)a;
+}
+
+API(kernel32, void *, VirtualAlloc, (void *addr, SIZE_T size, DWORD type, DWORD prot))
+{
+    uintptr_t a = (uintptr_t)addr;
+    int up = unix_prot(prot);
+    if (!size || up < 0 || !(type & (MEM_COMMIT | MEM_RESERVE | MEM_RESET)) ||
+        (type & MEM_RESET && type & ~(MEM_RESET | MEM_RESET_UNDO)) ||
+        (type & ~(MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_TOP_DOWN | MEM_WRITE_WATCH | MEM_PHYSICAL |
+                  MEM_RESET_UNDO | MEM_LARGE_PAGES)) ||
+        a + size < a || size > (1ull << 46))
+        return failp(ERR_INVALID_PARAMETER);
+    if (type & MEM_LARGE_PAGES)
+        return failp(ERR_PRIVILEGE_NOT_HELD);
+    if (type & MEM_PHYSICAL)
+        return failp(ERR_INVALID_PARAMETER);
+
+    pthread_mutex_lock(&vlock);
+    void *ret = NULL;
+    if (type & MEM_RESET) {
+        uintptr_t lo = a & ~(PG - 1), hi = (a + size + PG - 1) & ~(PG - 1);
+        struct valloc *v = find_range(lo, hi);
+        int ok = v != NULL;
+        for (uintptr_t p = lo; ok && p < hi; p += PG)
+            ok = v->pg[(p - v->base) / PG] != 0;
+        if (!ok)
+            fail(ERR_INVALID_ADDRESS);
+        else {
+            madvise((void *)lo, hi - lo, MADV_DONTNEED);
+            ret = (void *)lo;
+        }
+        pthread_mutex_unlock(&vlock);
+        return ret;
+    }
+    if (!(type & MEM_RESERVE) && a) { /* commit inside an existing reservation */
+        uintptr_t lo = a & ~(PG - 1), hi = (a + size + PG - 1) & ~(PG - 1);
+        struct valloc *v = find_range(lo, hi);
+        if (!v) {
+            fail(ERR_INVALID_ADDRESS);
+        } else if (mprotect((void *)lo, hi - lo, up) != 0) {
+            fail(errno == ENOMEM ? ERR_NOT_ENOUGH_MEMORY : aw_errno_to_win(errno));
+        } else {
+            for (uintptr_t p = lo; p < hi; p += PG)
+                v->pg[(p - v->base) / PG] = (uint16_t)(prot & 0x7ff);
+            ret = (void *)lo;
+        }
+        pthread_mutex_unlock(&vlock);
+        return ret;
+    }
+    /* reserve (optionally commit) a new region */
+    uintptr_t base = a & ~(GRAN - 1);
+    uintptr_t end = (a + size + PG - 1) & ~(PG - 1);
+    if (!a)
+        end = (size + PG - 1) & ~(PG - 1);
+    size_t len = a ? end - base : end;
+    void *r = reserve_range(base, len);
+    if (!r) {
+        fail(a ? ERR_INVALID_ADDRESS : ERR_NOT_ENOUGH_MEMORY);
+    } else if (add_alloc((uintptr_t)r, len / PG, prot) != 0) {
+        munmap(r, len);
+        fail(ERR_NOT_ENOUGH_MEMORY);
+    } else {
+        struct valloc *v = &vtab[vn - 1];
+        ret = r;
+        if (type & MEM_COMMIT) {
+            if (mprotect(r, len, up) != 0) {
+                fail(ERR_NOT_ENOUGH_MEMORY);
+                munmap(r, len);
+                free(v->pg);
+                *v = vtab[--vn];
+                ret = NULL;
+            } else {
+                for (size_t i = 0; i < v->npages; i++)
+                    v->pg[i] = (uint16_t)(prot & 0x7ff);
+            }
+        }
+    }
+    pthread_mutex_unlock(&vlock);
+    return ret;
+}
+
+API(kernel32, BOOL, VirtualFree, (void *addr, SIZE_T size, DWORD type))
+{
+    uintptr_t a = (uintptr_t)addr;
+    BOOL ok = FALSE;
+    if (type != MEM_RELEASE && type != MEM_DECOMMIT) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    pthread_mutex_lock(&vlock);
+    struct valloc *v = find_alloc(a);
+    if (!v) {
+        aw_set_last_error(ERR_INVALID_ADDRESS);
+    } else if (type == MEM_RELEASE) {
+        if (size || a != v->base) {
+            aw_set_last_error(ERR_INVALID_PARAMETER);
+        } else {
+            munmap((void *)v->base, v->npages * PG);
+            free(v->pg);
+            *v = vtab[--vn];
+            ok = TRUE;
+        }
+    } else {
+        uintptr_t lo = a & ~(PG - 1), hi;
+        if (!size && a == v->base)
+            size = v->npages * PG;
+        hi = (a + size + PG - 1) & ~(PG - 1);
+        if (!size) {
+            aw_set_last_error(ERR_INVALID_PARAMETER);
+        } else if (a + size < a || hi > v->base + v->npages * PG) {
+            aw_set_last_error(ERR_INVALID_ADDRESS);
+        } else if (mmap((void *)lo, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1,
+                        0) == MAP_FAILED) {
+            aw_set_last_error(aw_errno_to_win(errno));
+        } else {
+            for (uintptr_t p = lo; p < hi; p += PG)
+                v->pg[(p - v->base) / PG] = 0;
+            ok = TRUE;
+        }
+    }
+    pthread_mutex_unlock(&vlock);
+    return ok;
+}
+
+API(kernel32, BOOL, VirtualLock, (void *addr, SIZE_T size))
+{
+    uintptr_t lo = (uintptr_t)addr & ~(PG - 1), hi = ((uintptr_t)addr + size + PG - 1) & ~(PG - 1);
+    if (!size) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    pthread_mutex_lock(&vlock);
+    struct valloc *v = find_range(lo, hi);
+    int ok = 1;
+    if (v)
+        for (uintptr_t p = lo; ok && p < hi; p += PG)
+            ok = v->pg[(p - v->base) / PG] != 0;
+    pthread_mutex_unlock(&vlock);
+    if (!ok) {
+        aw_set_last_error(ERR_INVALID_ADDRESS);
+        return FALSE;
+    }
+    /* memory not from VirtualAlloc (heap, image) is locked the same way */
+    if (mlock((void *)lo, hi - lo) != 0) {
+        aw_set_last_error(errno == ENOMEM ? ERR_INVALID_ADDRESS : ERR_WORKING_SET_QUOTA);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+API(kernel32, BOOL, VirtualUnlock, (void *addr, SIZE_T size))
+{
+    uintptr_t lo = (uintptr_t)addr & ~(PG - 1), hi = ((uintptr_t)addr + size + PG - 1) & ~(PG - 1);
+    if (!size) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (munlock((void *)lo, hi - lo) != 0) {
+        aw_set_last_error(errno == ENOMEM ? ERR_INVALID_ADDRESS : aw_errno_to_win(errno));
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* ---- hooks for VirtualQuery / VirtualProtect in kernel32.c --------------------- */
+/* nonzero (and *out filled) when addr lies in a VirtualAlloc allocation */
+int aw_vmem_query(uintptr_t addr, void *out)
+{
+    MBI *m = out;
+    pthread_mutex_lock(&vlock);
+    struct valloc *v = find_alloc(addr);
+    if (!v) {
+        pthread_mutex_unlock(&vlock);
+        return 0;
+    }
+    size_t i = (addr - v->base) / PG, lo = i, hi = i;
+    uint16_t st = v->pg[i];
+    while (lo > 0 && v->pg[lo - 1] == st)
+        lo--;
+    while (hi + 1 < v->npages && v->pg[hi + 1] == st)
+        hi++;
+    memset(m, 0, sizeof *m);
+    m->BaseAddress = (void *)(v->base + lo * PG);
+    m->AllocationBase = (void *)v->base;
+    m->AllocationProtect = v->alloc_prot;
+    m->RegionSize = (hi - lo + 1) * PG;
+    m->State = st ? MEM_COMMIT : MEM_RESERVE;
+    m->Protect = st;
+    m->Type = MEM_PRIVATE;
+    pthread_mutex_unlock(&vlock);
+    return 1;
+}
+
+/* -1: not a VirtualAlloc address (caller handles it); 0: failed (last error set); 1: done */
+int aw_vmem_protect(uintptr_t addr, size_t size, DWORD prot, DWORD *old)
+{
+    pthread_mutex_lock(&vlock);
+    struct valloc *v = find_alloc(addr);
+    if (!v) {
+        pthread_mutex_unlock(&vlock);
+        return -1;
+    }
+    int up = unix_prot(prot), res = 0;
+    uintptr_t lo = addr & ~(PG - 1), hi = (addr + size + PG - 1) & ~(PG - 1);
+    if (up < 0 || !size || addr + size < addr) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+    } else if (hi > v->base + v->npages * PG) {
+        aw_set_last_error(ERR_INVALID_ADDRESS);
+    } else {
+        int ok = 1;
+        for (uintptr_t p = lo; ok && p < hi; p += PG)
+            ok = v->pg[(p - v->base) / PG] != 0;
+        if (!ok) {
+            aw_set_last_error(ERR_INVALID_ADDRESS);
+        } else if (mprotect((void *)lo, hi - lo, up) != 0) {
+            aw_set_last_error(aw_errno_to_win(errno));
+        } else {
+            if (old)
+                *old = v->pg[(lo - v->base) / PG];
+            for (uintptr_t p = lo; p < hi; p += PG)
+                v->pg[(p - v->base) / PG] = (uint16_t)(prot & 0x7ff);
+            res = 1;
+        }
+    }
+    pthread_mutex_unlock(&vlock);
+    return res;
+}

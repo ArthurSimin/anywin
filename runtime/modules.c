@@ -166,11 +166,73 @@ static int same_name(const char *arg, const char *tab)
     return lt && la == lt && !strncasecmp(a, t, la);
 }
 
+/* lexical normalization of a Unix path: absolute, no "." / ".." / repeated slashes */
+static void norm_path(const char *in, char *out, size_t n)
+{
+    char tmp[4096];
+    if (in[0] != '/') {
+        char cwd[2048];
+        if (!getcwd(cwd, sizeof cwd))
+            cwd[0] = 0;
+        snprintf(tmp, sizeof tmp, "%s/%s", cwd, in);
+    } else
+        snprintf(tmp, sizeof tmp, "%s", in);
+    size_t o = 0;
+    out[0] = 0;
+    for (char *seg = strtok(tmp, "/"); seg; seg = strtok(NULL, "/")) {
+        if (!strcmp(seg, "."))
+            continue;
+        if (!strcmp(seg, "..")) {
+            while (o > 0 && out[o - 1] != '/')
+                o--;
+            if (o > 0)
+                o--;
+            out[o] = 0;
+            continue;
+        }
+        size_t l = strlen(seg);
+        if (o + 1 + l >= n)
+            break;
+        out[o++] = '/';
+        memcpy(out + o, seg, l + 1);
+        o += l;
+    }
+    if (!o)
+        snprintf(out, n, "/");
+}
+
+/* A DLL below the exe's folder is named by its relative path ("sub/x.pyd"): a LoadLibrary with
+ * a path matches the module whose file that is (case-insensitively, the way Windows compares). */
+static int find_by_path(const char *name)
+{
+    char *u = aw_unix_path(name);
+    if (!u)
+        return -1;
+    char want[4096], dir[4096], cand[8448];
+    norm_path(u, want, sizeof want);
+    free(u);
+    norm_path(aw_exe_unix, dir, sizeof dir);
+    char *sl = strrchr(dir, '/');
+    if (sl)
+        sl[sl == dir] = 0;
+    for (int i = 1; i < nmods; i++) {
+        snprintf(cand, sizeof cand, "%s/%s", strcmp(dir, "/") ? dir : "", mods[i].m->name);
+        if (!strcasecmp(cand, want))
+            return i;
+    }
+    return -1;
+}
+
 int aw_mod_find_name(const char *name)
 {
     ensure();
     if (!name || !*name)
         return -1;
+    if (strchr(name, '\\') || strchr(name, '/')) {
+        int i = find_by_path(name);
+        if (i >= 0)
+            return i;
+    }
     for (int i = 0; i < nmods; i++)
         if (same_name(name, mods[i].m->name))
             return i;
@@ -670,6 +732,9 @@ static DWORD module_name(HMODULE h, char *out, DWORD n)
         const char *sep = strrchr(aw_exe_win, '\\');
         int dl = sep ? (int)(sep - aw_exe_win) + 1 : 0;
         snprintf(path, sizeof path, "%.*s%s", dl, aw_exe_win, mods[i].m->name);
+        for (char *p = path + dl; *p; p++) /* "sub/x.pyd" below the exe's folder */
+            if (*p == '/')
+                *p = '\\';
     } else {
         const char *fn = aw_fake_name(h);
         if (!fn) {

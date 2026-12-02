@@ -186,7 +186,7 @@ API(kernel32, void, GetLocalTime, (SYSTEMTIME *st))
 }
 
 /* ---- fibers, stack guarantee, vectored handlers -------------------------- */
-API(kernel32, BOOL, IsThreadAFiber, (void)) { return FALSE; }
+/* IsThreadAFiber: k32_fiber.c */
 
 /* No guard page is reserved for the stack, so the requested guarantee is trivially met. */
 API(kernel32, BOOL, SetThreadStackGuarantee, (ULONG *size))

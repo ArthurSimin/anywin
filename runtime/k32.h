@@ -17,6 +17,8 @@ void **aw_obj_ext(aw_object *o);
 char **aw_obj_path(aw_object *o);
 int *aw_obj_delete_on_close(aw_object *o);
 int *aw_obj_console(aw_object *o);
+void aw_obj_reset(aw_object *o);           /* clear the signaled state (timers) */
+void aw_obj_set_manual_reset(aw_object *o, int manual);
 void aw_obj_signal(aw_object *o);         /* set event-like object signaled + wake waiters */
 int aw_obj_is_signaled(aw_object *o);
 void aw_wait_signal(void);

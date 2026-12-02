@@ -365,3 +365,12 @@ static UINT register_fmt(const char *name, const WCHAR *wname)
 
 API(user32, UINT, RegisterClipboardFormatA, (LPCSTR name)) { return register_fmt(name, NULL); }
 API(user32, UINT, RegisterClipboardFormatW, (LPCWSTR name)) { return register_fmt(NULL, name); }
+
+/* name of a registered clipboard format (GetClipboardFormatNameA in user32_winsta.c); NULL for others */
+const char *aw_clip_registered_name(UINT id)
+{
+    for (int i = 0; i < reg_n; i++)
+        if (reg_fmts[i].id == id)
+            return reg_fmts[i].name;
+    return NULL;
+}

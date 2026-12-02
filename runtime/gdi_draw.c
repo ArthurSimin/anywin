@@ -491,6 +491,39 @@ API(gdi32, BOOL, BitBlt, (HDC hdc, int x, int y, int w, int h, HDC hsrc, int sx,
     RECT dr;
     gdi_map_rect(d, &(RECT){x, y, x + w, y + h}, &dr);
     uint32_t *buf = NULL;
+    if (s && rop3 == 0xCC && s->surf != d->surf && dr.right - dr.left == w && dr.bottom - dr.top == h) {
+        /* SRCCOPY between two surfaces (the usual "present a back buffer"): row copies */
+        int ox, oy;
+        gdi_map(s, sx, sy, &ox, &oy);
+        RECT c = rect_and(rect_and(dr, d->cb), rect_make(0, 0, d->surf->w, d->surf->h));
+        /* source pixels that exist: [ox, ox+sw) x [oy, oy+sh) mapped onto the destination */
+        RECT have = rect_make(dr.left - ox, dr.top - oy, dr.left - ox + s->surf->w, dr.top - oy + s->surf->h);
+        if (rect_nonempty(c)) {
+            for (int k = 0; k < d->clip.n; k++) {
+                RECT q = rect_and(c, d->clip.r[k]);
+                for (int y = q.top; y < q.bottom; y++) {
+                    uint32_t *row = surface_row(d->surf, y);
+                    int inside = y >= have.top && y < have.bottom;
+                    int x0 = inside ? (q.left > have.left ? q.left : have.left) : q.right;
+                    int x1 = inside ? (q.right < have.right ? q.right : have.right) : q.right;
+                    if (x1 < x0)
+                        x0 = x1 = q.right;
+                    for (int x = q.left; x < x0; x++)
+                        row[x] = 0;
+                    if (x1 > x0) {
+                        const uint32_t *src = surface_row(s->surf, y - dr.top + oy) + (x0 - dr.left + ox);
+                        uint32_t *dst = row + x0;
+                        for (int i = 0, n = x1 - x0; i < n; i++)
+                            dst[i] = src[i] & 0x00FFFFFFu;
+                    }
+                    for (int x = x1; x < q.right; x++)
+                        row[x] = 0;
+                }
+            }
+            gdi_mark(d, &c);
+        }
+        return TRUE;
+    }
     if (s) {
         /* copy the source first so overlapping source and destination are safe */
         buf = malloc(sizeof(uint32_t) * (size_t)w * (size_t)h);

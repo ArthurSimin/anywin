@@ -132,8 +132,16 @@ int aw_obj_is_signaled(aw_object *o)
 {
     return o->signaled;
 }
+void aw_obj_reset(aw_object *o) /* k32_timer.c: back to the non-signaled state */
+{
+    pthread_mutex_lock(&wait_lock);
+    o->signaled = 0;
+    pthread_mutex_unlock(&wait_lock);
+}
+void aw_obj_set_manual_reset(aw_object *o, int manual) { o->manual_reset = manual; }
 
 extern void aw_file_close(aw_object *o);
+extern void aw_timer_close(aw_object *o); /* k32_timer.c: CloseHandle of a waitable timer */
 
 API(kernel32, BOOL, CloseHandle, (HANDLE h))
 {
@@ -155,6 +163,8 @@ API(kernel32, BOOL, CloseHandle, (HANDLE h))
             aw_file_close(o);
         if (o->type == H_PROCESS)
             aw_process_close(o);
+        if (o->type == H_TIMER)
+            aw_timer_close(o);
         if (o->type == H_THREAD && o->finished)
             pthread_detach(o->thread);
         else if (o->type != H_THREAD) {
@@ -619,6 +629,7 @@ static int check_obj(aw_object *o, int acquire)
     DWORD me = aw_current_tid();
     switch (o->type) {
     case H_EVENT:
+    case H_TIMER:
         if (!o->signaled)
             return 0;
         if (acquire && !o->manual_reset)

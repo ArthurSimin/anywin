@@ -126,7 +126,7 @@ char *aw_unix_pathW(const WCHAR *winpath);
 char *aw_win_path(const char *unixpath);     /* malloc'd */
 
 /* kernel handles */
-enum { H_NONE, H_FILE, H_EVENT, H_MUTEX, H_SEM, H_THREAD, H_PROCESS, H_FIND, H_MAPPING, H_CONSOLE_IN };
+enum { H_NONE, H_FILE, H_EVENT, H_MUTEX, H_SEM, H_THREAD, H_PROCESS, H_FIND, H_MAPPING, H_CONSOLE_IN, H_TIMER };
 typedef struct aw_object aw_object;
 HANDLE aw_handle_alloc(int type, void *obj);
 void *aw_handle_get(HANDLE h, int type);

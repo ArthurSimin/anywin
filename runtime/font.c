@@ -975,3 +975,24 @@ aw_font *font_open(const char *facename, int lfheight, int width, int weight, in
     }
     return fonts[0] ? fonts[0] : f;
 }
+
+/* ---------------- fonts added at run time (AddFontMemResourceEx in gdi_fontres.c) ---------------- */
+/* Index a font file under "<family><style>" (the same keys the file name index uses). */
+void aw_font_register_file(const char *path, const char *family, const char *style) {
+    build_index();
+    char name[256];
+    snprintf(name, sizeof name, "%s%s", family, style);
+    index_add(path, name, strlen(name));
+}
+
+void aw_font_unregister_file(const char *path) {
+    int w = 0;
+    for (int i = 0; i < nidx; i++) {
+        if (!strcmp(idx[i].path, path)) {
+            free(idx[i].path);
+            continue;
+        }
+        idx[w++] = idx[i];
+    }
+    nidx = w;
+}

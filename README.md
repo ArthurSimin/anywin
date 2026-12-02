@@ -10,14 +10,19 @@ make                                   # builds build/anywin and build/libanywin
 build/anywin app.exe -o app            # relink (DLLs next to the exe are bundled automatically)
 ./app                                  # an ordinary X11 program
 build/anywin --list app.exe            # which imports are implemented, which DLLs get bundled
+build/anywin --bundle-all app.exe      # also every .dll/.pyd in the exe's folder tree (plugins,
+                                       # Python extension modules: loaded by computed path)
 ```
 
 ## How it works
 
 1. `anywin` reads the PE and follows its imports (regular and delay-load) into the DLLs in the
-   exe's folder. Every import is bound at relink time either to another bundled module or to
+   exe's folder, each module's imports searched in its own folder first (Windows' altered
+   search path). Every import is bound at relink time either to another bundled module or to
    `__aw_<dll>_<function>` in the runtime. Image bases are assigned and relocations applied
    at relink time, and the result is linked into one ELF together with `libanywin.o`.
+   Modules from subfolders keep their relative path, so `LoadLibrary("...\\sub\\x.pyd")` and
+   `GetModuleFileName` see the same files as on Windows.
 2. The runtime (`runtime/`) implements Win32 in C, using the Windows calling convention
    (`ms_abi`) at the boundary. It covers kernel32, msvcrt/UCRT, user32, gdi32, advapi32 (a
    file-backed registry), ws2_32, shell32, winmm, setupapi, opengl32 (WGL over GLX) and
@@ -37,13 +42,15 @@ Rules: only general Win32 mechanisms, never application-specific behavior
 
 | Program | What it is | State |
 |---|---|---|
+| **Fogo Cruzado** (Nuitka) | 2D RTS: Python 3.12 compiled with Nuitka, pygame 2.6 (SDL2, SDL_mixer, SDL_ttf), numpy 2 with OpenBLAS, 84 modules incl. 63 `.pyd` (`--bundle-all`) | menus and games run with sound; system fonts through the registry's Fonts key |
 | **SuperTuxKart 1.5** | 3D racing game: SDL2, OpenGL 4.x renderer, OpenAL, curl, 21 DLLs, C++ exceptions | menus, kart selection and races play with keyboard and mouse on a real desktop |
 | **PuTTY** | SSH/Telnet client | config dialog (TreeView, combos, ListBox), SSH sessions over async Winsock |
 | `todo.exe` | MinGW Win32 GUI app | fully working: ListView, menus, dialogs, tray icon, persistence |
 | `StartupSentinel.exe` | Rust GUI app | runs: registry, services backed by systemd, shell folders, COM basics |
 | `Calculator.exe`, `hello_*`, `nethello`, `winsocktest` | console and small GUI samples | run |
 
-Not there yet: COM beyond the basics, joysticks and haptics, IME, overlapped I/O, Direct3D.
+Not there yet: COM beyond the basics, joysticks and haptics, IME, overlapped I/O, Direct3D,
+catch blocks in MSVC-compiled C++ (`__CxxFrameHandler3/4` let exceptions pass; MinGW C++ is fine).
 
 ## Profiling
 
@@ -60,15 +67,15 @@ copy of the program with function names for the exe and DLLs, taken from their P
 
 ## Progress
 
-[![Windows APIs implemented](docs/img/badge-api-e7610f0e61.svg)](docs/COVERAGE.md)
-[![sample imports](docs/img/badge-imports-e7610f0e61.svg)](docs/COVERAGE.md)
-[![sample programs](docs/img/badge-programs-e7610f0e61.svg)](docs/COVERAGE.md)
-[![runtime exports](docs/img/badge-apis-e7610f0e61.svg)](docs/COVERAGE.md)
+[![Windows APIs implemented](docs/img/badge-api-21f74c747d.svg)](docs/COVERAGE.md)
+[![sample imports](docs/img/badge-imports-21f74c747d.svg)](docs/COVERAGE.md)
+[![sample programs](docs/img/badge-programs-21f74c747d.svg)](docs/COVERAGE.md)
+[![runtime exports](docs/img/badge-apis-21f74c747d.svg)](docs/COVERAGE.md)
 
-[![coverage map](docs/img/progress-e7610f0e61.svg)](docs/COVERAGE.md)
+[![coverage map](docs/img/progress-21f74c747d.svg)](docs/COVERAGE.md)
 
 <!-- coverage-text:start -->
-**Windows APIs implemented: 1,316 / 18,319 (7.18%).** Started modules: 1,316 / 6,728 (19.56%). Sample-program imports: 930 / 931 (99.89%). Runtime exports: 1,590.
+**Windows APIs implemented: 1,493 / 18,319 (8.15%).** Started modules: 1,493 / 7,513 (19.87%). Sample-program imports: 1,230 / 1,231 (99.92%). Runtime exports: 2,276.
 <!-- coverage-text:end -->
 
 <sub>One square per API. The denominator is Microsoft's Win32 metadata

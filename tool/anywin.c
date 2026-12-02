@@ -99,6 +99,20 @@ static int has_dll_ext(const char *s)
     return n > 4 && !strcasecmp(s + n - 4, ".dll");
 }
 
+/* file names of loadable PE modules found in the program's folders: DLLs and Python
+ * extension modules (.pyd, which are DLLs loaded by computed path) */
+static int has_mod_ext(const char *s)
+{
+    size_t n = strlen(s);
+    return has_dll_ext(s) || (n > 4 && !strcasecmp(s + n - 4, ".pyd"));
+}
+
+static char *real_of(const char *p)
+{
+    char *r = realpath(p, NULL);
+    return r ? r : strdup(p);
+}
+
 /* identity of a DLL: lower-case basename without ".dll" */
 static char *dll_key(const char *name)
 {
@@ -136,7 +150,8 @@ typedef struct {
 } Import;
 
 typedef struct {
-    char *path, *name, *key; /* key: see dll_key() */
+    char *path, *name, *key; /* key: see dll_key(); name: path relative to the exe's folder */
+    char *real, *dir;        /* canonical path (identity) and canonical folder (import search) */
     int why;                 /* AW_WHY_* (the best reason found) */
     int is_exe, processed, is_static;
     uint8_t *image;          /* SizeOfImage bytes, relocated in place when rebased */
@@ -157,7 +172,8 @@ typedef struct {
 
 typedef struct {
     char *path, *name;
-    int dirno;
+    char *real, *dir; /* canonical path and folder */
+    int dirno;        /* 0: the exe's folder tree, then --dll-path DIR */
 } DllFile;
 
 static Module *mods;
@@ -169,6 +185,7 @@ static char **cc_syms;      /* --count-calls: one counter per distinct runtime s
 static int ncc_syms, ccc_syms;
 static char **dll_dirs;     /* [0] = the exe's folder, then --dll-path DIR */
 static int ndll_dirs;
+static char *exe_dir_real;  /* canonical folder of the exe: module names are relative to it */
 static DllFile *dllfiles;
 static int ndllfiles, cdllfiles;
 static char **bundles;
@@ -323,6 +340,12 @@ static void parse_thunks(Module *m, const char *dll, uint32_t lookup_rva, uint32
     }
 }
 
+static int imp_cmp(const void *a, const void *b)
+{
+    uint32_t x = ((const Import *)a)->slot_rva, y = ((const Import *)b)->slot_rva;
+    return x < y ? -1 : x > y;
+}
+
 static void load_pe(Module *m, const char *path, int is_exe)
 {
     FILE *f = fopen(path, "rb");
@@ -419,6 +442,8 @@ static void load_pe(Module *m, const char *path, int is_exe)
             parse_thunks(m, dll, int_, iat, 1);
         }
     }
+    /* emit_range walks the slots in address order; descriptors need not be in IAT order */
+    qsort(m->imps, m->nimps, sizeof *m->imps, imp_cmp);
 }
 
 /* ---------- modules ---------- */
@@ -433,7 +458,18 @@ static int add_module(const char *path, int why, int is_exe)
     Module *m = &mods[idx];
     memset(m, 0, sizeof *m);
     m->path = strdup(path);
-    m->name = strdup(base_of(path));
+    m->real = real_of(path);
+    m->dir = strdup(m->real);
+    char *sl = strrchr(m->dir, '/');
+    if (sl)
+        sl[sl == m->dir] = 0;
+    /* a DLL below the exe's folder is named by its relative path ("sub/x.pyd"): the runtime
+     * maps LoadLibrary paths and GetModuleFileName onto it */
+    size_t el = exe_dir_real ? strlen(exe_dir_real) : 0;
+    if (!is_exe && el && !strncmp(m->real, exe_dir_real, el) && m->real[el] == '/')
+        m->name = strdup(m->real + el + 1);
+    else
+        m->name = strdup(base_of(path));
     m->key = dll_key(path);
     m->why = why;
     m->is_exe = is_exe;
@@ -455,10 +491,22 @@ static int find_loaded(const char *name)
     return r;
 }
 
+/* index of the embedded DLL loaded from this file, or -1 */
+static int find_path(const char *path)
+{
+    char *r = real_of(path);
+    int idx = -1;
+    for (int i = 1; i < nmods && idx < 0; i++)
+        if (!strcmp(mods[i].real, r))
+            idx = i;
+    free(r);
+    return idx;
+}
+
 /* load a DLL file, or upgrade the reason of a module already loaded */
 static int want_file(const char *path, int why)
 {
-    int i = find_loaded(path);
+    int i = find_path(path);
     if (i >= 0) {
         if (why < mods[i].why)
             mods[i].why = why;
@@ -467,18 +515,31 @@ static int want_file(const char *path, int why)
     return add_module(path, why, 0);
 }
 
-static void index_dir(const char *dir, int dirno)
+/* the exe's folder is indexed with its subfolders (programs keep DLLs and extension modules
+ * there and add them to the search path at run time); --dll-path folders are not */
+#define INDEX_MAX_DEPTH 8
+#define INDEX_MAX_FILES 20000
+
+static void index_dir(const char *dir, int dirno, int depth)
 {
     DIR *d = opendir(dir);
-    if (!d)
+    if (!d) {
+        if (depth)
+            return;
         die("cannot open directory %s: %s", dir, strerror(errno));
+    }
     struct dirent *e;
-    while ((e = readdir(d))) {
-        if (!has_dll_ext(e->d_name))
+    while ((e = readdir(d)) && ndllfiles < INDEX_MAX_FILES) {
+        if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2])))
             continue;
         char *p = fmtstr("%s/%s", dir, e->d_name);
         struct stat st;
-        if (stat(p, &st) || !S_ISREG(st.st_mode)) {
+        if (dirno == 0 && depth < INDEX_MAX_DEPTH && !lstat(p, &st) && S_ISDIR(st.st_mode)) {
+            index_dir(p, dirno, depth + 1); /* real subfolders only: symlinks could loop */
+            free(p);
+            continue;
+        }
+        if (!has_mod_ext(e->d_name) || stat(p, &st) || !S_ISREG(st.st_mode)) {
             free(p);
             continue;
         }
@@ -488,14 +549,20 @@ static void index_dir(const char *dir, int dirno)
         }
         dllfiles[ndllfiles].path = p;
         dllfiles[ndllfiles].name = strdup(e->d_name);
+        dllfiles[ndllfiles].real = real_of(p);
+        dllfiles[ndllfiles].dir = real_of(dir);
         dllfiles[ndllfiles].dirno = dirno;
         ndllfiles++;
     }
     closedir(d);
 }
 
-/* first match in search order (exe folder, then --dll-path), case-insensitive */
-static char *find_dll_file(const char *name)
+/* first match in search order, case-insensitive: the importing module's own folder (Windows'
+ * altered search path, which LoadLibraryEx and Python use for extension modules), the exe's
+ * folder, the --dll-path folders, then, with --bundle-all, the rest of the exe's folder tree
+ * (folders a program adds with AddDllDirectory/SetDllDirectory at run time). `from` is a
+ * canonical folder or NULL. */
+static char *find_dll_file_from(const char *from, const char *name)
 {
     const char *b = base_of(name);
     char cand[2][300];
@@ -503,15 +570,43 @@ static char *find_dll_file(const char *name)
     snprintf(cand[nc++], sizeof cand[0], "%s", b);
     if (!has_dll_ext(b))
         snprintf(cand[nc++], sizeof cand[0], "%s.dll", b);
-    for (int i = 0; i < ndllfiles; i++)
-        for (int c = 0; c < nc; c++)
-            if (!strcasecmp(dllfiles[i].name, cand[c]))
-                return dllfiles[i].path;
+    for (int pass = 0; pass < 4; pass++)
+        for (int i = 0; i < ndllfiles; i++) {
+            const DllFile *f = &dllfiles[i];
+            int ok = pass == 0   ? from && !strcmp(f->dir, from)
+                     : pass == 1 ? f->dirno == 0 && !strcmp(f->dir, exe_dir_real)
+                     : pass == 2 ? f->dirno > 0
+                                 : opt_bundle_all;
+            if (ok)
+                for (int c = 0; c < nc; c++)
+                    if (!strcasecmp(f->name, cand[c]))
+                        return f->path;
+        }
     return NULL;
 }
 
-/* embedded module for an import/reference by name, or -1 when it is system or unknown */
-static int want_dll(const char *dll, int why)
+
+/* The embedded module that module `from` gets for DLL name `dll`, or -1 (system, not loaded
+ * yet, or not found). When the file is found but not loaded yet, *pathp is set to it. */
+static int lookup_dep(int from, const char *dll, char **pathp)
+{
+    if (pathp)
+        *pathp = NULL;
+    if (is_system_dll(dll))
+        return -1;
+    char *path = find_dll_file_from(mods[from].dir, dll);
+    if (path) {
+        int i = find_path(path);
+        if (i < 0 && pathp)
+            *pathp = path;
+        return i;
+    }
+    return find_loaded(dll); /* e.g. --bundle FILE from outside the search folders */
+}
+
+/* embedded module for an import/reference of module `from` by name, or -1 when it is
+ * system or unknown */
+static int want_dll(int from, const char *dll, int why)
 {
     /* DLLs implemented on top of system shared libraries (dlopen): a static glibc
      * executable cannot dlopen them reliably, so their users are linked dynamically */
@@ -522,12 +617,10 @@ static int want_dll(const char *dll, int why)
             needs_dynamic = 1;
             needs_dynamic_why = strdup(dll);
         }
-    if (is_system_dll(dll))
-        return -1;
-    int i = find_loaded(dll);
+    char *path;
+    int i = lookup_dep(from, dll, &path);
     if (i >= 0)
         return want_file(mods[i].path, why);
-    char *path = find_dll_file(dll);
     if (!path)
         return -1;
     return want_file(path, why);
@@ -544,6 +637,7 @@ static int run_char(int c)
 }
 
 static const char *scan_self; /* name of the module being scanned: its own export name is no reference */
+static int scan_from;         /* its index */
 
 static void try_name(const char *s, size_t n)
 {
@@ -563,10 +657,10 @@ static void try_name(const char *s, size_t n)
     memcpy(name, s, n);
     name[n] = 0;
     if (strcasecmp(name, scan_self))
-        want_dll(name, AW_WHY_STRING);
+        want_dll(scan_from, name, AW_WHY_STRING);
     const char *sp = strrchr(name, ' ');
     if (sp && sp[1] && strcasecmp(sp + 1, scan_self))
-        want_dll(sp + 1, AW_WHY_STRING);
+        want_dll(scan_from, sp + 1, AW_WHY_STRING);
 }
 
 /* *.dll literals in a run of text */
@@ -620,8 +714,9 @@ static void process_module(int i)
 {
     mods[i].processed = 1;
     for (int k = 0; k < mods[i].ndlls; k++)
-        want_dll(mods[i].dlls[k], AW_WHY_IMPORT);
-    scan_self = mods[i].name;
+        want_dll(i, mods[i].dlls[k], AW_WHY_IMPORT);
+    scan_self = base_of(mods[i].name);
+    scan_from = i;
     for (int s = 0; s < mods[i].nsects; s++) {
         uint32_t va = mods[i].sects[s].vaddr, n = mods[i].sects[s].vsize;
         const uint8_t *p = mods[i].image + va;
@@ -713,12 +808,10 @@ static void chase(int t, const char *fname, int ord, Import *out, int depth)
         if (chase_nseen < 64)
             chase_seen[chase_nseen++] = hop;
 
-        int j = find_loaded(dll);
-        if (j < 0 && !is_system_dll(dll)) {
-            char *path = find_dll_file(dll);
-            if (path)
-                j = add_module(path, AW_WHY_IMPORT, 0);
-        }
+        char *path;
+        int j = lookup_dep(t, dll, &path);
+        if (j < 0 && path)
+            j = add_module(path, AW_WHY_IMPORT, 0);
         if (j >= 0) {
             chase(j, fn, fo, out, depth + 1);
             return;
@@ -747,7 +840,7 @@ static void chase(int t, const char *fname, int ord, Import *out, int depth)
     out->tfunc = fname ? (char *)fname : fmtstr("#%d", ord);
 }
 
-static void resolve_import(Import *im)
+static void resolve_import(int from, Import *im)
 {
     im->abs = 0;
     im->bound = 1;
@@ -755,7 +848,7 @@ static void resolve_import(Import *im)
     im->tdll = im->dll;
     im->tfunc = im->func;
     im->err = NULL;
-    int t = find_loaded(im->dll);
+    int t = lookup_dep(from, im->dll, NULL);
     if (t < 0) {
         /* system DLL: symbol as before. A delay-load of a DLL that is neither embedded nor
          * system stays unbound so the PE's helper reaches the runtime's clean miss path. */
@@ -775,7 +868,7 @@ static void resolve_all(void)
 {
     for (int i = 0; i < nmods; i++)
         for (int k = 0; k < mods[i].nimps; k++)
-            resolve_import(&mods[i].imps[k]);
+            resolve_import(i, &mods[i].imps[k]);
 }
 
 /* ---------- image layout ---------- */
@@ -847,12 +940,18 @@ static void plan_bases(void)
 
     int *placed = calloc(nmods, sizeof *placed);
     placed[0] = 1;
-    /* pass 1: keep preferred bases that do not collide */
+    /* pass 1: keep preferred bases that do not collide; modules found through imports and
+     * literals first (the exe's static closure before them), then the --bundle(-all) ones (often
+     * many DLLs with the same default base) */
+    for (int round = 0; round < 3; round++)
     for (int i = 1; i < nmods; i++) {
         Module *m = &mods[i];
+        int r = m->is_static ? 0 : m->why <= AW_WHY_STRING ? 1 : 2;
+        if (placed[i] || r != round)
+            continue;
         int ok = !overlaps(m->pref_base, m->image_size, lo, len) &&
                  !overlaps(m->pref_base, m->image_size, rtbase, RT_SPAN);
-        for (int j = 1; j < i && ok; j++)
+        for (int j = 1; j < nmods && ok; j++)
             if (placed[j] && overlaps(m->pref_base, m->image_size, mods[j].base, mods[j].image_size))
                 ok = 0;
         if (ok) {
@@ -919,7 +1018,7 @@ static void compute_deps(void)
         Module *m = &mods[i];
         for (int k = 0; k < m->ndlls; k++)
             if (!m->dll_delay[k]) {
-                int j = find_loaded(m->dlls[k]);
+                int j = lookup_dep(i, m->dlls[k], NULL);
                 if (j >= 0 && j != i)
                     add_dep(&mods[i], j);
             }
@@ -1255,7 +1354,8 @@ static void usage(void)
             "  --no-dlls       relink only the exe (no DLL discovery, no string scan)\n"
             "  --dll-path DIR  also search DIR for DLLs (repeatable)\n"
             "  --bundle FILE   embed FILE (a path, or a DLL name searched like imports) (repeatable)\n"
-            "  --bundle-all    embed every non-system *.dll in the exe's folder\n"
+            "  --bundle-all    embed every non-system *.dll and *.pyd in the exe's folder and its\n"
+            "                  subfolders (for programs that LoadLibrary modules by computed path)\n"
             "  --static        always link a static ELF\n"
             "  --dynamic       always link a dynamic ELF (libc.so); by default only programs that use\n"
             "                  a DLL backed by a system library (opengl32 -> libGL) are linked dynamically\n"
@@ -1361,8 +1461,11 @@ int main(int argc, char **argv)
         ndll_dirs = 1 + ndll_paths;
         for (int j = 0; j < ndll_paths; j++)
             dll_dirs[1 + j] = dll_paths[j];
+        exe_dir_real = real_of(dll_dirs[0]);
+        free(mods[0].dir);
+        mods[0].dir = strdup(exe_dir_real);
         for (int j = 0; j < ndll_dirs; j++)
-            index_dir(dll_dirs[j], j);
+            index_dir(dll_dirs[j], j, 0);
         for (int b = 0; b < nbundles; b++) {
             if (is_system_dll(base_of(bundles[b])))
                 die("--bundle %s: a system DLL (the runtime emulates it), not embedded", bundles[b]);
@@ -1370,7 +1473,7 @@ int main(int argc, char **argv)
             if (strchr(bundles[b], '/') || !access(bundles[b], R_OK))
                 path = strdup(bundles[b]);
             else
-                path = find_dll_file(bundles[b]);
+                path = find_dll_file_from(exe_dir_real, bundles[b]);
             if (!path)
                 die("--bundle %s: no such DLL", bundles[b]);
             want_file(path, AW_WHY_BUNDLE);
@@ -1389,11 +1492,23 @@ int main(int argc, char **argv)
             if (nmods == before)
                 break;
         }
+        if (!opt_bundle_all) {
+            /* Python extension modules are only ever loaded by computed path */
+            int left = 0;
+            for (int j = 0; j < ndllfiles; j++)
+                if (dllfiles[j].dirno == 0 && !has_dll_ext(dllfiles[j].name) && find_path(dllfiles[j].path) < 0)
+                    left++;
+            if (left)
+                fprintf(stderr,
+                        "anywin: note: %d Python extension module(s) (.pyd) in the exe's folder tree are loaded "
+                        "at run time by path; relink with --bundle-all to include them\n",
+                        left);
+        }
     } else {
         resolve_all();
     }
+    compute_deps(); /* module indices only: the static set guides plan_bases */
     plan_bases();
-    compute_deps();
 
     if (list) {
         print_list();

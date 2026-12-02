@@ -53,6 +53,10 @@ extern size_t WINAPI __aw_msvcrt_strftime(char *s, size_t max, const char *fmt, 
 #define AW_IOWRT 0x2
 #define AW_IORW 0x80
 
+extern void aw_crt_note_open(int fd, int oflag); /* ucrt_io.c */
+extern int aw_crt_close(int fd);
+extern int aw_conio_pop(void);
+
 /* ---- data exports ------------------------------------------------------- */
 
 APIDATA(msvcrt, int, __argc) = 0;
@@ -936,6 +940,8 @@ static int do_open(const char *winpath, int oflag, int pmode)
     free(u);
     if (fd < 0)
         set_doserr();
+    else
+        aw_crt_note_open(fd, oflag); /* ucrt_io.c: text/binary request, fd <-> HANDLE table */
     return fd;
 }
 
@@ -954,6 +960,9 @@ API(msvcrt, int, _wopen, (const WCHAR *path, int oflag, int pmode))
 
 API(msvcrt, int, _close, (int fd))
 {
+    int hr = aw_crt_close(fd); /* ucrt_io.c: releases the HANDLE attached to fd, if any */
+    if (hr != -2)
+        return hr;
     int r = close(fd);
     if (r)
         set_doserr();
@@ -2209,6 +2218,9 @@ APIV(msvcrt, int, scanf, (const char *fmt, ...))
 
 API(msvcrt, int, _getch, (void))
 {
+    int pc = aw_conio_pop(); /* ucrt_io.c: a character given back by _ungetch */
+    if (pc >= 0)
+        return pc & 0xff;
     struct termios old, raw;
     int tty = isatty(0) && !tcgetattr(0, &old);
     if (tty) {
