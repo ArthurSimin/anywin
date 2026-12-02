@@ -6,6 +6,7 @@ runtime/start.c
 runtime/util.c
 runtime/sync.c
 runtime/kernel32.c
+runtime/modules.c
 runtime/menu.c
 runtime/controls/button.c
 runtime/controls/common.c

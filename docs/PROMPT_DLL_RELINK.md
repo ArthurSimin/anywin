@@ -24,7 +24,7 @@ Make anywin relink the DLLs an exe uses, into the same standalone ELF. General d
   (import-linked, `LoadLibrary`-by-literal, and computed-name case with `--bundle`).
 
 ## Agent plan (user asked for this split)
-Use **Haiku 5.5 subagents at high effort**, at most **2 to start**, each with a private build dir
+Use **Haiku 5.5 subagents at xhigh effort**, at most **2 to start**, each with a private build dir
 (`make BUILD=build-a` / `build-b`), no `git commit`, token-efficient, final report <= 10 lines.
 - **Agent A (tool side):** `tool/anywin.c` - DLL discovery (imports, recursion, string scan, `--dll-path`,
   `--bundle`, `--bundle-all`, `--no-dlls`, `--list` output), relocating/embedding multiple images, emitting a module table.

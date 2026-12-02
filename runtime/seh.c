@@ -10,6 +10,7 @@
  * Frames outside the PE image (runtime C code) carry no unwind data: the walk stops there.
  */
 #include "aw.h"
+#include "modules.h"
 #include "k32.h"
 #include <signal.h>
 #include <ucontext.h>
@@ -85,45 +86,39 @@ typedef int(WINAPI *lang_handler_fn)(EXCEPTION_RECORD *, uint64_t, CONTEXT *, DI
 typedef void(WINAPI *finally_fn)(uint64_t abnormal, uint64_t frame);
 typedef int32_t(WINAPI *filter_fn)(EXCEPTION_POINTERS *, uint64_t frame);
 
-/* ---- PE image access ---------------------------------------------------- */
-static uint64_t image_lo(void) { return (uint64_t)__aw_image_base; }
-static uint64_t image_hi(void) { return (uint64_t)__aw_image_base + (uint64_t)__aw_image_size; }
-static int in_image(uint64_t a) { return a >= image_lo() && a < image_hi(); }
+/* ---- unwind tables of the module (embedded PE image) that contains a pc ----------------- */
+typedef struct {
+    uint64_t base;
+    const RUNTIME_FUNCTION *pdata;
+    size_t n;
+} IMG;
 
-static RUNTIME_FUNCTION *pdata;
-static size_t pdata_n;
-
-/* the exception directory (data directory 3) of the image headers, as start.c reads TLS */
-static void pdata_init(void)
+static int img_of(uint64_t pc, IMG *im)
 {
-    const uint8_t *base = (const uint8_t *)__aw_image_base;
-    uint32_t pe = *(const uint32_t *)(base + 0x3c);
-    const uint8_t *opt = base + pe + 24;
-    uint32_t ndirs = *(const uint32_t *)(opt + 108);
-    if (ndirs <= 3)
-        return;
-    uint32_t rva = *(const uint32_t *)(opt + 112 + 3 * 8);
-    uint32_t size = *(const uint32_t *)(opt + 112 + 3 * 8 + 4);
-    if (!rva || !size)
-        return;
-    pdata = (RUNTIME_FUNCTION *)(base + rva);
-    pdata_n = size / sizeof *pdata;
+    int i = aw_mod_find_addr(pc);
+    const aw_module *m = i >= 0 ? aw_mod_get(i) : NULL;
+    if (!m)
+        return 0;
+    im->base = m->base;
+    im->pdata = m->pdata_rva ? (const RUNTIME_FUNCTION *)(uintptr_t)(m->base + m->pdata_rva) : NULL;
+    im->n = m->pdata_rva ? m->pdata_size / sizeof(RUNTIME_FUNCTION) : 0;
+    return 1;
 }
 
 /* binary search over the sorted .pdata for the function containing an image RVA */
-static RUNTIME_FUNCTION *lookup_rva(uint32_t rva)
+static RUNTIME_FUNCTION *lookup_rva(const IMG *im, uint32_t rva)
 {
-    size_t lo = 0, hi = pdata_n;
+    size_t lo = 0, hi = im->n;
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
-        if (pdata[mid].BeginAddress <= rva)
+        if (im->pdata[mid].BeginAddress <= rva)
             lo = mid + 1;
         else
             hi = mid;
     }
     if (!lo)
         return NULL;
-    RUNTIME_FUNCTION *rf = &pdata[lo - 1];
+    RUNTIME_FUNCTION *rf = (RUNTIME_FUNCTION *)&im->pdata[lo - 1];
     return rva < rf->EndAddress ? rf : NULL;
 }
 
@@ -267,7 +262,7 @@ static int unwind_frame(uint64_t base, uint64_t pc, const RUNTIME_FUNCTION *rf, 
 /* One step of the walk: the frame that *cur is in, and its caller in f->caller.
  * call_site: cur.Rip is a return address, so the call instruction (Rip-1) selects the scope. */
 typedef struct {
-    uint64_t pc, est, handler;
+    uint64_t pc, est, handler, base;
     void *hdata;
     uint32_t flags;
     RUNTIME_FUNCTION *rf;
@@ -276,13 +271,15 @@ typedef struct {
 
 static int seh_step(const CONTEXT *cur, int call_site, FRAME *f)
 {
-    uint64_t base = image_lo();
     f->pc = cur->Rip;
     uint64_t lpc = call_site ? f->pc - 1 : f->pc;
-    if (!pdata_n || !in_image(lpc)) /* no unwind data in the image: nothing to walk */
+    IMG im;
+    if (!img_of(lpc, &im) || !im.n) /* no unwind data in the image: nothing to walk */
         return 0;
+    uint64_t base = im.base;
+    f->base = base;
     f->caller = *cur;
-    f->rf = lookup_rva((uint32_t)(lpc - base));
+    f->rf = lookup_rva(&im, (uint32_t)(lpc - base));
     if (!f->rf) { /* leaf without unwind data: the return address is on top of the stack */
         f->est = cur->Rsp;
         f->handler = 0;
@@ -301,7 +298,7 @@ static void call_language_handler(FRAME *f, EXCEPTION_RECORD *rec, CONTEXT *exc,
     DISPATCHER_CONTEXT dc;
     memset(&dc, 0, sizeof dc);
     dc.ControlPc = f->pc;
-    dc.ImageBase = image_lo();
+    dc.ImageBase = f->base;
     dc.FunctionEntry = f->rf;
     dc.EstablisherFrame = f->est;
     dc.TargetIp = target_ip;
@@ -410,7 +407,7 @@ static int dispatch(EXCEPTION_RECORD *rec, CONTEXT *exc, int call_site, CONTEXT 
             DISPATCHER_CONTEXT dc;
             memset(&dc, 0, sizeof dc);
             dc.ControlPc = f.pc;
-            dc.ImageBase = image_lo();
+            dc.ImageBase = f.base;
             dc.FunctionEntry = f.rf;
             dc.EstablisherFrame = f.est;
             dc.ContextRecord = exc;
@@ -453,11 +450,12 @@ API(kernel32, int32_t, UnhandledExceptionFilter, (EXCEPTION_POINTERS * ep))
 API(ntdll, RUNTIME_FUNCTION *, RtlLookupFunctionEntry, (uint64_t pc, uint64_t *imagebase, void *history))
 {
     (void)history;
-    if (!in_image(pc))
+    IMG im;
+    if (!img_of(pc, &im))
         return NULL;
     if (imagebase)
-        *imagebase = image_lo();
-    return lookup_rva((uint32_t)(pc - image_lo()));
+        *imagebase = im.base;
+    return im.n ? lookup_rva(&im, (uint32_t)(pc - im.base)) : NULL;
 }
 
 API(ntdll, void *, RtlVirtualUnwind, (uint32_t type, uint64_t imagebase, uint64_t pc, RUNTIME_FUNCTION *rf,
@@ -728,7 +726,6 @@ static void seh_fault(int sig, siginfo_t *si, void *uc)
  * call (see the report); both route to aw_seh_signal. */
 void aw_seh_init(void)
 {
-    pdata_init();
     size_t sz = 256 * 1024;
     stack_t ss;
     memset(&ss, 0, sizeof ss);

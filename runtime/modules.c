@@ -1,0 +1,761 @@
+/* anywin runtime - embedded module registry and loader.
+ *
+ * The relinker emits every module of the image (the exe at index 0, then the relinked DLLs) in
+ * __aw_modules (contract: runtime/modtab.h). This file owns:
+ *  - lookup by name, by address and by HMODULE; embedded modules win, then the system fakes
+ *    (kernel32.c), which answer LoadLibrary/GetModuleHandle/GetProcAddress after a miss;
+ *  - reference counts and DllMain: the first reference attaches a module after its dependencies
+ *    (post-order over `deps`, import order); the last FreeLibrary detaches it and then its
+ *    unreferenced dependencies; the process exit detaches everything in reverse attach order;
+ *  - per-module TLS (index, template, callbacks) and the thread attach/detach notifications;
+ *  - GetProcAddress by name and ordinal through the in-memory export directory, with forwarders.
+ * There is no runtime relocation: the relinker has already placed and relocated every image. */
+#include "aw.h"
+#include "k32.h"
+#include "modmap.h"
+#include "modules.h"
+#include <pthread.h>
+#include <strings.h>
+#include <unistd.h>
+
+#define ERR_INVALID_HANDLE 6
+#define ERR_MOD_NOT_FOUND 126
+#define ERR_PROC_NOT_FOUND 127
+#define ERR_DLL_INIT_FAILED 1114
+#define AW_MAX_FORWARD_DEPTH 16
+
+/* weak: a runtime linked without the relinker's table (dev/test paths) has the exe only */
+extern const aw_module __aw_modules[] __attribute__((weak));
+extern const uint32_t __aw_nmodules __attribute__((weak));
+extern const char __aw_image_size[];
+
+typedef struct {
+    const aw_module *m;
+    aw_module exe;             /* the exe's descriptor, read from its PE headers when there is no table */
+    int refs;                  /* LoadLibrary, GetModuleHandleEx, and dependents' references */
+    int attached;              /* PROCESS_ATTACH done (the exe: from the start) */
+    int seq;                   /* attach order; the exe is 0 */
+    int no_thread_calls;       /* DisableThreadLibraryCalls */
+    int has_tls;
+    uint32_t tls_index;
+    const uint8_t *tls_tmpl;   /* StartAddressOfRawData (absolute) */
+    size_t tls_fill, tls_zero;
+    const uint64_t *tls_cbs;   /* AddressOfCallBacks (absolute), NULL when none */
+} modrec;
+
+static modrec *mods;
+static int nmods;
+static int attach_seq;
+static int starting;           /* aw_modules_attach_static runs: DllMain gets a non-NULL lpvReserved */
+static int process_detached;
+static pthread_once_t reg_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t loader_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+
+static uint32_t rd32(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint16_t rd16(const void *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+
+/* ---- registry ------------------------------------------------------------ */
+/* the exe's descriptor when no table was emitted: sections from the PE headers */
+static void synth_exe(aw_module *m)
+{
+    const uint8_t *base = (const uint8_t *)__aw_image_base;
+    const uint8_t *opt = base + rd32(base + 0x3c) + 24;
+    uint32_t ndirs = rd32(opt + 108);
+#define DIR(i, rva, sz)                                  \
+    do {                                                 \
+        if (ndirs > (i)) {                               \
+            rva = rd32(opt + 112 + 8 * (i));             \
+            sz = rd32(opt + 116 + 8 * (i));              \
+        }                                                \
+    } while (0)
+    memset(m, 0, sizeof *m);
+    m->cls = MOD_APP;
+    m->flags = AW_MODF_EXE;
+    m->base = (uint64_t)(uintptr_t)base;
+    m->size = (uint32_t)(uintptr_t)__aw_image_size;
+    m->entry_rva = rd32(opt + 16);
+    m->name = "";
+    DIR(0, m->export_rva, m->export_size);
+    DIR(3, m->pdata_rva, m->pdata_size);
+    DIR(9, m->tls_rva, m->tls_size);
+#undef DIR
+}
+
+static void registry_build(void)
+{
+    uint32_t n = 0;
+    const uint32_t *np = &__aw_nmodules;
+    if (__aw_modules && np)
+        n = *np;
+    nmods = n ? (int)n : 1;
+    mods = calloc(nmods, sizeof *mods);
+    if (n)
+        for (int i = 0; i < nmods; i++)
+            mods[i].m = &__aw_modules[i];
+    else {
+        synth_exe(&mods[0].exe);
+        mods[0].m = &mods[0].exe;
+    }
+    mods[0].attached = 1;
+    mods[0].refs = 1;
+
+    /* TLS: a running counter over the modules with a TLS directory, the exe first (index 0).
+     * Every index is fixed here, at startup; blocks are allocated per thread on attach. */
+    uint32_t next = 0;
+    for (int i = 0; i < nmods; i++) {
+        const aw_module *m = mods[i].m;
+        if (!m->tls_rva)
+            continue;
+        const uint8_t *dir = (const uint8_t *)(uintptr_t)m->base + m->tls_rva;
+        modrec *r = &mods[i];
+        uint64_t start = rd32(dir) | ((uint64_t)rd32(dir + 4) << 32);
+        uint64_t end = rd32(dir + 8) | ((uint64_t)rd32(dir + 12) << 32);
+        uint64_t idx = rd32(dir + 16) | ((uint64_t)rd32(dir + 20) << 32);
+        uint64_t cbs = rd32(dir + 24) | ((uint64_t)rd32(dir + 28) << 32);
+        r->has_tls = 1;
+        r->tls_tmpl = (const uint8_t *)(uintptr_t)start;
+        r->tls_fill = end - start;
+        r->tls_zero = rd32(dir + 32);
+        r->tls_cbs = cbs ? (const uint64_t *)(uintptr_t)cbs : NULL;
+        r->tls_index = next++;
+        if (next > AW_TLS_SLOTS)
+            aw_fatal("more than %d modules with thread-local storage", AW_TLS_SLOTS);
+        if (idx)
+            *(uint32_t *)(uintptr_t)idx = r->tls_index;
+    }
+}
+
+static void ensure(void) { pthread_once(&reg_once, registry_build); }
+
+void aw_modules_init(void) { ensure(); }
+
+int aw_strict(void)
+{
+    static int strict = -1;
+    if (strict < 0) {
+        const char *d = getenv("ANYWIN_STRICT");
+        strict = d && *d && *d != '0';
+    }
+    return strict;
+}
+
+int aw_mod_count(void) { ensure(); return nmods; }
+
+const aw_module *aw_mod_get(int i)
+{
+    ensure();
+    return i >= 0 && i < nmods ? mods[i].m : NULL;
+}
+
+static const char *base_of(const char *p)
+{
+    const char *b = p;
+    for (; *p; p++)
+        if (*p == '\\' || *p == '/')
+            b = p + 1;
+    return b;
+}
+
+/* ".dll" is optional on both sides; case-insensitive */
+static size_t dll_trim(const char *s, size_t n) { return n > 4 && !strncasecmp(s + n - 4, ".dll", 4) ? n - 4 : n; }
+
+static int same_name(const char *arg, const char *tab)
+{
+    const char *a = base_of(arg), *t = base_of(tab);
+    size_t la = dll_trim(a, strlen(a)), lt = dll_trim(t, strlen(t));
+    return lt && la == lt && !strncasecmp(a, t, la);
+}
+
+int aw_mod_find_name(const char *name)
+{
+    ensure();
+    if (!name || !*name)
+        return -1;
+    for (int i = 0; i < nmods; i++)
+        if (same_name(name, mods[i].m->name))
+            return i;
+    /* the exe's own name when its descriptor carries none (no table) */
+    if (aw_exe_win[0] && !strcasecmp(base_of(name), base_of(aw_exe_win)))
+        return 0;
+    return -1;
+}
+
+int aw_mod_find_addr(uint64_t a)
+{
+    ensure();
+    for (int i = 0; i < nmods; i++) {
+        const aw_module *m = mods[i].m;
+        if (a >= m->base && a < m->base + m->size)
+            return i;
+    }
+    return -1;
+}
+
+int aw_mod_find_handle(const void *h)
+{
+    ensure();
+    if (!h)
+        return -1;
+    for (int i = 0; i < nmods; i++)
+        if ((uint64_t)(uintptr_t)h == mods[i].m->base)
+            return i;
+    return -1;
+}
+
+static HMODULE base_handle(int i) { return (HMODULE)(uintptr_t)mods[i].m->base; }
+
+/* the exe is always loaded; a DLL is loaded while something holds a reference to it */
+static int is_loaded(int i) { return i == 0 || mods[i].refs > 0; }
+
+static const char *display_name(int i)
+{
+    const char *n = mods[i].m->name;
+    return n[0] ? n : base_of(aw_exe_win);
+}
+
+/* ---- TLS ----------------------------------------------------------------- */
+static void tls_block_alloc(void **tls, int i)
+{
+    modrec *r = &mods[i];
+    if (!r->has_tls || !tls || tls[r->tls_index])
+        return;
+    size_t n = r->tls_fill + r->tls_zero;
+    if (!n)
+        return;
+    uint8_t *b = calloc(1, n + 16);
+    if (r->tls_fill)
+        memcpy(b, r->tls_tmpl, r->tls_fill);
+    tls[r->tls_index] = b;
+}
+
+/* a new thread gets the blocks of every module attached so far */
+void aw_modules_tls_thread_init(void **tls)
+{
+    ensure();
+    for (int i = 0; i < nmods; i++)
+        if (mods[i].attached)
+            tls_block_alloc(tls, i);
+}
+
+static void run_tls(int i, DWORD reason)
+{
+    modrec *r = &mods[i];
+    if (!r->tls_cbs)
+        return;
+    for (const uint64_t *cb = r->tls_cbs; *cb; cb++)
+        ((void(AWCALL *)(void *, DWORD, void *))(uintptr_t)*cb)((void *)(uintptr_t)r->m->base, reason, NULL);
+}
+
+/* ---- DllMain ------------------------------------------------------------- */
+/* DllMain of module i (its entry point). The exe's entry is never called this way. Returns 0
+ * when the DLL answers FALSE. */
+static int call_dllmain(int i, DWORD reason, void *reserved)
+{
+    const aw_module *m = mods[i].m;
+    if (!(m->flags & AW_MODF_DLL) || !m->entry_rva)
+        return 1;
+    typedef int(AWCALL * dllmain_fn)(void *, DWORD, void *);
+    dllmain_fn fn = (dllmain_fn)(uintptr_t)(m->base + m->entry_rva);
+    TRACE("DllMain(%s, reason %u)", display_name(i), reason);
+    return fn((void *)(uintptr_t)m->base, reason, reserved) != 0;
+}
+
+/* first reference of a DLL: its TLS block and callbacks, then DllMain(PROCESS_ATTACH) */
+static int attach_one(int i)
+{
+    tls_block_alloc(aw_teb_tls_array(), i);
+    run_tls(i, 1);
+    return call_dllmain(i, 1, starting ? (void *)1 : NULL);
+}
+
+static void ref_down(int i);
+
+/* Takes one reference on module i. The first one attaches it, after its dependencies.
+ * Returns 0 when a DllMain answered FALSE: the references taken on the way are given back. */
+static int ref_up(int i)
+{
+    modrec *r = &mods[i];
+    if (r->refs++ > 0)
+        return 1;
+    const aw_module *m = r->m;
+    uint32_t k = 0;
+    while (k < m->ndeps && ref_up(m->deps[k]))
+        k++;
+    if (k < m->ndeps) {
+        for (uint32_t j = 0; j < k; j++)
+            ref_down(m->deps[j]);
+        r->refs = 0;
+        return 0;
+    }
+    if (!attach_one(i)) { /* FALSE at attach: no DETACH for this module, its dependencies are released */
+        for (k = 0; k < m->ndeps; k++)
+            ref_down(m->deps[k]);
+        r->refs = 0;
+        return 0;
+    }
+    r->attached = 1;
+    r->seq = ++attach_seq;
+    return 1;
+}
+
+/* Gives back one reference. The last one detaches the module, then releases its dependencies. */
+static void ref_down(int i)
+{
+    modrec *r = &mods[i];
+    if (i == 0 || r->refs <= 0 || --r->refs > 0)
+        return;
+    if (r->attached) {
+        run_tls(i, 0);
+        call_dllmain(i, 0, NULL);
+        r->attached = 0;
+    }
+    for (uint32_t k = 0; k < r->m->ndeps; k++)
+        ref_down(r->m->deps[k]);
+}
+
+static int cmp_seq(const void *a, const void *b)
+{
+    return mods[*(const int *)a].seq - mods[*(const int *)b].seq;
+}
+
+/* attached modules in attach order (the exe first); the caller frees *out */
+static int attached_order(int **out)
+{
+    int *ord = malloc(sizeof(int) * nmods);
+    int n = 0;
+    for (int i = 0; i < nmods; i++)
+        if (mods[i].attached)
+            ord[n++] = i;
+    qsort(ord, n, sizeof *ord, cmp_seq);
+    *out = ord;
+    return n;
+}
+
+static void fatal_static(int i)
+{
+    fprintf(stderr,
+            "[anywin] fatal: the application failed to initialize: DllMain(%s) returned FALSE at process start"
+            " (status 0xc0000142)\n",
+            display_name(i));
+    fflush(stderr);
+    exit(1);
+}
+
+/* PROCESS_ATTACH of the static DLLs (the exe's import closure), dependencies first; then the
+ * exe's own TLS callbacks; the exe's entry point runs after this (start.c). */
+void aw_modules_attach_static(void)
+{
+    ensure();
+    pthread_mutex_lock(&loader_lock);
+    starting = 1;
+    const aw_module *exe = mods[0].m;
+    for (uint32_t k = 0; k < exe->ndeps; k++)
+        if (!ref_up(exe->deps[k]))
+            fatal_static(exe->deps[k]);
+    for (int i = 1; i < nmods; i++) /* defensive: a static module the import walk did not reach */
+        if ((mods[i].m->flags & AW_MODF_STATIC) && mods[i].refs == 0 && !ref_up(i))
+            fatal_static(i);
+    starting = 0;
+    pthread_mutex_unlock(&loader_lock);
+    run_tls(0, 1);
+}
+
+/* PROCESS_DETACH at ExitProcess: reverse attach order, once, lpvReserved non-NULL */
+void aw_modules_process_detach(void)
+{
+    if (process_detached)
+        return;
+    process_detached = 1;
+    ensure();
+    pthread_mutex_lock(&loader_lock);
+    int *ord;
+    int n = attached_order(&ord);
+    for (int k = n - 1; k >= 0; k--) {
+        int i = ord[k];
+        if (i == 0)
+            continue;
+        run_tls(i, 0);
+        call_dllmain(i, 0, (void *)1);
+        mods[i].attached = 0;
+    }
+    free(ord);
+    pthread_mutex_unlock(&loader_lock);
+}
+
+/* DLL_THREAD_ATTACH (2) / DLL_THREAD_DETACH (3) for every attached module: TLS callbacks, then
+ * DllMain. Modules with DisableThreadLibraryCalls are skipped. Attach runs in attach order,
+ * detach in reverse. */
+static void thread_notify(DWORD reason)
+{
+    ensure();
+    int *ord;
+    int n = attached_order(&ord);
+    for (int k = 0; k < n; k++) {
+        int i = reason == 2 ? ord[k] : ord[n - 1 - k];
+        modrec *r = &mods[i];
+        if (r->no_thread_calls)
+            continue;
+        run_tls(i, reason);
+        call_dllmain(i, reason, NULL);
+    }
+    free(ord);
+}
+
+void aw_thread_attach(void) { thread_notify(2); }
+void aw_thread_detach(void) { thread_notify(3); }
+
+/* LoadLibrary of an embedded module; sets 1114 when its DllMain refuses */
+static HMODULE load_index(int i)
+{
+    pthread_mutex_lock(&loader_lock);
+    int ok = ref_up(i);
+    pthread_mutex_unlock(&loader_lock);
+    if (!ok) {
+        aw_set_last_error(ERR_DLL_INIT_FAILED);
+        return NULL;
+    }
+    return base_handle(i);
+}
+
+/* ---- exports -------------------------------------------------------------- */
+static void *export_find(int i, const char *name, uint32_t ord, int by_ord, int depth);
+
+/* "Module.Func" or "Module.#N": resolved through the registry (embedded first, then fakes) */
+static void *forward_find(const char *fwd, int depth)
+{
+    if (depth >= AW_MAX_FORWARD_DEPTH)
+        return NULL;
+    const char *dot = strrchr(fwd, '.');
+    if (!dot || dot == fwd || dot - fwd >= 256)
+        return NULL;
+    char mod[256];
+    memcpy(mod, fwd, dot - fwd);
+    mod[dot - fwd] = 0;
+    const char *fn = dot + 1;
+    int by_ord = fn[0] == '#';
+    uint32_t ord = by_ord ? (uint32_t)strtoul(fn + 1, NULL, 10) : 0;
+    int j = aw_mod_find_name(mod);
+    if (j >= 0) {
+        /* a forwarder target that is not loaded is loaded now; that reference is kept */
+        if (!mods[j].attached && mods[j].refs == 0 && !ref_up(j))
+            return NULL;
+        return export_find(j, fn, ord, by_ord, depth + 1);
+    }
+    char norm[256];
+    snprintf(norm, sizeof norm, "%s", aw_normalize_module(mod));
+    if (by_ord) {
+        const char *n = aw_ordinal_name(norm, (int)ord);
+        return n ? aw_find_export(norm, n) : NULL;
+    }
+    return aw_find_export(norm, fn);
+}
+
+/* walks the in-memory export directory of module i (RVAs relative to its base) */
+static void *export_find(int i, const char *name, uint32_t ord, int by_ord, int depth)
+{
+    const aw_module *m = mods[i].m;
+    if (!m->export_rva)
+        return NULL;
+    const uint8_t *base = (const uint8_t *)(uintptr_t)m->base;
+    const uint8_t *ed = base + m->export_rva;
+    uint32_t obase = rd32(ed + 16), nfuncs = rd32(ed + 20), nnames = rd32(ed + 24);
+    uint32_t afuncs = rd32(ed + 28), anames = rd32(ed + 32), aords = rd32(ed + 36);
+    uint32_t idx;
+    if (by_ord) {
+        if (ord < obase)
+            return NULL;
+        idx = ord - obase;
+    } else {
+        if (!name)
+            return NULL;
+        uint32_t k;
+        for (k = 0; k < nnames; k++)
+            if (!strcmp((const char *)(base + rd32(base + anames + 4 * k)), name))
+                break;
+        if (k == nnames)
+            return NULL;
+        idx = rd16(base + aords + 2 * k);
+    }
+    if (idx >= nfuncs)
+        return NULL;
+    uint32_t rva = rd32(base + afuncs + 4 * idx);
+    if (!rva)
+        return NULL;
+    if (rva - m->export_rva < m->export_size) /* a forwarder string inside the export directory */
+        return forward_find((const char *)(base + rva), depth);
+    return (void *)(base + rva);
+}
+
+/* ---- kernel32 module API ----------------------------------------------------- */
+static HMODULE module_handle(const char *name)
+{
+    int i = aw_mod_find_name(name);
+    if (i >= 0 && is_loaded(i))
+        return base_handle(i);
+    HMODULE h = aw_fake_load(name);
+    if (!h)
+        aw_set_last_error(ERR_MOD_NOT_FOUND);
+    return h;
+}
+
+API(kernel32, HMODULE, GetModuleHandleA, (const char *name))
+{
+    if (!name || !*name)
+        return base_handle(0);
+    return module_handle(name);
+}
+API(kernel32, HMODULE, GetModuleHandleW, (const WCHAR *name))
+{
+    if (!name)
+        return base_handle(0);
+    char *n = aw_w2u(name, -1);
+    HMODULE h = module_handle(n);
+    free(n);
+    return h;
+}
+
+API(kernel32, BOOL, GetModuleHandleExA, (DWORD flags, const char *name, HMODULE *out))
+{
+    int i;
+    HMODULE h;
+    if (flags & 4) { /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: name is the address */
+        i = aw_mod_find_addr((uint64_t)(uintptr_t)name);
+        if (i >= 0 && !is_loaded(i))
+            i = -1;
+        h = i >= 0 ? base_handle(i) : aw_fake_from_addr((uint64_t)(uintptr_t)name);
+    } else if (!name || !*name) {
+        i = 0;
+        h = base_handle(0);
+    } else {
+        i = aw_mod_find_name(name);
+        if (i >= 0 && is_loaded(i))
+            h = base_handle(i);
+        else {
+            i = -1;
+            h = aw_fake_load(name);
+        }
+    }
+    if (!h) {
+        aw_set_last_error(ERR_MOD_NOT_FOUND);
+        return FALSE;
+    }
+    if (i > 0 && !(flags & 2)) { /* UNCHANGED_REFCOUNT: otherwise the caller holds a reference */
+        pthread_mutex_lock(&loader_lock);
+        ref_up(i);
+        pthread_mutex_unlock(&loader_lock);
+    }
+    if (out)
+        *out = h;
+    return TRUE;
+}
+API(kernel32, BOOL, GetModuleHandleExW, (DWORD flags, const WCHAR *name, HMODULE *out))
+{
+    if (flags & 4)
+        return __aw_kernel32_GetModuleHandleExA(flags, (const char *)name, out);
+    char *n = name ? aw_w2u(name, -1) : NULL;
+    BOOL ok = __aw_kernel32_GetModuleHandleExA(flags, n, out);
+    free(n);
+    return ok;
+}
+
+API(kernel32, HMODULE, LoadLibraryA, (const char *name))
+{
+    if (!name || !*name) {
+        aw_set_last_error(87);
+        return NULL;
+    }
+    int i = aw_mod_find_name(name);
+    if (i >= 0)
+        return load_index(i);
+    HMODULE h = aw_fake_load(name);
+    if (h)
+        return h;
+    aw_set_last_error(ERR_MOD_NOT_FOUND);
+    if (aw_strict())
+        aw_log("LoadLibrary: module not found: %s", name);
+    return NULL;
+}
+API(kernel32, HMODULE, LoadLibraryW, (const WCHAR *name))
+{
+    if (!name) {
+        aw_set_last_error(87);
+        return NULL;
+    }
+    char *n = aw_w2u(name, -1);
+    HMODULE h = __aw_kernel32_LoadLibraryA(n);
+    free(n);
+    return h;
+}
+/* the flags (DONT_RESOLVE_DLL_REFERENCES, AS_DATAFILE) are not honored: the module is loaded
+ * and attached like LoadLibrary */
+API(kernel32, HMODULE, LoadLibraryExA, (const char *name, HANDLE file, DWORD flags))
+{
+    (void)file;
+    (void)flags;
+    return __aw_kernel32_LoadLibraryA(name);
+}
+API(kernel32, HMODULE, LoadLibraryExW, (const WCHAR *name, HANDLE file, DWORD flags))
+{
+    (void)file;
+    (void)flags;
+    return __aw_kernel32_LoadLibraryW(name);
+}
+
+API(kernel32, BOOL, FreeLibrary, (HMODULE h))
+{
+    int i = aw_mod_find_handle(h);
+    if (i >= 0) {
+        pthread_mutex_lock(&loader_lock);
+        ref_down(i);
+        pthread_mutex_unlock(&loader_lock);
+        return TRUE;
+    }
+    if (aw_fake_free(h) == 0)
+        return TRUE;
+    aw_set_last_error(ERR_MOD_NOT_FOUND);
+    return FALSE;
+}
+
+API(kernel32, BOOL, DisableThreadLibraryCalls, (HMODULE h))
+{
+    int i = aw_mod_find_handle(h);
+    if (i >= 0)
+        mods[i].no_thread_calls = 1;
+    return TRUE;
+}
+
+API(kernel32, void *, GetProcAddress, (HMODULE h, const char *name))
+{
+    int by_ord = IS_INTRESOURCE(name) != 0;
+    uint32_t ord = (uint32_t)((uintptr_t)name & 0xffff);
+    if (!h) {
+        aw_set_last_error(ERR_MOD_NOT_FOUND);
+        return NULL;
+    }
+    void *r = NULL;
+    int i = aw_mod_find_handle(h);
+    const char *mname;
+    if (i >= 0) {
+        pthread_mutex_lock(&loader_lock);
+        r = export_find(i, name, ord, by_ord, 0);
+        pthread_mutex_unlock(&loader_lock);
+        mname = display_name(i);
+    } else {
+        if (aw_fake_is(h))
+            r = aw_fake_proc(h, name, ord, by_ord);
+        mname = aw_fake_name(h);
+    }
+    if (!r) {
+        aw_set_last_error(ERR_PROC_NOT_FOUND);
+        if (aw_strict()) {
+            char pn[64];
+            if (by_ord)
+                snprintf(pn, sizeof pn, "#%u", ord);
+            else
+                snprintf(pn, sizeof pn, "%s", name ? name : "");
+            aw_log("GetProcAddress: procedure not found: %s!%s", mname ? mname : "?", pn);
+        }
+    }
+    return r;
+}
+
+/* full path of a module: embedded DLLs sit next to the exe */
+static DWORD module_name(HMODULE h, char *out, DWORD n)
+{
+    char path[4096];
+    int i = h ? aw_mod_find_handle(h) : 0;
+    if (i == 0) {
+        snprintf(path, sizeof path, "%s", aw_exe_win);
+    } else if (i > 0) {
+        const char *sep = strrchr(aw_exe_win, '\\');
+        int dl = sep ? (int)(sep - aw_exe_win) + 1 : 0;
+        snprintf(path, sizeof path, "%.*s%s", dl, aw_exe_win, mods[i].m->name);
+    } else {
+        const char *fn = aw_fake_name(h);
+        if (!fn) {
+            aw_set_last_error(ERR_INVALID_HANDLE);
+            return 0;
+        }
+        snprintf(path, sizeof path, "C:\\windows\\system32\\%s.dll", fn);
+    }
+    DWORD need = (DWORD)strlen(path) + 1;
+    if (n < need) { /* Windows copies the truncated name and returns nSize */
+        if (out && n) {
+            memcpy(out, path, n - 1);
+            out[n - 1] = 0;
+        }
+        aw_set_last_error(122);
+        return n;
+    }
+    memcpy(out, path, need);
+    return need - 1;
+}
+
+API(kernel32, DWORD, GetModuleFileNameA, (HMODULE h, char *buf, DWORD n))
+{
+    return module_name(h, buf, n);
+}
+API(kernel32, DWORD, GetModuleFileNameW, (HMODULE h, WCHAR *buf, DWORD n))
+{
+    char a[4096];
+    DWORD r = module_name(h, a, sizeof a);
+    if (!r)
+        return 0;
+    WCHAR *w = aw_u2w(a, -1);
+    DWORD need = (DWORD)aw_wcslen(w) + 1;
+    if (n < need) {
+        if (n)
+            buf[0] = 0;
+        free(w);
+        aw_set_last_error(122);
+        return n;
+    }
+    memcpy(buf, w, need * sizeof(WCHAR));
+    free(w);
+    return need - 1;
+}
+
+/* ---- per-DLL atexit tables ------------------------------------------------------------------
+ * A MinGW DLL's own startup (DllMainCRTStartup, called as its entry point) registers its
+ * destructors in a private _onexit table and runs them on DLL_PROCESS_DETACH. The names are
+ * the UCRT ones (api-ms-win-crt-runtime), which the relinker maps to msvcrt. */
+typedef struct {
+    void **first, **last, **end;
+} aw_onexit_table;
+
+API(msvcrt, int, _initialize_onexit_table, (aw_onexit_table * t))
+{
+    if (!t)
+        return -1;
+    t->first = t->last = t->end = NULL;
+    return 0;
+}
+
+API(msvcrt, int, _register_onexit_function, (aw_onexit_table * t, void *fn))
+{
+    if (!t || !fn)
+        return -1;
+    if (t->last == t->end) {
+        size_t n = (size_t)(t->last - t->first), cap = t->end - t->first;
+        cap = cap ? cap * 2 : 32;
+        void **nf = realloc(t->first, cap * sizeof(void *));
+        if (!nf)
+            return -1;
+        t->first = nf;
+        t->last = nf + n;
+        t->end = nf + cap;
+    }
+    *t->last++ = fn;
+    return 0;
+}
+
+API(msvcrt, int, _execute_onexit_table, (aw_onexit_table * t))
+{
+    if (!t)
+        return -1;
+    while (t->last > t->first) { /* last registered, first run */
+        void *fn = *--t->last;
+        ((void(AWCALL *)(void))(uintptr_t)fn)();
+    }
+    return 0;
+}

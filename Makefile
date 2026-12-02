@@ -17,7 +17,7 @@ RT_HDRS := $(wildcard runtime/*.h) $(wildcard runtime/controls/*.h)
 
 all: $(BUILD)/anywin $(BUILD)/libanywin.o
 
-$(BUILD)/anywin: tool/anywin.c runtime/modmap.h
+$(BUILD)/anywin: tool/anywin.c runtime/modmap.h runtime/modtab.h
 	@mkdir -p $(dir $@)
 	$(CC) $(TOOLFLAGS) -o $@ tool/anywin.c
 

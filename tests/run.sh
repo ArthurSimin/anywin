@@ -58,6 +58,9 @@ run core_wsize     --tool x86_64-w64-mingw32-gcc -- "$root/tests/core_wsize.sh" 
 run core_radio    --tool x86_64-w64-mingw32-gcc -- "$root/tests/core_radio.sh" "$build"
 run core_zorder   --tool x86_64-w64-mingw32-gcc -- "$root/tests/core_zorder.sh" "$build"
 run core_combo    --tool x86_64-w64-mingw32-gcc -- "$root/tests/core_combo.sh" "$build"
+run dll_basic     --tool x86_64-w64-mingw32-gcc -- "$root/tests/dll_basic.sh" "$build"
+run dll_tls       --tool x86_64-w64-mingw32-gcc -- "$root/tests/dll_tls.sh" "$build"
+run dll_regress      --tool Xvfb -- "$root/tests/dll_regress.sh" "$build"
 
 echo "---- pass=$pass fail=$fail skip=$skip"
 [ $fail -eq 0 ]

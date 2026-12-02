@@ -1,0 +1,35 @@
+/* anywin runtime - embedded module registry (contract: runtime/modtab.h).
+ * Index 0 is always the program itself; a runtime linked without a relinker-emitted table
+ * (weak __aw_modules) describes the exe only, read from its PE headers. */
+#ifndef AW_MODULES_H
+#define AW_MODULES_H
+#include "aw.h"
+#include "modtab.h"
+
+#define AW_TLS_SLOTS 256                     /* TLS indices (modules with a TLS directory) per thread */
+
+int aw_strict(void);                         /* ANYWIN_STRICT=1 */
+
+/* registry queries; indices are into the module table (-1 when not found) */
+int aw_mod_count(void);
+const aw_module *aw_mod_get(int i);
+int aw_mod_find_name(const char *name);     /* "foo", "foo.dll", "C:\\x\\Foo.DLL": basename, case-insensitive */
+int aw_mod_find_addr(uint64_t addr);         /* module whose [base, base+size) contains addr */
+int aw_mod_find_handle(const void *h);       /* module whose base == h */
+
+/* startup and process/thread lifetime (modules.c, called from start.c and sync.c) */
+void aw_modules_init(void);                  /* before the main thread's TEB: TLS indices */
+void aw_modules_attach_static(void);         /* PROCESS_ATTACH of the static DLLs, then exe TLS callbacks */
+void aw_modules_tls_thread_init(void **tls); /* per-thread TLS blocks of the attached modules */
+void aw_modules_process_detach(void);        /* PROCESS_DETACH, reverse attach order, once (ExitProcess) */
+
+/* system fakes (kernel32.c): consulted after the embedded modules miss */
+HMODULE aw_fake_load(const char *name);     /* fake module for a DLL name, NULL if none */
+int aw_fake_is(const void *h);
+const char *aw_fake_name(const void *h);
+int aw_fake_free(const void *h);             /* -1 if h is not a fake module, else 0 */
+void *aw_fake_proc(const void *h, const char *name, uint32_t ord, int by_ord);
+HMODULE aw_fake_from_addr(uint64_t addr);    /* fake module that exports addr, NULL if none */
+void **aw_teb_tls_array(void);              /* start.c: this thread's ThreadLocalStoragePointer */
+
+#endif

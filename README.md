@@ -50,6 +50,29 @@ desktop); the relinked program is an ordinary X11 client.
 3. Graphics go through a hand-written X11 wire-protocol client and a small TrueType
    rasterizer, so the output has no X11 or font library dependencies.
 
+## DLLs
+
+`anywin` also relinks the DLLs an exe uses into the same ELF (module table: `runtime/modtab.h`).
+Starting from the exe it follows imports (regular and delay-load) into the exe's folder
+(case-insensitive) and any `--dll-path DIR`, skipping DLLs the runtime already emulates, and also
+bundles DLLs named by `*.dll` string literals (ASCII and UTF-16). Image bases are assigned and
+relocations applied at relink time; there is no PE loader at runtime.
+
+| Flag | Effect |
+|---|---|
+| `--no-dlls` | no DLL discovery (previous behavior) |
+| `--dll-path DIR` | extra search directory (repeatable) |
+| `--bundle FILE` | embed this DLL (for names computed at run time) |
+| `--bundle-all` | embed every non-system `*.dll` in the exe's folder |
+| `--list` | also shows each DLL and why it is included (import / string / bundle) |
+
+`LoadLibrary*`, `GetModuleHandle*`, `GetProcAddress` (name and ordinal, forwarders), `FreeLibrary`,
+`DllMain` (attach/detach in dependency order, thread notifications), TLS and SEH work per module.
+A `LoadLibrary` that misses returns NULL with error 126; with `ANYWIN_STRICT=1` it logs the name.
+A forwarder to a missing DLL or an import an embedded DLL does not export is a relink-time error.
+Out of scope: COM (`DllGetClassObject`, `CoCreateInstance`). Limits: a thread created before a
+DLL is loaded has no TLS block for it; `LoadLibraryEx` flags are ignored.
+
 ## What is implemented (Stage 1)
 
 | Area | Files | Notes |
@@ -175,7 +198,7 @@ make coverage  # regenerate the API coverage map from the built sample programs
 
 Package tests (run individually): `core_env`, `core_stdio`, `core_gui`, `core_gui_controls`,
 `core_menu`, `core_scroll`, `core_registry`, `core_winapi`, `core_seh`, `core_tray`, `gdi_render`,
-`region_unit`, `listview_unit`, `x11_font`, `winsock`. `tests/bench.py` is the Wine comparison, not part of `make test`. Tests that open windows always use `xvfb-run`.
+`region_unit`, `listview_unit`, `x11_font`, `winsock`. `dll_basic`, `dll_tls` (DLL fixtures), `dll_regress` (every sample `.exe` in the repo root and `build/` relinked with and without `--no-dlls` must run identically; set `ANYWIN_REF_BUILD=<dir with anywin + libanywin.o of an older tree>` to also diff against that tool). `tests/bench.py` is the Wine comparison, not part of `make test`. Tests that open windows always use `xvfb-run`.
 
 ## Known issues
 

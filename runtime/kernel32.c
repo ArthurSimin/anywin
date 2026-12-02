@@ -3,6 +3,7 @@
 #include "aw.h"
 #include "k32.h"
 #include "modmap.h"
+#include "modules.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -332,6 +333,7 @@ API(kernel32, void, ExitProcess, (UINT code))
 {
     if (aw_gui_atexit)
         aw_gui_atexit();
+    aw_modules_process_detach(); /* DllMain(PROCESS_DETACH) of the attached DLLs, reverse order */
     fflush(NULL);
     _exit((int)code);
 }
@@ -621,274 +623,45 @@ static aw_fake_module *fake_from_handle(HMODULE h)
     return NULL;
 }
 
-static const char *own_basename(void)
+/* ---- system fakes for modules.c (embedded modules are looked up first there) ---- */
+HMODULE aw_fake_load(const char *name) { return (HMODULE)fake_get(aw_normalize_module(name), 1); }
+int aw_fake_is(const void *h) { return fake_from_handle((HMODULE)h) != NULL; }
+const char *aw_fake_name(const void *h)
 {
-    const char *s = strrchr(aw_exe_win, '\\');
-    return s ? s + 1 : aw_exe_win;
+    aw_fake_module *fm = fake_from_handle((HMODULE)h);
+    return fm ? fm->name : NULL;
 }
-
-static int is_own_name(const char *name)
+int aw_fake_free(const void *h)
 {
-    if (!name || !*name)
-        return 1;
-    const char *base = name;
-    for (const char *p = name; *p; p++)
-        if (*p == '\\' || *p == '/')
-            base = p + 1;
-    if (!strcasecmp(base, own_basename()))
-        return 1;
-    size_t l = strlen(base);
-    if (l > 4 && !strcasecmp(base + l - 4, ".exe") && strlen(own_basename()) > 4 &&
-        !strncasecmp(base, own_basename(), l - 4) && strlen(own_basename()) == l)
-        return 1;
-    return 0;
-}
-
-static HMODULE module_handle(const char *name)
-{
-    if (is_own_name(name))
-        return (HMODULE)__aw_image_base;
-    char norm[256];
-    snprintf(norm, sizeof norm, "%s", aw_normalize_module(name));
-    aw_fake_module *fm = fake_get(norm, 1);
-    if (!fm) {
-        aw_set_last_error(126);
-        return NULL;
-    }
-    return (HMODULE)fm;
-}
-
-API(kernel32, HMODULE, GetModuleHandleA, (const char *name))
-{
-    if (name) {
-        char *n = name[0] ? strdup(name) : NULL;
-        HMODULE h = module_handle(n);
-        free(n);
-        return h;
-    }
-    return (HMODULE)__aw_image_base;
-}
-API(kernel32, HMODULE, GetModuleHandleW, (const WCHAR *name))
-{
-    if (!name)
-        return (HMODULE)__aw_image_base;
-    char *n = aw_w2u(name, -1);
-    HMODULE h = module_handle(n);
-    free(n);
-    return h;
-}
-API(kernel32, BOOL, GetModuleHandleExA, (DWORD flags, const char *name, HMODULE *out))
-{
-    HMODULE h = NULL;
-    if (flags & 4) { /* FROM_ADDRESS */
-        uintptr_t a = (uintptr_t)name;
-        uint8_t *base = (uint8_t *)__aw_image_base;
-        extern const char __aw_image_size[];
-        if (a >= (uintptr_t)base && a < (uintptr_t)base + (uintptr_t)__aw_image_size)
-            h = (HMODULE)base;
-        else
-            for (const struct aw_export *e = __start_aw_exports; e < __stop_aw_exports; e++)
-                if ((uintptr_t)e->addr == a) {
-                    h = (HMODULE)fake_get(e->module, 1);
-                    break;
-                }
-        if (!h) {
-            aw_set_last_error(126);
-            return FALSE;
-        }
-    } else
-        h = module_handle(name);
-    if (!h)
-        return FALSE;
-    if (out)
-        *out = h;
-    return TRUE;
-}
-API(kernel32, BOOL, GetModuleHandleExW, (DWORD flags, const WCHAR *name, HMODULE *out))
-{
-    char *n = name && !(flags & 4) ? aw_w2u(name, -1) : NULL;
-    BOOL ok = __aw_kernel32_GetModuleHandleExA(flags, (const char *)((flags & 4) ? (const void *)name : n), out);
-    free(n);
-    return ok;
-}
-
-API(kernel32, HMODULE, LoadLibraryA, (const char *name))
-{
-    if (!name || !*name) {
-        aw_set_last_error(87);
-        return NULL;
-    }
-    return module_handle(name);
-}
-API(kernel32, HMODULE, LoadLibraryW, (const WCHAR *name))
-{
-    char *n = aw_w2u(name, -1);
-    HMODULE h = __aw_kernel32_LoadLibraryA(n);
-    free(n);
-    return h;
-}
-API(kernel32, HMODULE, LoadLibraryExA, (const char *name, HANDLE file, DWORD flags))
-{
-    (void)file;
-    (void)flags;
-    return __aw_kernel32_LoadLibraryA(name);
-}
-API(kernel32, HMODULE, LoadLibraryExW, (const WCHAR *name, HANDLE file, DWORD flags))
-{
-    (void)file;
-    (void)flags;
-    return __aw_kernel32_LoadLibraryW(name);
-}
-API(kernel32, BOOL, FreeLibrary, (HMODULE h))
-{
-    if ((void *)h == __aw_image_base)
-        return TRUE;
-    aw_fake_module *fm = fake_from_handle(h);
-    if (!fm) {
-        aw_set_last_error(126);
-        return FALSE;
-    }
+    aw_fake_module *fm = fake_from_handle((HMODULE)h);
+    if (!fm)
+        return -1;
     if (fm->refs > 0)
         fm->refs--;
-    return TRUE;
+    return 0;
 }
-API(kernel32, BOOL, DisableThreadLibraryCalls, (HMODULE h))
+HMODULE aw_fake_from_addr(uint64_t a)
 {
-    (void)h;
-    return TRUE;
-}
-
-/* own image export directory */
-static void *image_export(const char *name, int ord, int by_ord)
-{
-    uint8_t *base = (uint8_t *)__aw_image_base;
-    uint32_t pe = *(uint32_t *)(base + 0x3c);
-    uint8_t *opt = base + pe + 24;
-    uint32_t ndirs = *(uint32_t *)(opt + 108);
-    if (ndirs < 1)
-        return NULL;
-    uint32_t erva = *(uint32_t *)(opt + 112);
-    if (!erva)
-        return NULL;
-    uint8_t *ed = base + erva;
-    uint32_t nfuncs = *(uint32_t *)(ed + 20);
-    uint32_t nnames = *(uint32_t *)(ed + 24);
-    uint32_t afuncs = *(uint32_t *)(ed + 28);
-    uint32_t anames = *(uint32_t *)(ed + 32);
-    uint32_t aords = *(uint32_t *)(ed + 36);
-    uint32_t obase = *(uint32_t *)(ed + 16);
-    if (by_ord) {
-        uint32_t idx = (uint32_t)ord - obase;
-        if (idx >= nfuncs)
-            return NULL;
-        uint32_t rva = *(uint32_t *)(base + afuncs + idx * 4);
-        if (!rva)
-            return NULL;
-        if (rva >= erva && rva < erva + *(uint32_t *)(ed + 4))
-            return NULL; /* forwarder: unsupported */
-        return base + rva;
-    }
-    for (uint32_t i = 0; i < nnames; i++) {
-        uint32_t nrva = *(uint32_t *)(base + anames + i * 4);
-        const char *n = (const char *)(base + nrva);
-        if (!strcmp(n, name)) {
-            uint16_t oi = *(uint16_t *)(base + aords + i * 2);
-            if (oi >= nfuncs)
-                return NULL;
-            uint32_t rva = *(uint32_t *)(base + afuncs + oi * 4);
-            if (!rva)
-                return NULL;
-            if (rva >= erva && rva < erva + *(uint32_t *)(ed + 4))
-                return NULL;
-            return base + rva;
-        }
-    }
+    for (const struct aw_export *e = __start_aw_exports; e < __stop_aw_exports; e++)
+        if ((uint64_t)(uintptr_t)e->addr == a)
+            return (HMODULE)fake_get(e->module, 1);
     return NULL;
 }
-
-API(kernel32, void *, GetProcAddress, (HMODULE h, const char *name))
+void *aw_fake_proc(const void *h, const char *name, uint32_t ord, int by_ord)
 {
-    uintptr_t v = (uintptr_t)name;
-    int by_ord = IS_INTRESOURCE(name) != 0;
-    int ord = (int)(v & 0xffff);
-    if (!h) {
-        aw_set_last_error(126);
+    aw_fake_module *fm = fake_from_handle((HMODULE)h);
+    if (!fm)
         return NULL;
-    }
-    void *r = NULL;
-    if ((void *)h == __aw_image_base) {
-        r = image_export(name, ord, by_ord);
-        if (!r && by_ord) {
-            char fn[32];
-            snprintf(fn, sizeof fn, "#%d", ord);
-            r = image_export(fn, 0, 0);
-        }
-    } else if (fake_from_handle(h)) {
-        aw_fake_module *fm = (aw_fake_module *)h;
-        char fn[128];
-        if (by_ord) {
-            const char *n = aw_ordinal_name(fm->name, ord);
-            if (n)
-                snprintf(fn, sizeof fn, "%s", n);
-            else
-                snprintf(fn, sizeof fn, "#%d", ord);
-            r = aw_find_export(fm->name, fn);
-        } else
-            r = aw_find_export(fm->name, name);
-    }
-    if (!r)
-        aw_set_last_error(127);
-    return r;
-}
-
-static DWORD module_name(HMODULE h, char *out, DWORD n)
-{
-    char path[4096];
-    if ((void *)h == __aw_image_base || !h) {
-        snprintf(path, sizeof path, "%s", aw_exe_win);
-    } else {
-        aw_fake_module *fm = fake_from_handle(h);
-        if (!fm) {
-            aw_set_last_error(6);
-            return 0;
-        }
-        snprintf(path, sizeof path, "C:\\windows\\system32\\%s.dll", fm->name);
-    }
-    DWORD need = (DWORD)strlen(path) + 1;
-    if (n < need) { /* Windows copies the truncated name and returns nSize */
-        if (out && n) {
-            memcpy(out, path, n - 1);
-            out[n - 1] = 0;
-        }
-        aw_set_last_error(122);
-        return n;
-    }
-    memcpy(out, path, need);
-    return need - 1;
-}
-
-API(kernel32, DWORD, GetModuleFileNameA, (HMODULE h, char *buf, DWORD n))
-{
-    return module_name(h, buf, n);
-}
-API(kernel32, DWORD, GetModuleFileNameW, (HMODULE h, WCHAR *buf, DWORD n))
-{
-    char a[4096];
-    DWORD r = module_name(h, a, sizeof a);
-    if (!r)
-        return 0;
-    WCHAR *w = aw_u2w(a, -1);
-    DWORD need = (DWORD)aw_wcslen(w) + 1;
-    if (n < need) {
+    char fn[128];
+    if (by_ord) {
+        const char *n = aw_ordinal_name(fm->name, (int)ord);
         if (n)
-            buf[0] = 0;
-        free(w);
-        aw_set_last_error(122);
-        return n;
+            snprintf(fn, sizeof fn, "%s", n);
+        else
+            snprintf(fn, sizeof fn, "#%u", ord);
+        return aw_find_export(fm->name, fn);
     }
-    memcpy(buf, w, need * sizeof(WCHAR));
-    free(w);
-    return need - 1;
+    return aw_find_export(fm->name, name);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1486,9 +1259,10 @@ static int res_find(const uint8_t *res, const uint8_t *lim, const uint8_t *dir, 
 
 void *aw_find_resource(void *module, const void *type, const void *name, uint32_t *size)
 {
-    if (module && module != (void *)__aw_image_base)
+    int mi = module ? aw_mod_find_handle(module) : 0;
+    if (mi < 0)
         return NULL; /* fake DLL modules carry no resources */
-    uint8_t *base = (uint8_t *)__aw_image_base;
+    uint8_t *base = (uint8_t *)(uintptr_t)aw_mod_get(mi)->base;
     uint32_t pe, ndirs, rva, rsz;
     memcpy(&pe, base + 0x3c, 4);
     uint8_t *opt = base + pe + 24;

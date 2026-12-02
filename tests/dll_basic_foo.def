@@ -1,0 +1,8 @@
+LIBRARY foo.dll
+EXPORTS
+    foo_add
+    foo_uses_bar
+    foo_ord_fn @7
+    foo_ordonly @9 NONAME
+    foo_fwd_bar = bar.bar_value
+    foo_fwd_sleep = kernel32.Sleep

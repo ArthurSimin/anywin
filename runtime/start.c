@@ -1,5 +1,6 @@
 /* Process startup: TEB/PEB emulation through %gs, PE TLS, entry point. */
 #include "aw.h"
+#include "modules.h"
 #include <asm/prctl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -71,10 +72,6 @@ struct aw_teb {
 
 static uint8_t peb[0x400] __attribute__((aligned(16)));
 static uint8_t proc_params[0x400] __attribute__((aligned(16)));
-static uint32_t tls_index_value;
-static void *tls_template;
-static size_t tls_template_size, tls_zero_size;
-static const uint64_t *tls_callbacks;
 
 aw_teb *aw_teb_current(void)
 {
@@ -91,16 +88,6 @@ static void set_gs(void *p)
 
 DWORD aw_current_tid(void) { return (DWORD)syscall(SYS_gettid); }
 
-static void *alloc_tls_block(void)
-{
-    if (!tls_template_size && !tls_zero_size)
-        return NULL;
-    uint8_t *b = calloc(1, tls_template_size + tls_zero_size + 16);
-    if (tls_template_size)
-        memcpy(b, tls_template, tls_template_size);
-    return b;
-}
-
 aw_teb *aw_teb_create(void *stack_base, size_t stack_size)
 {
     aw_teb *t = aligned_alloc(4096, sizeof(aw_teb));
@@ -111,8 +98,8 @@ aw_teb *aw_teb_create(void *stack_base, size_t stack_size)
     TEB_FIELD(t, 0x30, void *) = t;                                 /* Self */
     TEB_FIELD(t, 0x40, uint64_t) = (uint64_t)getpid();
     TEB_FIELD(t, 0x48, uint64_t) = aw_current_tid();
-    void **tlsarr = calloc(64, sizeof(void *));
-    tlsarr[tls_index_value] = alloc_tls_block();
+    void **tlsarr = calloc(AW_TLS_SLOTS, sizeof(void *));
+    aw_modules_tls_thread_init(tlsarr); /* one block per module with TLS (modules.c) */
     TEB_FIELD(t, 0x58, void **) = tlsarr; /* ThreadLocalStoragePointer */
     TEB_FIELD(t, 0x60, void *) = peb;     /* PEB */
     set_gs(t);
@@ -122,41 +109,9 @@ aw_teb *aw_teb_create(void *stack_base, size_t stack_size)
 void aw_set_last_error(DWORD e) { TEB_FIELD(aw_teb_current(), 0x68, DWORD) = e; }
 DWORD aw_get_last_error(void) { return TEB_FIELD(aw_teb_current(), 0x68, DWORD); }
 
+void **aw_teb_tls_array(void) { return TEB_FIELD(aw_teb_current(), 0x58, void **); }
 void **aw_teb_tls_slots(void) { return (void **)(aw_teb_current()->raw + 0x1480); }
 void **aw_teb_tls_expansion(void) { return &TEB_FIELD(aw_teb_current(), 0x1780, void *); }
-
-static void run_tls_callbacks(DWORD reason)
-{
-    if (!tls_callbacks)
-        return;
-    for (const uint64_t *cb = tls_callbacks; *cb; cb++)
-        ((void(AWCALL *)(void *, DWORD, void *))(uintptr_t)*cb)(__aw_image_base, reason, NULL);
-}
-
-void aw_thread_attach(void) { run_tls_callbacks(2 /* DLL_THREAD_ATTACH */); }
-void aw_thread_detach(void) { run_tls_callbacks(3 /* DLL_THREAD_DETACH */); }
-
-static void init_tls_directory(void)
-{
-    uint8_t *base = (uint8_t *)__aw_image_base;
-    uint32_t pe = *(uint32_t *)(base + 0x3c);
-    uint8_t *opt = base + pe + 24;
-    uint32_t ndirs = *(uint32_t *)(opt + 108);
-    if (ndirs <= 9)
-        return;
-    uint32_t rva = *(uint32_t *)(opt + 112 + 9 * 8);
-    if (!rva)
-        return;
-    uint64_t *dir = (uint64_t *)(base + rva);
-    uint64_t start = dir[0], end = dir[1], idx = dir[2], cbs = dir[3];
-    uint32_t zero = *(uint32_t *)(dir + 4);
-    tls_template = (void *)start;
-    tls_template_size = end - start;
-    tls_zero_size = zero;
-    if (idx)
-        *(uint32_t *)idx = tls_index_value = 0;
-    tls_callbacks = cbs ? (const uint64_t *)cbs : NULL;
-}
 
 /* ---- crash reporting ------------------------------------------------------ */
 /* Report a fault that no exception handler resumed (called by seh.c before the process exits). */
@@ -164,12 +119,13 @@ void aw_crash_report(int sig, siginfo_t *si, void *uc_)
 {
     ucontext_t *uc = uc_;
     uint64_t rip = uc->uc_mcontext.gregs[REG_RIP];
-    uint64_t base = (uint64_t)__aw_image_base;
-    extern const char __aw_image_size[];
-    uint64_t size = (uint64_t)__aw_image_size;
-    fprintf(stderr, "[anywin] %s at address %p (rip=%#lx%s, rva=%#lx)\n", strsignal(sig), si->si_addr, rip,
-            (rip >= base && rip < base + size) ? " in PE image" : " in runtime",
-            (rip >= base && rip < base + size) ? rip - base : 0);
+    int mi = aw_mod_find_addr(rip);
+    const aw_module *m = mi >= 0 ? aw_mod_get(mi) : NULL;
+    char where[320] = " in runtime";
+    if (m)
+        snprintf(where, sizeof where, mi == 0 ? " in PE image" : " in PE image of %s", m->name);
+    fprintf(stderr, "[anywin] %s at address %p (rip=%#lx%s, rva=%#lx)\n", strsignal(sig), si->si_addr, rip, where,
+            m ? (unsigned long)(rip - m->base) : 0UL);
     fprintf(stderr, "[anywin] rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx rsp=%llx rbp=%llx\n",
             uc->uc_mcontext.gregs[REG_RAX], uc->uc_mcontext.gregs[REG_RBX], uc->uc_mcontext.gregs[REG_RCX],
             uc->uc_mcontext.gregs[REG_RDX], uc->uc_mcontext.gregs[REG_RSI], uc->uc_mcontext.gregs[REG_RDI],
@@ -202,7 +158,7 @@ int main(int argc, char **argv, char **envp)
     *(uint16_t *)(peb + 0x120) = 19045; /* OSBuildNumber */
     *(uint32_t *)(peb + 0x124) = 2;     /* VER_PLATFORM_WIN32_NT */
 
-    init_tls_directory();
+    aw_modules_init();  /* module table: TLS indices (before the main thread's TEB) */
     aw_teb_create((uint8_t *)stackaddr + stacksize, stacksize);
     aw_kernel32_init(argc, argv, envp);
     aw_msvcrt_init();
@@ -211,7 +167,7 @@ int main(int argc, char **argv, char **envp)
     /* fault handlers: aw_seh_init() (seh.c) owns SIGSEGV/SIGBUS/SIGILL/SIGFPE */
     signal(SIGPIPE, SIG_IGN);
 
-    run_tls_callbacks(1 /* DLL_PROCESS_ATTACH */);
+    aw_modules_attach_static(); /* static DLLs (DllMain), then the exe's TLS callbacks */
     TRACE("calling entry point %#lx", (unsigned long)__aw_image_entry);
     int ret = ((int(AWCALL *)(void *))(uintptr_t)__aw_image_entry)(peb);
     extern void WINAPI __aw_kernel32_ExitProcess(UINT);
