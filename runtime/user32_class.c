@@ -291,7 +291,7 @@ static BOOL unregister_common(const void *name, HINSTANCE hi, int unicode)
     BOOL ok = FALSE;
     if (c) {
         int in_use = 0;
-        for (int i = 0; i < AW_MAX_WINDOWS && !in_use; i++) {
+        for (int i = 0; i < aw_win_limit && !in_use; i++) {
             aw_win *w = aw_win_slot(i);
             if (w->used && w->cls == c)
                 in_use = 1;

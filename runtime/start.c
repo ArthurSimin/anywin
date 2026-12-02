@@ -86,7 +86,18 @@ static void set_gs(void *p)
         aw_fatal("arch_prctl(ARCH_SET_GS) failed");
 }
 
-DWORD aw_current_tid(void) { return (DWORD)syscall(SYS_gettid); }
+/* The thread id is asked for on hot paths (every wait, critical section, GetCurrentThreadId):
+ * cache it per thread instead of a gettid system call each time. A forked child gets a new id. */
+static __thread DWORD cached_tid;
+static void tid_after_fork(void) { cached_tid = 0; }
+__attribute__((constructor)) static void tid_init(void) { pthread_atfork(NULL, NULL, tid_after_fork); }
+DWORD aw_current_tid(void)
+{
+    DWORD t = cached_tid;
+    if (__builtin_expect(!t, 0))
+        cached_tid = t = (DWORD)syscall(SYS_gettid);
+    return t;
+}
 
 aw_teb *aw_teb_create(void *stack_base, size_t stack_size)
 {

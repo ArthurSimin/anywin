@@ -84,7 +84,7 @@ static int paint_pending(aw_win *w)
 int aw_gen_paint(HWND *out)
 {
     DWORD me = aw_current_tid();
-    for (int i = 0; i < AW_MAX_WINDOWS; i++) {
+    for (int i = 0; i < aw_win_limit; i++) {
         aw_win *w = aw_win_slot(i);
         if (!w->used || w->tid != me || !paint_pending(w))
             continue;
@@ -440,7 +440,7 @@ API(user32, BOOL, LockWindowUpdate, (HWND h))
 void aw_flush_all(void)
 {
     int any = 0;
-    for (int i = 0; i < AW_MAX_WINDOWS; i++) {
+    for (int i = 0; i < aw_win_limit; i++) {
         aw_win *w = aw_win_slot(i);
         if (!w->used || w->destroyed || w->parent || !w->surf || !w->xwin || !w->visible)
             continue;

@@ -1491,6 +1491,7 @@ int aw_wlen(const WCHAR *s);
 
 /* user32_wnd.c */
 aw_win *aw_win_slot(int i);
+extern int aw_win_limit; /* scans of the window slots stop here (user32_wnd.c) */
 aw_win *aw_win_from_hwnd(HWND h);
 aw_win *aw_win_from_xwin(uint32_t xwin);
 int aw_hwnd_valid(HWND h);

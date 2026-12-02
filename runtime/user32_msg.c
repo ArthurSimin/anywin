@@ -258,7 +258,7 @@ static BOOL post_to_window(HWND h, UINT msg, WPARAM wp, LPARAM lp, int unicode)
 API(user32, BOOL, PostMessageA, (HWND h, UINT msg, WPARAM wp, LPARAM lp))
 {
     if (h == HWND_BROADCAST) {
-        for (int i = 0; i < AW_MAX_WINDOWS; i++) {
+        for (int i = 0; i < aw_win_limit; i++) {
             aw_win *w = aw_win_slot(i);
             if (w->used && !w->destroyed && !w->parent && !w->is_desktop)
                 post_to_window(w->hwnd, msg, wp, lp, 0);
@@ -270,7 +270,7 @@ API(user32, BOOL, PostMessageA, (HWND h, UINT msg, WPARAM wp, LPARAM lp))
 API(user32, BOOL, PostMessageW, (HWND h, UINT msg, WPARAM wp, LPARAM lp))
 {
     if (h == HWND_BROADCAST) {
-        for (int i = 0; i < AW_MAX_WINDOWS; i++) {
+        for (int i = 0; i < aw_win_limit; i++) {
             aw_win *w = aw_win_slot(i);
             if (w->used && !w->destroyed && !w->parent && !w->is_desktop)
                 post_to_window(w->hwnd, msg, wp, lp, 1);
@@ -379,7 +379,7 @@ LRESULT aw_send_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp, int unicode)
 API(user32, LRESULT, SendMessageA, (HWND h, UINT msg, WPARAM wp, LPARAM lp))
 {
     if (h == HWND_BROADCAST) {
-        for (int i = 0; i < AW_MAX_WINDOWS; i++) {
+        for (int i = 0; i < aw_win_limit; i++) {
             aw_win *w = aw_win_slot(i);
             if (w->used && !w->destroyed && !w->parent && !w->is_desktop)
                 aw_send_msg(w->hwnd, msg, wp, lp, 0);
@@ -391,7 +391,7 @@ API(user32, LRESULT, SendMessageA, (HWND h, UINT msg, WPARAM wp, LPARAM lp))
 API(user32, LRESULT, SendMessageW, (HWND h, UINT msg, WPARAM wp, LPARAM lp))
 {
     if (h == HWND_BROADCAST) {
-        for (int i = 0; i < AW_MAX_WINDOWS; i++) {
+        for (int i = 0; i < aw_win_limit; i++) {
             aw_win *w = aw_win_slot(i);
             if (w->used && !w->destroyed && !w->parent && !w->is_desktop)
                 aw_send_msg(w->hwnd, msg, wp, lp, 1);
