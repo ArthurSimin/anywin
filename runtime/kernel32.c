@@ -329,8 +329,10 @@ static void std_handles_init(void)
 /* ------------------------------------------------------------------ */
 API(kernel32, HANDLE, GetCurrentProcess, (void)) { return (HANDLE)(intptr_t)-1; }
 API(kernel32, DWORD, GetCurrentProcessId, (void)) { return (DWORD)getpid(); }
+void aw_callcount_dump(void);
 API(kernel32, void, ExitProcess, (UINT code))
 {
+    aw_callcount_dump(); /* --count-calls profiling; no-op otherwise */
     if (aw_gui_atexit)
         aw_gui_atexit();
     aw_modules_process_detach(); /* DllMain(PROCESS_DETACH) of the attached DLLs, reverse order */
@@ -725,8 +727,14 @@ void aw_kernel32_init(int argc, char **argv, char **envp)
 /* ------------------------------------------------------------------ */
 /* last error, time, tick counts                                        */
 /* ------------------------------------------------------------------ */
-API(kernel32, DWORD, GetLastError, (void)) { return aw_get_last_error(); }
-API(kernel32, void, SetLastError, (DWORD e)) { aw_set_last_error(e); }
+/* hot (TlsGetValue/GetLastError pairs in every winpthreads call): read the TEB directly */
+API(kernel32, DWORD, GetLastError, (void))
+{
+    DWORD e;
+    __asm__ volatile("movl %%gs:0x68, %0" : "=r"(e));
+    return e;
+}
+API(kernel32, void, SetLastError, (DWORD e)) { __asm__ volatile("movl %0, %%gs:0x68" : : "r"(e) : "memory"); }
 
 static uint64_t mono_ms(void)
 {

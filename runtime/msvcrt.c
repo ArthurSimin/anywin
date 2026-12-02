@@ -832,31 +832,157 @@ static int have_avx2(void)
     return cached;
 }
 
-API(msvcrt, void *, memcpy, (void *d, const void *s, size_t n))
+/* Fast paths. Every runtime export is ms_abi, so calling a SysV function (glibc) from one
+ * makes GCC save and restore xmm6-xmm15, rsi and rdi around the call: ~25 instructions, more
+ * than the work itself for the short strings and small blocks programs mostly pass (the
+ * SuperTuxKart profile: ~1M calls/s, nearly all under 64 bytes). Small sizes are handled
+ * inline with volatile registers only; larger ones go to glibc through a noinline ms_abi
+ * helper, so only that path pays for the register save. No loop here may be turned back
+ * into a library call, hence no-tree-loop-distribute-patterns. */
+#define CRT_FAST __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#define CRT_SLOW __attribute__((ms_abi, noinline, cold))
+typedef uint64_t u64_ua __attribute__((aligned(1), may_alias));
+typedef uint32_t u32_ua __attribute__((aligned(1), may_alias));
+
+static CRT_SLOW void *slow_memcpy(void *d, const void *s, size_t n)
 {
     if (n >= MEMCPY_AVX2_MIN && n <= MEMCPY_AVX2_MAX && have_avx2())
         return memcpy_avx2(d, s, n);
     return memcpy(d, s, n);
 }
+static CRT_SLOW void *slow_memmove(void *d, const void *s, size_t n) { return memmove(d, s, n); }
+static CRT_SLOW void *slow_memset(void *d, int c, size_t n) { return memset(d, c, n); }
+static CRT_SLOW int slow_memcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
 
-API(msvcrt, void *, memmove, (void *d, const void *s, size_t n))
+/* n <= 64, all loads before any store: also correct for overlapping blocks (memmove) */
+static inline __attribute__((always_inline)) void copy_le64(char *d, const char *s, size_t n)
 {
-    return memmove(d, s, n);
+    if (n <= 16) {
+        if (n >= 8) {
+            uint64_t a = *(const u64_ua *)s, b = *(const u64_ua *)(s + n - 8);
+            *(u64_ua *)d = a;
+            *(u64_ua *)(d + n - 8) = b;
+        } else if (n >= 4) {
+            uint32_t a = *(const u32_ua *)s, b = *(const u32_ua *)(s + n - 4);
+            *(u32_ua *)d = a;
+            *(u32_ua *)(d + n - 4) = b;
+        } else if (n) {
+            char a = s[0], b = s[n / 2], c = s[n - 1];
+            d[0] = a;
+            d[n / 2] = b;
+            d[n - 1] = c;
+        }
+    } else if (n <= 32) {
+        __m128i a = _mm_loadu_si128((const __m128i *)s), b = _mm_loadu_si128((const __m128i *)(s + n - 16));
+        _mm_storeu_si128((__m128i *)d, a);
+        _mm_storeu_si128((__m128i *)(d + n - 16), b);
+    } else {
+        __m128i a = _mm_loadu_si128((const __m128i *)s), b = _mm_loadu_si128((const __m128i *)(s + 16));
+        __m128i c = _mm_loadu_si128((const __m128i *)(s + n - 32)), e = _mm_loadu_si128((const __m128i *)(s + n - 16));
+        _mm_storeu_si128((__m128i *)d, a);
+        _mm_storeu_si128((__m128i *)(d + 16), b);
+        _mm_storeu_si128((__m128i *)(d + n - 32), c);
+        _mm_storeu_si128((__m128i *)(d + n - 16), e);
+    }
 }
 
-API(msvcrt, void *, memset, (void *d, int c, size_t n))
+/* 64 < n <= 256, forward; correct for overlap when d is below s (memmove's forward case) */
+static inline __attribute__((always_inline)) void copy_fwd_le256(char *d, const char *s, size_t n)
 {
-    return memset(d, c, n);
+    __m128i tail = _mm_loadu_si128((const __m128i *)(s + n - 16));
+    for (size_t i = 0; i + 16 < n; i += 16)
+        _mm_storeu_si128((__m128i *)(d + i), _mm_loadu_si128((const __m128i *)(s + i)));
+    _mm_storeu_si128((__m128i *)(d + n - 16), tail);
 }
 
-API(msvcrt, int, memcmp, (const void *a, const void *b, size_t n))
+CRT_FAST API(msvcrt, void *, memcpy, (void *d, const void *s, size_t n))
 {
-    return memcmp(a, b, n);
+    if (n <= 64) {
+        copy_le64(d, s, n);
+        return d;
+    }
+    if (n <= 256) {
+        copy_fwd_le256(d, s, n);
+        return d;
+    }
+    return slow_memcpy(d, s, n);
 }
 
-API(msvcrt, size_t, strlen, (const char *s))
+CRT_FAST API(msvcrt, void *, memmove, (void *d, const void *s, size_t n))
 {
-    return strlen(s);
+    if (n <= 64) {
+        copy_le64(d, s, n);
+        return d;
+    }
+    if (n <= 256 && (uintptr_t)d - (uintptr_t)s >= n) { /* d below s, or no overlap */
+        copy_fwd_le256(d, s, n);
+        return d;
+    }
+    return slow_memmove(d, s, n);
+}
+
+CRT_FAST API(msvcrt, void *, memset, (void *d, int c, size_t n))
+{
+    char *p = d;
+    if (n <= 16) {
+        uint64_t v = (uint8_t)c * 0x0101010101010101ull;
+        if (n >= 8) {
+            *(u64_ua *)p = v;
+            *(u64_ua *)(p + n - 8) = v;
+        } else if (n >= 4) {
+            *(u32_ua *)p = (uint32_t)v;
+            *(u32_ua *)(p + n - 4) = (uint32_t)v;
+        } else if (n) {
+            p[0] = (char)c;
+            p[n / 2] = (char)c;
+            p[n - 1] = (char)c;
+        }
+        return d;
+    }
+    if (n <= 256) {
+        __m128i v = _mm_set1_epi8((char)c);
+        for (size_t i = 0; i + 16 < n; i += 16)
+            _mm_storeu_si128((__m128i *)(p + i), v);
+        _mm_storeu_si128((__m128i *)(p + n - 16), v);
+        return d;
+    }
+    return slow_memset(d, c, n);
+}
+
+CRT_FAST API(msvcrt, int, memcmp, (const void *a, const void *b, size_t n))
+{
+    if (n > 256)
+        return slow_memcmp(a, b, n);
+    const unsigned char *x = a, *y = b;
+    for (; n >= 8; n -= 8, x += 8, y += 8) {
+        uint64_t u = *(const u64_ua *)x, v = *(const u64_ua *)y;
+        if (u != v) {
+            u = __builtin_bswap64(u);
+            v = __builtin_bswap64(v);
+            return u < v ? -1 : 1;
+        }
+    }
+    for (; n; n--, x++, y++)
+        if (*x != *y)
+            return *x < *y ? -1 : 1;
+    return 0;
+}
+
+CRT_FAST API(msvcrt, size_t, strlen, (const char *s))
+{
+    /* aligned 16-byte loads never cross a page, so reading past the terminator is safe */
+    const char *p = (const char *)((uintptr_t)s & ~(uintptr_t)15);
+    const __m128i z = _mm_setzero_si128();
+    unsigned m = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_load_si128((const __m128i *)p), z));
+    m >>= (uintptr_t)s & 15;
+    if (m)
+        return (size_t)__builtin_ctz(m);
+    for (;;) {
+        p += 16;
+        m = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_load_si128((const __m128i *)p), z));
+        if (m)
+            return (size_t)(p - s) + __builtin_ctz(m);
+    }
 }
 
 API(msvcrt, size_t, wcslen, (const WCHAR *s))
@@ -888,9 +1014,30 @@ API(msvcrt, char *, strcat, (char *d, const char *s))
     return strcat(d, s);
 }
 
-API(msvcrt, int, strcmp, (const char *a, const char *b))
+CRT_FAST API(msvcrt, int, strcmp, (const char *a, const char *b))
 {
-    return strcmp(a, b);
+    /* 8 bytes at a time while neither pointer can cross a page boundary in the next 8 */
+    const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
+    for (;;) {
+        if (((uintptr_t)x & 4095) <= 4088 && ((uintptr_t)y & 4095) <= 4088) {
+            uint64_t u = *(const u64_ua *)x, v = *(const u64_ua *)y;
+            uint64_t zero = (u - 0x0101010101010101ull) & ~u & 0x8080808080808080ull;
+            if (u == v && !zero) {
+                x += 8;
+                y += 8;
+                continue;
+            }
+        }
+        for (int i = 0; i < 8; i++) {
+            unsigned c = x[i], e = y[i];
+            if (c != e)
+                return c < e ? -1 : 1;
+            if (!c)
+                return 0;
+        }
+        x += 8;
+        y += 8;
+    }
 }
 
 API(msvcrt, int, strncmp, (const char *a, const char *b, size_t n))

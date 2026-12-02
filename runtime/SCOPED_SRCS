@@ -80,3 +80,4 @@ runtime/setupapi.c
 runtime/opengl32.c
 runtime/opengl32_thunks.c
 runtime/gl_glue.c
+runtime/callcount.c

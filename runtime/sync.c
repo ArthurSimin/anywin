@@ -35,7 +35,23 @@ struct aw_object {
     /* other */
     void *ext;
     char *name;
+    /* threads blocked in aw_wait_multiple on this object (under wait_lock) */
+    struct wnode *wq;
 };
+
+/* Waits: a waiting thread registers one node per object it waits for and sleeps on its own futex
+ * word; signaling an object wakes only the threads registered on it (no process-wide broadcast,
+ * which woke every waiting thread on every SetEvent/ReleaseSemaphore). signal_all() still wakes
+ * everyone, for state changes not tied to one object (aw_wait_unlock users). */
+struct waiter {
+    volatile int wake;
+    struct waiter *next, *prev; /* all_waiters */
+};
+struct wnode {
+    struct waiter *w;
+    struct wnode *next, *prev;
+};
+static struct waiter *all_waiters;
 
 #define MAX_HANDLES 65536
 static aw_object *handles[MAX_HANDLES];
@@ -95,6 +111,7 @@ int aw_handle_fd(HANDLE h)
 
 /* accessors used by file.c */
 static void signal_all(void);
+static void wake_obj(aw_object *o);
 int aw_obj_fd(aw_object *o) { return o->fd; }
 void aw_obj_set_fd(aw_object *o, int fd) { o->fd = fd; }
 int aw_obj_type(aw_object *o) { return o->type; }
@@ -108,7 +125,7 @@ void aw_obj_signal(aw_object *o)
 {
     pthread_mutex_lock(&wait_lock);
     o->signaled = 1;
-    signal_all();
+    wake_obj(o);
     pthread_mutex_unlock(&wait_lock);
 }
 int aw_obj_is_signaled(aw_object *o)
@@ -192,9 +209,27 @@ static __thread HANDLE self_thread_handle;
 extern void aw_thread_detach(void);
 extern void aw_fls_thread_exit(void);
 
+static void futex_wake(volatile int *addr, int n);
+static void futex_wait(volatile int *addr, int val, const struct timespec *rel);
+
+/* under wait_lock */
+static void wake_waiter(struct waiter *w)
+{
+    if (!w->wake) {
+        w->wake = 1;
+        futex_wake(&w->wake, 1);
+    }
+}
+static void wake_obj(aw_object *o)
+{
+    for (struct wnode *n = o->wq; n; n = n->next)
+        wake_waiter(n->w);
+}
 static void signal_all(void)
 {
-    pthread_cond_broadcast(&wait_cond);
+    pthread_cond_broadcast(&wait_cond); /* threads created suspended (thread_start) */
+    for (struct waiter *w = all_waiters; w; w = w->next)
+        wake_waiter(w);
 }
 
 static void *thread_start(void *p)
@@ -271,7 +306,7 @@ API(kernel32, void, ExitThread, (DWORD code))
         pthread_mutex_lock(&wait_lock);
         o->exit_code = code;
         o->finished = 1;
-        signal_all();
+        wake_obj(o);
         pthread_mutex_unlock(&wait_lock);
     }
     pthread_exit(NULL);
@@ -315,7 +350,7 @@ API(kernel32, BOOL, TerminateThread, (HANDLE h, DWORD code))
     pthread_mutex_lock(&wait_lock);
     o->exit_code = code;
     o->finished = 1;
-    signal_all();
+    wake_obj(o);
     pthread_mutex_unlock(&wait_lock);
     return TRUE;
 }
@@ -451,7 +486,7 @@ API(kernel32, BOOL, SetEvent, (HANDLE h))
         return FALSE;
     pthread_mutex_lock(&wait_lock);
     o->signaled = 1;
-    signal_all();
+    wake_obj(o);
     pthread_mutex_unlock(&wait_lock);
     return TRUE;
 }
@@ -523,7 +558,7 @@ API(kernel32, BOOL, ReleaseMutex, (HANDLE h))
     }
     if (--o->recursion == 0) {
         o->owner = 0;
-        signal_all();
+        wake_obj(o);
     }
     pthread_mutex_unlock(&wait_lock);
     return TRUE;
@@ -573,7 +608,7 @@ API(kernel32, BOOL, ReleaseSemaphore, (HANDLE h, LONG n, LONG *prev))
         return FALSE;
     }
     o->count += n;
-    signal_all();
+    wake_obj(o);
     pthread_mutex_unlock(&wait_lock);
     return TRUE;
 }
@@ -614,15 +649,11 @@ static int check_obj(aw_object *o, int acquire)
 
 extern int aw_process_poll(aw_object *o); /* for child processes */
 
-static void deadline_from(DWORD ms, struct timespec *ts)
+static int64_t mono_ns(void)
 {
-    clock_gettime(CLOCK_REALTIME, ts);
-    ts->tv_sec += ms / 1000;
-    ts->tv_nsec += (long)(ms % 1000) * 1000000;
-    if (ts->tv_nsec >= 1000000000) {
-        ts->tv_sec++;
-        ts->tv_nsec -= 1000000000;
-    }
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
 DWORD aw_wait_multiple(DWORD n, const HANDLE *hs, BOOL all, DWORD ms)
@@ -632,6 +663,7 @@ DWORD aw_wait_multiple(DWORD n, const HANDLE *hs, BOOL all, DWORD ms)
         aw_set_last_error(87);
         return (DWORD)-1;
     }
+    int has_proc = 0;
     for (DWORD i = 0; i < n; i++) {
         HANDLE h = hs[i];
         if (h == (HANDLE)-2)
@@ -641,15 +673,19 @@ DWORD aw_wait_multiple(DWORD n, const HANDLE *hs, BOOL all, DWORD ms)
             aw_set_last_error(6);
             return (DWORD)-1;
         }
+        has_proc |= objs[i]->type == H_PROCESS;
     }
-    struct timespec dl;
-    if (ms != 0xffffffff)
-        deadline_from(ms, &dl);
+    int64_t deadline = ms == 0xffffffff ? -1 : mono_ns() + (int64_t)ms * 1000000;
+    struct waiter me = {0};
+    struct wnode nodes[64];
+    int registered = 0;
+    DWORD ret = 258; /* WAIT_TIMEOUT */
     pthread_mutex_lock(&wait_lock);
     for (;;) {
-        for (DWORD i = 0; i < n; i++)
-            if (objs[i]->type == H_PROCESS && !objs[i]->finished)
-                aw_process_poll(objs[i]);
+        if (has_proc)
+            for (DWORD i = 0; i < n; i++)
+                if (objs[i]->type == H_PROCESS && !objs[i]->finished)
+                    aw_process_poll(objs[i]);
         if (all) {
             DWORD ok = 0;
             for (DWORD i = 0; i < n; i++)
@@ -657,48 +693,69 @@ DWORD aw_wait_multiple(DWORD n, const HANDLE *hs, BOOL all, DWORD ms)
             if (ok == n) {
                 for (DWORD i = 0; i < n; i++)
                     check_obj(objs[i], 1);
-                pthread_mutex_unlock(&wait_lock);
-                return 0;
+                ret = 0;
+                break;
             }
         } else {
-            for (DWORD i = 0; i < n; i++)
-                if (check_obj(objs[i], 1)) {
-                    pthread_mutex_unlock(&wait_lock);
-                    return i;
-                }
+            DWORD i = 0;
+            while (i < n && !check_obj(objs[i], 1))
+                i++;
+            if (i < n) {
+                ret = i;
+                break;
+            }
         }
         if (ms == 0)
             break;
-        int has_proc = 0;
-        for (DWORD i = 0; i < n; i++)
-            has_proc |= objs[i]->type == H_PROCESS;
-        if (has_proc) {
-            /* processes are polled; wake up periodically */
-            struct timespec t;
-            deadline_from(10, &t);
-            if (ms != 0xffffffff && (t.tv_sec > dl.tv_sec || (t.tv_sec == dl.tv_sec && t.tv_nsec > dl.tv_nsec)))
-                t = dl;
-            pthread_cond_timedwait(&wait_cond, &wait_lock, &t);
-            if (ms != 0xffffffff) {
-                struct timespec now;
-                clock_gettime(CLOCK_REALTIME, &now);
-                if (now.tv_sec > dl.tv_sec || (now.tv_sec == dl.tv_sec && now.tv_nsec >= dl.tv_nsec))
-                    break;
-            }
-        } else if (ms == 0xffffffff) {
-            pthread_cond_wait(&wait_cond, &wait_lock);
-        } else if (pthread_cond_timedwait(&wait_cond, &wait_lock, &dl) == ETIMEDOUT) {
-            /* final check */
-            for (DWORD i = 0; i < n && !all; i++)
-                if (check_obj(objs[i], 1)) {
-                    pthread_mutex_unlock(&wait_lock);
-                    return i;
-                }
-            break;
+        int64_t rel = -1;
+        if (deadline >= 0) {
+            rel = deadline - mono_ns();
+            if (rel <= 0)
+                break;
         }
+        if (has_proc && (rel < 0 || rel > 10000000))
+            rel = 10000000; /* child processes are polled every 10 ms */
+        if (!registered) {
+            for (DWORD i = 0; i < n; i++) {
+                nodes[i].w = &me;
+                nodes[i].prev = NULL;
+                nodes[i].next = objs[i]->wq;
+                if (objs[i]->wq)
+                    objs[i]->wq->prev = &nodes[i];
+                objs[i]->wq = &nodes[i];
+            }
+            me.prev = NULL;
+            me.next = all_waiters;
+            if (all_waiters)
+                all_waiters->prev = &me;
+            all_waiters = &me;
+            registered = 1;
+        }
+        me.wake = 0;
+        pthread_mutex_unlock(&wait_lock);
+        struct timespec ts = {(time_t)(rel / 1000000000), (long)(rel % 1000000000)};
+        futex_wait(&me.wake, 0, rel >= 0 ? &ts : NULL);
+        pthread_mutex_lock(&wait_lock);
+    }
+    if (registered) {
+        for (DWORD i = 0; i < n; i++) {
+            struct wnode *x = &nodes[i];
+            if (x->prev)
+                x->prev->next = x->next;
+            else
+                objs[i]->wq = x->next;
+            if (x->next)
+                x->next->prev = x->prev;
+        }
+        if (me.prev)
+            me.prev->next = me.next;
+        else
+            all_waiters = me.next;
+        if (me.next)
+            me.next->prev = me.prev;
     }
     pthread_mutex_unlock(&wait_lock);
-    return 258; /* WAIT_TIMEOUT */
+    return ret;
 }
 
 void aw_wait_signal(void)
@@ -849,44 +906,67 @@ API(kernel32, void, LeaveCriticalSection, (CRITICAL_SECTION * cs))
     }
 }
 
-/* SRW locks: one pointer-sized word.  Simple implementation:
- * bit 0 = exclusive held, bits 1.. = reader count*2 ; waiters spin on futex */
+/* SRW locks: one pointer-sized word = {word, seq}.
+ * word: bit 0 exclusive owner, bits 1..30 reader count * 2, bit 31 "a thread may be sleeping".
+ * Sleepers wait on seq; a release only bumps seq and makes the futex call when bit 31 is set,
+ * so uncontended acquire/release stays in user space. */
 typedef struct { volatile int word; volatile int seq; } SRW;
+#define SRW_WAITERS ((int)0x80000000u)
+
+static void srw_sleep(SRW *s, int w, int seq)
+{
+    /* publish that we sleep; if the word moved meanwhile, retry instead */
+    if (!(w & SRW_WAITERS) && !__sync_bool_compare_and_swap(&s->word, w, w | SRW_WAITERS))
+        return;
+    futex_wait(&s->seq, seq, NULL);
+}
+static void srw_wake(SRW *s)
+{
+    __sync_fetch_and_add(&s->seq, 1);
+    futex_wake(&s->seq, 0x7fffffff);
+}
 
 API(kernel32, void, InitializeSRWLock, (void **l)) { *l = NULL; }
 API(kernel32, void, AcquireSRWLockExclusive, (void **l))
 {
     SRW *s = (SRW *)l;
+    if (__sync_bool_compare_and_swap(&s->word, 0, 1))
+        return;
     for (;;) {
-        if (__sync_bool_compare_and_swap(&s->word, 0, 1))
-            return;
-        int seq = s->seq;
-        if (s->word != 0)
-            futex_wait(&s->seq, seq, NULL);
+        int seq = __atomic_load_n(&s->seq, __ATOMIC_SEQ_CST); /* before the word (see srw_sleep) */
+        int w = __atomic_load_n(&s->word, __ATOMIC_SEQ_CST);
+        if (!(w & ~SRW_WAITERS)) {
+            if (__sync_bool_compare_and_swap(&s->word, w, w | 1))
+                return;
+            continue;
+        }
+        srw_sleep(s, w, seq);
     }
 }
 API(kernel32, BYTE, TryAcquireSRWLockExclusive, (void **l))
 {
     SRW *s = (SRW *)l;
-    return __sync_bool_compare_and_swap(&s->word, 0, 1);
+    int w = s->word;
+    return !(w & ~SRW_WAITERS) && __sync_bool_compare_and_swap(&s->word, w, w | 1);
 }
 API(kernel32, void, ReleaseSRWLockExclusive, (void **l))
 {
     SRW *s = (SRW *)l;
-    s->word = 0;
-    __sync_fetch_and_add(&s->seq, 1);
-    futex_wake(&s->seq, 0x7fffffff);
+    if (__atomic_exchange_n(&s->word, 0, __ATOMIC_SEQ_CST) & SRW_WAITERS)
+        srw_wake(s);
 }
 API(kernel32, void, AcquireSRWLockShared, (void **l))
 {
     SRW *s = (SRW *)l;
     for (;;) {
-        int w = s->word;
-        if (!(w & 1) && __sync_bool_compare_and_swap(&s->word, w, w + 2))
-            return;
-        int seq = s->seq;
-        if (s->word & 1)
-            futex_wait(&s->seq, seq, NULL);
+        int seq = __atomic_load_n(&s->seq, __ATOMIC_SEQ_CST);
+        int w = __atomic_load_n(&s->word, __ATOMIC_SEQ_CST);
+        if (!(w & 1)) {
+            if (__sync_bool_compare_and_swap(&s->word, w, w + 2))
+                return;
+            continue;
+        }
+        srw_sleep(s, w, seq);
     }
 }
 API(kernel32, BYTE, TryAcquireSRWLockShared, (void **l))
@@ -898,27 +978,34 @@ API(kernel32, BYTE, TryAcquireSRWLockShared, (void **l))
 API(kernel32, void, ReleaseSRWLockShared, (void **l))
 {
     SRW *s = (SRW *)l;
-    if (__sync_sub_and_fetch(&s->word, 2) == 0) {
-        __sync_fetch_and_add(&s->seq, 1);
-        futex_wake(&s->seq, 0x7fffffff);
-    }
+    int w = __sync_sub_and_fetch(&s->word, 2);
+    if (w == SRW_WAITERS && __sync_bool_compare_and_swap(&s->word, SRW_WAITERS, 0))
+        srw_wake(s);
 }
 
-/* condition variables: pointer-sized word used as sequence counter */
+/* condition variables: pointer-sized word = {seq, sleepers}; a wake makes the futex call only
+ * when a thread sleeps (sleepers is raised before seq is read, both sequentially consistent). */
+typedef struct { volatile int seq; volatile int sleepers; } CV;
 API(kernel32, void, InitializeConditionVariable, (void **cv)) { *cv = NULL; }
 API(kernel32, void, WakeConditionVariable, (void **cv))
 {
-    __sync_fetch_and_add((volatile int *)cv, 1);
-    futex_wake((volatile int *)cv, 1);
+    CV *c = (CV *)cv;
+    __atomic_add_fetch(&c->seq, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&c->sleepers, __ATOMIC_SEQ_CST))
+        futex_wake(&c->seq, 1);
 }
 API(kernel32, void, WakeAllConditionVariable, (void **cv))
 {
-    __sync_fetch_and_add((volatile int *)cv, 1);
-    futex_wake((volatile int *)cv, 0x7fffffff);
+    CV *c = (CV *)cv;
+    __atomic_add_fetch(&c->seq, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&c->sleepers, __ATOMIC_SEQ_CST))
+        futex_wake(&c->seq, 0x7fffffff);
 }
 static BOOL cv_wait(void **cv, DWORD ms, void (*unlock)(void *), void (*lock)(void *), void *arg)
 {
-    int seq = *(volatile int *)cv;
+    CV *c = (CV *)cv;
+    __atomic_add_fetch(&c->sleepers, 1, __ATOMIC_SEQ_CST);
+    int seq = __atomic_load_n(&c->seq, __ATOMIC_SEQ_CST);
     unlock(arg);
     struct timespec ts, *pts = NULL;
     if (ms != 0xffffffff) {
@@ -926,8 +1013,9 @@ static BOOL cv_wait(void **cv, DWORD ms, void (*unlock)(void *), void (*lock)(vo
         ts.tv_nsec = (long)(ms % 1000) * 1000000;
         pts = &ts;
     }
-    long r = syscall(SYS_futex, cv, FUTEX_WAIT_PRIVATE, seq, pts, NULL, 0);
+    long r = syscall(SYS_futex, &c->seq, FUTEX_WAIT_PRIVATE, seq, pts, NULL, 0);
     int timedout = r == -1 && errno == ETIMEDOUT;
+    __atomic_sub_fetch(&c->sleepers, 1, __ATOMIC_SEQ_CST);
     lock(arg);
     if (timedout) {
         aw_set_last_error(1460); /* ERROR_TIMEOUT */
@@ -1064,6 +1152,12 @@ static void **tls_slot(DWORD i)
 }
 API(kernel32, void *, TlsGetValue, (DWORD i))
 {
+    if (__builtin_expect(i < 64, 1)) { /* TEB TlsSlots at 0x1480; success clears the last error */
+        void *v;
+        __asm__ volatile("movq %%gs:0x1480(,%1,8), %0\n\tmovl $0, %%gs:0x68"
+                         : "=r"(v) : "r"((uint64_t)i) : "memory");
+        return v;
+    }
     if (i >= 1088) {
         aw_set_last_error(87);
         return NULL;

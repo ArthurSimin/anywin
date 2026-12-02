@@ -61,6 +61,7 @@ run core_combo    --tool x86_64-w64-mingw32-gcc -- "$root/tests/core_combo.sh" "
 run dll_basic     --tool x86_64-w64-mingw32-gcc -- "$root/tests/dll_basic.sh" "$build"
 run dll_tls       --tool x86_64-w64-mingw32-gcc -- "$root/tests/dll_tls.sh" "$build"
 run dll_regress      --tool Xvfb -- "$root/tests/dll_regress.sh" "$build"
+run perf_rt       --tool x86_64-w64-mingw32-gcc -- "$root/tests/perf_rt.sh" "$build"
 
 echo "---- pass=$pass fail=$fail skip=$skip"
 [ $fail -eq 0 ]

@@ -228,7 +228,7 @@ API(user32, BOOL, GetClipCursor, (RECT *r))
 /* The visible top-level window whose client area contains `r` (the window SDL clips to). */
 static aw_win *window_for_clip(const RECT *r)
 {
-    for (int i = 0; i < AW_MAX_WINDOWS; i++) {
+    for (int i = 0; i < aw_win_limit; i++) {
         aw_win *w = aw_win_slot(i);
         if (!w || !w->used || w->parent || w->destroyed || !w->xwin || !w->visible || w->minimized)
             continue;

@@ -592,7 +592,7 @@ API(user32, HWND, ChildWindowFromPointEx, (HWND p, POINT pt, UINT flags))
 
 API(user32, HWND, WindowFromPoint, (POINT pt))
 {
-    for (int i = 0; i < AW_MAX_WINDOWS; i++) {
+    for (int i = 0; i < aw_win_limit; i++) {
         aw_win *t = aw_win_slot(i);
         if (!t->used || t->destroyed || t->parent || t->is_desktop || t->is_message || !t->visible)
             continue;

@@ -45,6 +45,19 @@ Rules: only general Win32 mechanisms, never application-specific behavior
 
 Not there yet: COM beyond the basics, joysticks and haptics, IME, overlapped I/O, Direct3D.
 
+## Profiling
+
+```sh
+ANYWIN_KEEP_SYMBOLS=1 build/anywin --count-calls app.exe -o app   # keep symbols, count runtime calls
+tools/prof/record.sh -n run1 ./app                                # perf + LBR call stacks, compressed
+tools/prof/attribute.py build/prof/run1                           # program vs anywin vs GL driver
+tools/prof/report.sh build/prof/run1 --stdio                      # perf report with names for the PE code
+```
+
+`record.sh` writes `build/prof/NAME/`: `perf.data`, `calls.txt` (calls per runtime function) and a
+copy of the program with function names for the exe and DLLs, taken from their PDBs, exports and
+`.pdata` (`tools/prof/pe_syms.py`). For kernel time too, run `sudo sysctl kernel.perf_event_paranoid=1` first.
+
 ## Progress
 
 [![Windows APIs implemented](docs/img/badge-api-e7610f0e61.svg)](docs/COVERAGE.md)

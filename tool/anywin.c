@@ -163,6 +163,10 @@ typedef struct {
 static Module *mods;
 static int nmods, cmods;
 static char *provided;      /* "__aw_..." symbols of the runtime, one per line */
+static char *provided_code; /* the subset that is code (nm type T/t/W/i), one per line */
+static int opt_count_calls; /* --count-calls: route runtime imports through counting thunks */
+static char **cc_syms;      /* --count-calls: one counter per distinct runtime symbol */
+static int ncc_syms, ccc_syms;
 static char **dll_dirs;     /* [0] = the exe's folder, then --dll-path DIR */
 static int ndll_dirs;
 static DllFile *dllfiles;
@@ -187,6 +191,39 @@ static int runtime_has(const char *sym)
         s = e + 1;
     }
     return 0;
+}
+
+static int list_has(const char *list, const char *sym)
+{
+    size_t n = strlen(sym);
+    for (const char *s = list; s && *s;) {
+        const char *e = strchr(s, '\n');
+        size_t len = e ? (size_t)(e - s) : strlen(s);
+        if (len == n && !memcmp(s, sym, n))
+            return 1;
+        if (!e)
+            break;
+        s = e + 1;
+    }
+    return 0;
+}
+
+/* --count-calls: index of the counter of a runtime function import, or -1 (data, stub, ...) */
+static int count_index(const char *sym)
+{
+    if (!opt_count_calls)
+        return -1;
+    for (int i = 0; i < ncc_syms; i++)
+        if (!strcmp(cc_syms[i], sym))
+            return i;
+    if (!list_has(provided_code, sym))
+        return -1;
+    if (ncc_syms == ccc_syms) {
+        ccc_syms = ccc_syms ? ccc_syms * 2 : 256;
+        cc_syms = realloc(cc_syms, ccc_syms * sizeof *cc_syms);
+    }
+    cc_syms[ncc_syms] = (char *)sym;
+    return ncc_syms++;
 }
 
 static int ns_has_symbols(const char *ns)
@@ -970,6 +1007,8 @@ static void emit_range(FILE *o, const char *bin, const Module *m, uint32_t start
             const Import *im = &m->imps[k];
             if (im->abs)
                 fprintf(o, "\t.quad 0x%llx\n", (unsigned long long)(mods[im->target].base + im->rva));
+            else if (count_index(im->sym) >= 0)
+                fprintf(o, "\t.quad __aw_cc_thunk%d\n", count_index(im->sym));
             else {
                 fprintf(o, "\t.quad ");
                 emit_quoted(o, im->sym);
@@ -1079,6 +1118,31 @@ static void emit_table(FILE *o)
 }
 
 /* weak fallbacks for every system symbol the modules import, de-duplicated */
+/* --count-calls: thunk i = "incq counter i; jmp runtime function". Counters sit on their own
+ * cache lines and are not atomic (approximate under contention, never a lock). The runtime
+ * (aw_callcount_dump) writes them out at exit. */
+static void emit_call_counters(FILE *o)
+{
+    if (!opt_count_calls)
+        return;
+    fprintf(o, "\t.text\n");
+    for (int i = 0; i < ncc_syms; i++) {
+        fprintf(o, "\t.p2align 4\n__aw_cc_thunk%d:\n\tincq __aw_callcount_ctr+%d(%%rip)\n\tjmp ", i, i * 64);
+        emit_quoted(o, cc_syms[i]);
+        fprintf(o, "\n");
+    }
+    fprintf(o, "\t.bss\n\t.p2align 6\n\t.globl __aw_callcount_ctr\n__aw_callcount_ctr:\n\t.zero %d\n",
+            ncc_syms * 64 + 64);
+    fprintf(o, "\t.section .rodata\n\t.p2align 3\n\t.globl __aw_callcount_n\n__aw_callcount_n:\n\t.quad %d\n",
+            ncc_syms);
+    fprintf(o, "\t.globl __aw_callcount_names\n__aw_callcount_names:\n");
+    for (int i = 0; i < ncc_syms; i++)
+        fprintf(o, "\t.quad .Lccname%d\n", i);
+    fprintf(o, "\t.section .rodata.str1.1,\"aMS\",@progbits,1\n");
+    for (int i = 0; i < ncc_syms; i++)
+        fprintf(o, ".Lccname%d:\n\t.asciz \"%s\"\n", i, cc_syms[i]);
+}
+
 static void emit_stubs(FILE *o)
 {
     fprintf(o, "\t.text\n");
@@ -1185,6 +1249,8 @@ static void usage(void)
             "  -o FILE         output ELF path (default: input name without .exe)\n"
             "  -r FILE         runtime object (default: libanywin.o next to anywin)\n"
             "  --keep          keep intermediate files\n"
+            "  --count-calls   count calls into each runtime function (profiling); the counts are\n"
+            "                  written at exit to $ANYWIN_CALLS_OUT (default /tmp/anywin-calls.<pid>.txt)\n"
             "  --list          list modules (why included) and imports, and whether the runtime implements them\n"
             "  --no-dlls       relink only the exe (no DLL discovery, no string scan)\n"
             "  --dll-path DIR  also search DIR for DLLs (repeatable)\n"
@@ -1220,6 +1286,8 @@ int main(int argc, char **argv)
             link_dynamic = 1;
         else if (!strcmp(argv[i], "--bundle-all"))
             opt_bundle_all = 1;
+        else if (!strcmp(argv[i], "--count-calls"))
+            opt_count_calls = 1;
         else if (!strcmp(argv[i], "--dll-path") && i + 1 < argc) {
             dll_paths = realloc(dll_paths, (ndll_paths + 1) * sizeof *dll_paths);
             dll_paths[ndll_paths++] = argv[++i];
@@ -1266,15 +1334,22 @@ int main(int argc, char **argv)
         FILE *p = popen(cmd, "r");
         if (p) {
             size_t len = 0;
+            size_t clen = 0;
             FILE *m = open_memstream(&provided, &len);
+            FILE *mc = open_memstream(&provided_code, &clen);
             char line[1024];
             while (fgets(line, sizeof line, p)) {
                 char *s = strrchr(line, ' ');
-                if (s && !strncmp(s + 1, "__aw_", 5))
+                if (s && !strncmp(s + 1, "__aw_", 5)) {
                     fputs(s + 1, m);
+                    if (s - line >= 2 && strchr("TtWi", s[-1]))
+                        fputs(s + 1, mc);
+                }
             }
             fputc(0, m);
             fclose(m);
+            fputc(0, mc);
+            fclose(mc);
             pclose(p);
         }
     }
@@ -1379,6 +1454,7 @@ int main(int argc, char **argv)
             (unsigned long long)(mods[0].base + mods[0].entry_rva));
     fprintf(o, "\t.globl __aw_image_subsystem\n__aw_image_subsystem:\n\t.long %d\n", mods[0].subsystem);
     emit_table(o);
+    emit_call_counters(o);
     emit_stubs(o);
     fprintf(o, "\t.section .note.GNU-stack,\"\",@progbits\n");
     fclose(o);

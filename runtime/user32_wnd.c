@@ -20,6 +20,9 @@ HWND aw_desktop_hwnd;
 #define ERR_GEN_FAILURE 31
 
 static aw_win g_windows[AW_MAX_WINDOWS];
+/* 1 + the highest slot ever allocated: scans of g_windows stop here (slots are reused from the
+ * bottom, so this stays small). Only grows; written under aw_wnd_lock. */
+int aw_win_limit;
 static int g_cascade;
 static int g_init_state; /* 0 not started, 1 running (recursive calls return), 2 done */
 
@@ -43,7 +46,7 @@ aw_win *aw_win_from_xwin(uint32_t xwin)
 {
     if (!xwin)
         return NULL;
-    for (int i = 0; i < AW_MAX_WINDOWS; i++)
+    for (int i = 0; i < aw_win_limit; i++)
         if (g_windows[i].used && !g_windows[i].destroyed && g_windows[i].xwin == xwin)
             return &g_windows[i];
     return NULL;
@@ -78,6 +81,8 @@ aw_win *aw_win_alloc(void)
         w->hwnd = (HWND)(uintptr_t)(((uint32_t)gen << 16) | ((uint32_t)i << 4) | 8u);
         w->tid = aw_current_tid();
         w->enabled = 1;
+        if (i >= aw_win_limit)
+            aw_win_limit = i + 1;
         rgn_init(&w->update);
         rgn_init(&w->clip);
         pthread_mutex_unlock(&aw_wnd_lock);
@@ -537,7 +542,7 @@ void aw_timers_kill_for(HWND h);
 
 void aw_destroy_owned(HWND owner)
 {
-    for (int i = 0; i < AW_MAX_WINDOWS; i++) {
+    for (int i = 0; i < aw_win_limit; i++) {
         aw_win *w = &g_windows[i];
         if (w->used && !w->destroyed && !w->parent && w->owner == owner && !w->is_desktop)
             aw_destroy_window_internal(w);
@@ -988,10 +993,10 @@ static HWND find_window(HWND parent, HWND after, const void *cls, const WCHAR *t
     }
     int from = 0;
     if (start) {
-        for (int i = 0; i < AW_MAX_WINDOWS; i++)
+        for (int i = 0; i < aw_win_limit; i++)
             if (&g_windows[i] == start) { from = i + 1; break; }
     }
-    for (int i = from; i < AW_MAX_WINDOWS; i++) {
+    for (int i = from; i < aw_win_limit; i++) {
         aw_win *w = &g_windows[i];
         if (!w->used || w->destroyed || w->parent || w->is_desktop || w->is_message) continue;
         if (top_matches(w, cls, title, cls_unicode, NULL)) return w->hwnd;
