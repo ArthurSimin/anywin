@@ -21,11 +21,22 @@ typedef struct {
     unsigned char hold[65536];
     size_t hold_len;
     int hs, err;
+    int alpn_http11; /* the offer recorded by SSL_set_alpn_protos contained "http/1.1" */
 } ssl_t;
 
 typedef struct {
     int unused;
 } ctx_t;
+
+/* Observability for tests/schannel_probe.c: how many records SSL_write has committed, and how many
+ * recorded ALPN offers carried "http/1.1". */
+EXPORT int fake_writes;
+static int fake_alpn_h11_offers;
+
+EXPORT int WINAPI fake_alpn_offered(void)
+{
+    return fake_alpn_h11_offers;
+}
 
 static int bio_reserve(bio_t *b, size_t n)
 {
@@ -178,12 +189,17 @@ EXPORT int WINAPI SSL_CTX_set_ciphersuites(ctx_t *c, const char *list)
     return 1;
 }
 
+EXPORT long fake_min_version, fake_max_version;
+#define SSL_CTRL_SET_MIN_PROTO_VERSION 123
+#define SSL_CTRL_SET_MAX_PROTO_VERSION 124
 EXPORT long WINAPI SSL_CTX_ctrl(ctx_t *c, int cmd, long num, void *ptr)
 {
     (void)c;
-    (void)cmd;
-    (void)num;
     (void)ptr;
+    if (cmd == SSL_CTRL_SET_MIN_PROTO_VERSION)
+        fake_min_version = num;
+    else if (cmd == SSL_CTRL_SET_MAX_PROTO_VERSION)
+        fake_max_version = num;
     return 1;
 }
 
@@ -235,8 +251,8 @@ EXPORT int WINAPI SSL_do_handshake(ssl_t *s)
         return -1;
     }
     if (s->hs == 1) {
-        if (bio_pending(s->r) >= 4) {
-            s->r->pos += 4; /* "SRVH" */
+        if (bio_pending(s->r) >= 9) {
+            s->r->pos += 9; /* record header + "SRVH" */
             s->hs = 2;
             return 1;
         }
@@ -266,18 +282,43 @@ EXPORT int WINAPI SSL_write(ssl_t *s, const void *buf, int n)
     if (!bio_append(s->w, hdr, sizeof hdr) || !bio_append(s->w, buf, (size_t)n) ||
         !bio_append(s->w, tag, sizeof tag))
         return -1;
+    fake_writes++;
     return n;
 }
 
 EXPORT int WINAPI SSL_read(ssl_t *s, void *buf, int n)
 {
-    size_t avail, rec;
+    size_t rec, plain;
     if (!s)
         return -1;
-    /* OpenSSL buffers whole records internally: drain whatever the caller fed, even when it is not
-     * a complete record yet. */
-    if (s->r && bio_pending(s->r)) {
+    /* Read only the bytes of the current record out of the BIO, so a record already queued behind
+     * it stays readable through BIO_CTRL_PENDING and surfaces as SECBUFFER_EXTRA. First pull just
+     * enough for the 5-byte header, then exactly up to the record length. */
+    while (s->hold_len < 5) {
         size_t add = bio_pending(s->r);
+        if (!add) {
+            s->err = 2; /* SSL_ERROR_WANT_READ */
+            return -1;
+        }
+        if (add > 5 - s->hold_len)
+            add = 5 - s->hold_len;
+        memcpy(s->hold + s->hold_len, s->r->p + s->r->pos, add);
+        s->hold_len += add;
+        s->r->pos += add;
+    }
+    rec = 5u + (((size_t)s->hold[3] << 8) | s->hold[4]);
+    if (rec < 5 + 17) {
+        s->err = 1;
+        return -1;
+    }
+    while (s->hold_len < rec) {
+        size_t add = bio_pending(s->r);
+        if (!add) {
+            s->err = 2; /* SSL_ERROR_WANT_READ */
+            return -1;
+        }
+        if (add > rec - s->hold_len)
+            add = rec - s->hold_len;
         if (s->hold_len + add > sizeof s->hold) {
             s->err = 1;
             return -1;
@@ -286,26 +327,12 @@ EXPORT int WINAPI SSL_read(ssl_t *s, void *buf, int n)
         s->hold_len += add;
         s->r->pos += add;
     }
-    avail = s->hold_len;
-    if (avail < 5) {
-        s->err = 2;
-        return -1;
-    }
-    rec = 5u + (((size_t)s->hold[3] << 8) | s->hold[4]);
-    if (rec < 5 + 17) {
-        s->err = 1;
-        return -1;
-    }
-    if (avail < rec) {
-        s->err = 2;
-        return -1;
-    }
-    size_t plain = rec - 5 - 17;
+    plain = rec - 5 - 17;
     if ((size_t)n < plain)
         plain = (size_t)n;
     memcpy(buf, s->hold + 5, plain);
-    memmove(s->hold, s->hold + rec, avail - rec);
-    s->hold_len = avail - rec;
+    memmove(s->hold, s->hold + rec, s->hold_len - rec);
+    s->hold_len -= rec;
     return (int)plain;
 }
 
@@ -339,21 +366,39 @@ EXPORT long WINAPI SSL_get_verify_result(ssl_t *s)
 
 EXPORT int WINAPI SSL_set_alpn_protos(ssl_t *s, const unsigned char *protos, unsigned int len)
 {
-    (void)s;
-    (void)protos;
-    (void)len;
+    if (!s)
+        return 1;
+    s->alpn_http11 = 0;
+    /* TLS wire format: a 1-byte length followed by that many protocol-name bytes, repeated. */
+    for (unsigned int i = 0; i < len;) {
+        unsigned int plen = protos[i++];
+        if (plen == 0 || plen > len - i)
+            break;
+        if (plen == 8 && !memcmp(protos + i, "http/1.1", 8))
+            s->alpn_http11 = 1;
+        i += plen;
+    }
+    if (s->alpn_http11)
+        fake_alpn_h11_offers++;
     return 0;
 }
 
-EXPORT int WINAPI SSL_get0_alpn_selected(ssl_t *s, const unsigned char **proto, unsigned int *len)
+EXPORT void WINAPI SSL_get0_alpn_selected(ssl_t *s, const unsigned char **proto, unsigned int *len)
 {
     static const unsigned char h11[] = "http/1.1";
-    (void)s;
+    /* A real server only selects a protocol the client offered; the fake only reports "http/1.1"
+     * when the recorded offer contained it. */
+    int offered = s && s->alpn_http11;
     if (proto)
-        *proto = h11;
+        *proto = offered ? h11 : NULL;
     if (len)
-        *len = sizeof h11 - 1;
-    return 1;
+        *len = offered ? (unsigned int)(sizeof h11 - 1) : 0;
+}
+
+EXPORT int WINAPI SSL_version(const ssl_t *s)
+{
+    (void)s;
+    return 0x0304; /* TLS 1.3, so the record trailer is 17 bytes */
 }
 
 EXPORT int WINAPI OPENSSL_init_ssl(unsigned long long opts, const void *settings)

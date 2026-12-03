@@ -368,8 +368,9 @@ static int register_socket(SOCKET s, HWND h, UINT msg, HANDLE ev, long mask)
         r->hwnd = NULL;
         r->ev = NULL;
         r->pend = 0;
-        if (!r->connecting)
-            fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+        /* Clearing the registration does not put the socket back into blocking mode: as the
+         * WSAEventSelect documentation says, only ioctlsocket(FIONBIO) does. libcurl clears its
+         * registration after every wait and still expects a non-blocking recv. */
         if (!r->connecting && !r->listening)
             rec_unlink(fd);
         pthread_mutex_unlock(&g_lock);

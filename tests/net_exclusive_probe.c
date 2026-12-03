@@ -79,6 +79,65 @@ int main(void)
     check(WSAGetLastError() == WSAEADDRINUSE, "the second bind reports WSAEADDRINUSE");
 
     closesocket(second);
+
+    /* The two reuse modes conflict, in either order, and Windows reports WSAEINVAL without
+     * changing either setting. */
+    SOCKET a1 = socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    check(setsockopt(a1, SOL_SOCKET, SO_REUSEADDR, (char *)&one, sizeof one) == 0,
+          "SO_REUSEADDR is accepted");
+    check(setsockopt(a1, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&one, sizeof one) == SOCKET_ERROR &&
+              WSAGetLastError() == WSAEINVAL,
+          "exclusive after reuse is refused with WSAEINVAL");
+    int av = -1, al = sizeof av;
+    check(getsockopt(a1, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&av, &al) == 0 && av == 0,
+          "the refused exclusive option did not stick");
+    closesocket(a1);
+
+    SOCKET a2 = socket(AF_INET, SOCK_STREAM, 0);
+    check(setsockopt(a2, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&one, sizeof one) == 0,
+          "exclusive is accepted first");
+    check(setsockopt(a2, SOL_SOCKET, SO_REUSEADDR, (char *)&one, sizeof one) == SOCKET_ERROR &&
+              WSAGetLastError() == WSAEINVAL,
+          "reuse after exclusive is refused with WSAEINVAL");
+    int rv = -1, rl = sizeof rv;
+    check(getsockopt(a2, SOL_SOCKET, SO_REUSEADDR, (char *)&rv, &rl) == 0 && rv == 0,
+          "the refused reuse option did not stick");
+    closesocket(a2);
+
+    /* Distinct descriptors must keep independent state: the old fixed-slot table aliased
+     * descriptors 1024 apart. */
+    SOCKET many[40];
+    int opened = 0;
+    for (int i = 0; i < 40; i++) {
+        many[i] = socket(AF_INET, SOCK_STREAM, 0);
+        if (many[i] != INVALID_SOCKET)
+            opened++;
+    }
+    if (opened == 40) {
+        int one2 = 1, zero2 = 0;
+        check(setsockopt(many[0], SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&one2, sizeof one2) == 0,
+              "exclusive on the first of many");
+        check(setsockopt(many[39], SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&zero2, sizeof zero2) == 0,
+              "a FALSE on another socket is accepted");
+        int m0 = 0, m39 = 1, l0 = sizeof m0, l39 = sizeof m39;
+        check(getsockopt(many[0], SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&m0, &l0) == 0 && m0 == 1,
+              "the first socket still reads back exclusive");
+        check(getsockopt(many[39], SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&m39, &l39) == 0 && m39 == 0,
+              "the other socket reads back not exclusive");
+    }
+    for (int i = 0; i < 40; i++)
+        if (many[i] != INVALID_SOCKET)
+            closesocket(many[i]);
+
+    /* A FALSE request still validates the descriptor. */
+    int zero = 0;
+    check(setsockopt(INVALID_SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&zero, sizeof zero) ==
+              SOCKET_ERROR,
+          "a FALSE on an invalid socket is an error");
+    check(getsockopt(INVALID_SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&val, &len) == SOCKET_ERROR,
+          "getsockopt on an invalid socket is an error");
+
     closesocket(s);
     closesocket(c);
     closesocket(listener);

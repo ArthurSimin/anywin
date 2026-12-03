@@ -141,10 +141,12 @@ int main(int argc, char **argv)
     void *user = findif(u, "SteamUser023");
     void *apps = findif(u, "STEAMAPPS_INTERFACE_VERSION009");
     void *friends = findif(u, "SteamFriends018");
+    void *stats = findif(u, "STEAMUSERSTATS_INTERFACE_VERSION013");
     check("SteamUtils011 is available", utils != NULL);
     check("SteamUser023 is available", user != NULL);
     check("STEAMAPPS_INTERFACE_VERSION009 is available", apps != NULL);
     check("SteamFriends018 is available", friends != NULL);
+    check("STEAMUSERSTATS_INTERFACE_VERSION013 is available", stats != NULL);
     if (!utils || !user || !apps || !friends)
         return 1;
 
@@ -184,6 +186,22 @@ int main(int argc, char **argv)
         unsigned int sum5 = ((unsigned int (*)(void *, unsigned, unsigned, unsigned, unsigned, unsigned))(*(void ***)utils)[20])(
             utils, 1, 2, 3, 4, 5);
         check("a five-argument method forwards every argument", sum5 == 15);
+        /* ISteamUserStats::SetStat(int), SetStat(float) and UpdateAvgRateStat(const char *, float,
+         * double) pass their arguments in different register files. The integer-only checks above
+         * would not notice a forwarder that drops the float and double. */
+        if (stats) {
+            int seti = ((int (*)(void *, const char *, int))(*(void ***)stats)[3])(stats, "fake", 7);
+            int goti = ((int (*)(void *))(*(void ***)stats)[10])(stats);
+            check("SetStat(int) forwards the integer", seti == 1 && goti == 7);
+            int set = ((int (*)(void *, const char *, float))(*(void ***)stats)[4])(stats, "fake", 1.5f);
+            float gotf = ((float (*)(void *))(*(void ***)stats)[8])(stats);
+            check("SetStat(float) forwards the float", set == 1 && gotf == 1.5f);
+            int avg = ((int (*)(void *, const char *, float, double))(*(void ***)stats)[5])(stats, "fake",
+                                                                                             0.25f, 2.5);
+            gotf = ((float (*)(void *))(*(void ***)stats)[8])(stats);
+            double gotd = ((double (*)(void *))(*(void ***)stats)[9])(stats);
+            check("UpdateAvgRateStat forwards the float and double", avg == 1 && gotf == 0.25f && gotd == 2.5);
+        }
     } else {
         check("the real client reports a nonzero SteamID", steamid != 0);
         check("the real client reports a nonzero user handle", u != 0);

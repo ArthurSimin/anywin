@@ -90,6 +90,58 @@ static void *apps_vt[24] = {
     [19] = (void *)apps_app_installed,
 };
 
+/* ---- ISteamUserStats013: slot 3 takes an int, slot 4 a float, slot 5 a float and a double. The
+ * records let the probe see whether the bridge moved the FP registers the way SysV expects. */
+static float stats_float;
+static double stats_double;
+static int stats_int;
+static int stats_setstat_int(void *self, const char *name, int v)
+{
+    (void)self;
+    (void)name;
+    stats_int = v;
+    return 1;
+}
+static int stats_setstat(void *self, const char *name, float v)
+{
+    (void)self;
+    (void)name;
+    stats_float = v;
+    return 1;
+}
+static int stats_avgrate(void *self, const char *name, float rate, double total)
+{
+    (void)self;
+    (void)name;
+    stats_float = rate;
+    stats_double = total;
+    return 1;
+}
+static float stats_getf(void *self)
+{
+    (void)self;
+    return stats_float;
+}
+static double stats_getd(void *self)
+{
+    (void)self;
+    return stats_double;
+}
+static int stats_getint(void *self)
+{
+    (void)self;
+    return stats_int;
+}
+static void *stats_vt[12] = {
+    [3] = (void *)stats_setstat_int,
+    [4] = (void *)stats_setstat,
+    [5] = (void *)stats_avgrate,
+    [8] = (void *)stats_getf,
+    [9] = (void *)stats_getd,
+    [10] = (void *)stats_getint,
+};
+static object stats_obj = {stats_vt};
+
 /* ---- ISteamFriends018 ---- */
 static const char *friends_persona(void *self) { return ((object *)self)->persona; }
 static void *friends_vt[8] = {[0] = (void *)friends_persona};
@@ -161,6 +213,8 @@ static void *client_generic(void *self, unsigned int user, unsigned int pipe, co
         return &user_obj;
     if (!strcmp(version, "SteamFriends018") || !strcmp(version, "SteamFriends015"))
         return &friends_obj;
+    if (!strcmp(version, "STEAMUSERSTATS_INTERFACE_VERSION013"))
+        return &stats_obj;
     if (!strcmp(version, "STEAMAPPS_INTERFACE_VERSION009") ||
         !strcmp(version, "STEAMAPPS_INTERFACE_VERSION008") || !strcmp(version, "SteamApps008"))
         return &apps_obj;

@@ -65,7 +65,75 @@ int main(void)
                                         NULL, NULL, &cred, &exp),
             SEC_E_OK, "AcquireCredentialsHandleW UNISP");
 
-    /* First call: produce the ClientHello. */
+    /* SCHANNEL_CRED: x64 offsets are dwVersion 0, ..., grbitEnabledProtocols 56, dwFlags 72. */
+    struct {
+        DWORD dwVersion, cCreds;
+        void *paCred, *hRootStore;
+        DWORD cMappers;
+        void *aphMappers;
+        DWORD cSupportedAlgs;
+        void *palgSupportedAlgs;
+        DWORD grbitEnabledProtocols;
+        DWORD dwMinimumCipherStrength, dwMaximumCipherStrength, dwSessionLifespan;
+        DWORD dwFlags, dwCredFormat;
+    } sc;
+
+    /* A caller that sets SCH_CRED_MANUAL_CRED_VALIDATION must validate the peer itself through
+     * SECPKG_ATTR_REMOTE_CERT_CONTEXT, which this provider cannot supply; the credential is
+     * refused instead of handing back an unchecked connection. */
+    memset(&sc, 0, sizeof sc);
+    sc.dwVersion = 4; /* SCHANNEL_CRED_VERSION */
+    sc.dwFlags = 0x00000008; /* SCH_CRED_MANUAL_CRED_VALIDATION */
+    CredHandle bad;
+    memset(&bad, 0, sizeof bad);
+    CHECKHR(t->AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &sc,
+                                         NULL, NULL, &bad, &exp),
+            SEC_E_UNSUPPORTED_FUNCTION, "manual credential validation is refused");
+
+    /* grbitEnabledProtocols restricts the versions the credential may use. TLS 1.0/1.1 only is not
+     * something this provider can honour. */
+    memset(&sc, 0, sizeof sc);
+    sc.dwVersion = 4;
+    sc.grbitEnabledProtocols = 0x00000010; /* SP_PROT_TLS1_CLIENT */
+    memset(&bad, 0, sizeof bad);
+    CHECKHR(t->AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &sc,
+                                         NULL, NULL, &bad, &exp),
+            SEC_E_UNSUPPORTED_FUNCTION, "a credential that excludes TLS 1.2 and 1.3 is refused");
+
+    /* A TLS 1.2-only credential is honoured, and pins the version range it asked for. */
+    memset(&sc, 0, sizeof sc);
+    sc.dwVersion = 4;
+    sc.grbitEnabledProtocols = 0x00000800; /* SP_PROT_TLS1_2_CLIENT */
+    CredHandle t12;
+    memset(&t12, 0, sizeof t12);
+    CHECKHR(t->AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &sc,
+                                         NULL, NULL, &t12, &exp),
+            SEC_E_OK, "a TLS 1.2-only credential is accepted");
+    HMODULE ssl_lib = LoadLibraryA("libssl-3-x64.dll");
+    long *fmin = ssl_lib ? (long *)(void *)GetProcAddress(ssl_lib, "fake_min_version") : NULL;
+    long *fmax = ssl_lib ? (long *)(void *)GetProcAddress(ssl_lib, "fake_max_version") : NULL;
+    CHECK(fmin && fmax && *fmin == 0x0303 && *fmax == 0x0303,
+          "a TLS 1.2-only credential pins min and max to TLS 1.2");
+    t->FreeCredentialsHandle(&t12);
+
+    /* SECBUFFER_APPLICATION_PROTOCOLS input for the first context. The runtime reads a DWORD
+     * ProtocolListsSize, then one list entry: DWORD ExtensionType (2 = ALPN), WORD ProtocolListSize,
+     * and the protocol list. It hands that list straight to SSL_set_alpn_protos, so it is in the TLS
+     * wire format: a 1-byte length followed by the name ("\x08http/1.1"). */
+    unsigned char alpn_fixture[] = {
+        15, 0, 0, 0, /* ProtocolListsSize: ExtensionType + ProtocolListSize + the list */
+        2,  0, 0, 0, /* ExtensionType: SecApplicationProtocolNegotiationExt_ALPN */
+        9,  0,       /* ProtocolListSize: the wire-format list below */
+        8,  'h', 't', 't', 'p', '/', '1', '.', '1',
+    };
+    SecBuffer alpn_in;
+    SecBufferDesc alpn_desc;
+    set_buf(&alpn_in, SECBUFFER_APPLICATION_PROTOCOLS, alpn_fixture, sizeof alpn_fixture);
+    alpn_desc.ulVersion = SECBUFFER_VERSION;
+    alpn_desc.cBuffers = 1;
+    alpn_desc.pBuffers = &alpn_in;
+
+    /* First call: produce the ClientHello, offering http/1.1 over ALPN. */
     SecBuffer tok;
     SecBufferDesc out;
     set_buf(&tok, SECBUFFER_EMPTY, NULL, 0);
@@ -77,7 +145,7 @@ int main(void)
     TimeStamp exp2;
     memset(&ctx, 0, sizeof ctx);
     CHECKHR(t->InitializeSecurityContextW(&cred, NULL, (SEC_WCHAR *)L"example.com", ISC_REQ_ALLOCATE_MEMORY, 0,
-                                          SECURITY_NATIVE_DREP, NULL, 0, &ctx, &out, &attrs, &exp2),
+                                          SECURITY_NATIVE_DREP, &alpn_desc, 0, &ctx, &out, &attrs, &exp2),
             SEC_I_CONTINUE_NEEDED, "ISC first call needs more data");
     CHECK(tok.BufferType == SECBUFFER_TOKEN && tok.cbBuffer == 12, "ISC wrote the ClientHello token");
     DWORD hello_len = tok.cbBuffer;
@@ -86,10 +154,11 @@ int main(void)
         t->FreeContextBuffer(hello);
 
     /* Second call: feed the server token, handshake completes. */
-    char server[] = "SRVH";
+    /* A complete TLS record: the runtime refuses to feed a truncated one to OpenSSL. */
+    unsigned char server[] = {0x16, 0x03, 0x03, 0x00, 0x04, 'S', 'R', 'V', 'H'};
     SecBuffer in;
     SecBufferDesc in_desc;
-    set_buf(&in, SECBUFFER_TOKEN, server, sizeof server - 1);
+    set_buf(&in, SECBUFFER_TOKEN, server, sizeof server);
     in_desc.ulVersion = SECBUFFER_VERSION;
     in_desc.cBuffers = 1;
     in_desc.pBuffers = &in;
@@ -110,6 +179,35 @@ int main(void)
               alpn.ProtoNegoExt == SecApplicationProtocolNegotiationExt_ALPN && alpn.ProtocolIdSize == 8 &&
               !memcmp(alpn.ProtocolId, "http/1.1", 8),
           "ALPN reports http/1.1");
+
+    int (*alpn_offered)(void) = (int (*)(void))(void *)GetProcAddress(ssl_lib, "fake_alpn_offered");
+    CHECK(alpn_offered && alpn_offered() == 1, "the fake recorded one http/1.1 ALPN offer");
+
+    /* A context created without an ALPN offer selects no protocol. */
+    CtxtHandle ctx2;
+    memset(&ctx2, 0, sizeof ctx2);
+    set_buf(&tok, SECBUFFER_EMPTY, NULL, 0);
+    out.pBuffers = &tok;
+    CHECKHR(t->InitializeSecurityContextW(&cred, NULL, (SEC_WCHAR *)L"example.com", ISC_REQ_ALLOCATE_MEMORY, 0,
+                                          SECURITY_NATIVE_DREP, NULL, 0, &ctx2, &out, &attrs, &exp2),
+            SEC_I_CONTINUE_NEEDED, "ISC opens a second context with no ALPN offer");
+    if (tok.pvBuffer)
+        t->FreeContextBuffer(tok.pvBuffer);
+    set_buf(&tok, SECBUFFER_EMPTY, NULL, 0);
+    out.pBuffers = &tok;
+    CHECKHR(t->InitializeSecurityContextW(&cred, &ctx2, (SEC_WCHAR *)L"example.com", ISC_REQ_ALLOCATE_MEMORY, 0,
+                                          SECURITY_NATIVE_DREP, &in_desc, 0, &ctx2, &out, &attrs, &exp2),
+            SEC_E_OK, "the no-offer context completes the handshake");
+    if (tok.pvBuffer)
+        t->FreeContextBuffer(tok.pvBuffer);
+    memset(&alpn, 0xAA, sizeof alpn);
+    CHECKHR(t->QueryContextAttributesW(&ctx2, SECPKG_ATTR_APPLICATION_PROTOCOL, &alpn), SEC_E_OK,
+            "QueryContextAttributes APPLICATION_PROTOCOL on the no-offer context");
+    CHECK(alpn.ProtoNegoStatus == SecApplicationProtocolNegotiationStatus_None && alpn.ProtoNegoExt == 0 &&
+              alpn.ProtocolIdSize == 0,
+          "no ALPN protocol is selected without an offer");
+    CHECK(alpn_offered && alpn_offered() == 1, "no new ALPN offer was recorded");
+    CHECKHR(t->DeleteSecurityContext(&ctx2), SEC_E_OK, "DeleteSecurityContext (second)");
 
     SecPkgContext_StreamSizes sizes;
     memset(&sizes, 0, sizeof sizes);
@@ -137,6 +235,40 @@ int main(void)
     CHECK(sb[2].cbBuffer == 17, "trailer holds the AEAD tag");
     CHECK(sb[0].cbBuffer + sb[1].cbBuffer + sb[2].cbBuffer == 5 + n + 17, "header + plain + trailer == record");
     CHECK(sb[1].pvBuffer == rec + 5, "DATA points after the header");
+
+    /* Separate header/data/trailer buffers: each segment is written where the caller put it. */
+    unsigned char hdr2[5], body2[sizeof req - 1], trl2[64];
+    memcpy(body2, req, n);
+    SecBuffer sb2[3];
+    SecBufferDesc msg2;
+    set_buf(&sb2[0], SECBUFFER_STREAM_HEADER, hdr2, sizeof hdr2);
+    set_buf(&sb2[1], SECBUFFER_DATA, body2, n);
+    set_buf(&sb2[2], SECBUFFER_STREAM_TRAILER, trl2, sizeof trl2);
+    msg2.ulVersion = SECBUFFER_VERSION;
+    msg2.cBuffers = 3;
+    msg2.pBuffers = sb2;
+    CHECKHR(t->EncryptMessage(&ctx, 0, &msg2, 0), SEC_E_OK, "EncryptMessage with separate buffers");
+    CHECK(sb2[0].cbBuffer == 5 && sb2[1].cbBuffer == n && sb2[2].cbBuffer == 17,
+          "each segment is written into its own buffer");
+    unsigned char rec2[5 + sizeof req - 1 + 17];
+    memcpy(rec2, hdr2, 5);
+    memcpy(rec2 + 5, body2, n);
+    memcpy(rec2 + 5 + n, trl2, 17);
+    unsigned char *copy2 = malloc(sizeof rec2);
+    memcpy(copy2, rec2, sizeof rec2);
+    SecBuffer db2[4];
+    SecBufferDesc dm2;
+    set_buf(&db2[0], SECBUFFER_DATA, copy2, sizeof rec2);
+    set_buf(&db2[1], SECBUFFER_EMPTY, NULL, 0);
+    set_buf(&db2[2], SECBUFFER_EMPTY, NULL, 0);
+    set_buf(&db2[3], SECBUFFER_EMPTY, NULL, 0);
+    dm2.ulVersion = SECBUFFER_VERSION;
+    dm2.cBuffers = 4;
+    dm2.pBuffers = db2;
+    DWORD qop2 = 0;
+    CHECKHR(t->DecryptMessage(&ctx, &dm2, 0, &qop2), SEC_E_OK, "separate-buffer record decrypts");
+    CHECK(db2[1].cbBuffer == n && !memcmp(db2[1].pvBuffer, req, n), "separate-buffer plaintext matches");
+    free(copy2);
 
     /* Decrypt the record the way libcurl does and get the request back. */
     unsigned char *copy = malloc(5 + n + 17);
@@ -175,8 +307,60 @@ int main(void)
     free(copy);
     free(rec);
 
-    /* Too little room for the trailer must be refused up front, so nothing is queued and the next
-     * record still encrypts cleanly. */
+    /* Two complete records in one input buffer: the provider decrypts the first and reports the
+     * second through SECBUFFER_EXTRA, which the caller resubmits. */
+    const char req2[] = "GET /second HTTP/1.1\r\n\r\n";
+    DWORD n2 = (DWORD)sizeof req2 - 1;
+    unsigned char *r1 = calloc(1, sizes.cbHeader + n + sizes.cbTrailer);
+    unsigned char *r2 = calloc(1, sizes.cbHeader + n2 + sizes.cbTrailer);
+    SecBuffer e1[3], e2[3];
+    SecBufferDesc ed1, ed2;
+    set_buf(&e1[0], SECBUFFER_STREAM_HEADER, r1, sizes.cbHeader);
+    set_buf(&e1[1], SECBUFFER_DATA, r1 + sizes.cbHeader, n);
+    set_buf(&e1[2], SECBUFFER_STREAM_TRAILER, r1 + sizes.cbHeader + n, sizes.cbTrailer);
+    ed1.ulVersion = SECBUFFER_VERSION;
+    ed1.cBuffers = 3;
+    ed1.pBuffers = e1;
+    memcpy(e1[1].pvBuffer, req, n);
+    CHECKHR(t->EncryptMessage(&ctx, 0, &ed1, 0), SEC_E_OK, "EncryptMessage (record one)");
+    set_buf(&e2[0], SECBUFFER_STREAM_HEADER, r2, sizes.cbHeader);
+    set_buf(&e2[1], SECBUFFER_DATA, r2 + sizes.cbHeader, n2);
+    set_buf(&e2[2], SECBUFFER_STREAM_TRAILER, r2 + sizes.cbHeader + n2, sizes.cbTrailer);
+    ed2.ulVersion = SECBUFFER_VERSION;
+    ed2.cBuffers = 3;
+    ed2.pBuffers = e2;
+    memcpy(e2[1].pvBuffer, req2, n2);
+    CHECKHR(t->EncryptMessage(&ctx, 0, &ed2, 0), SEC_E_OK, "EncryptMessage (record two)");
+    DWORD r1_len = e1[0].cbBuffer + e1[1].cbBuffer + e1[2].cbBuffer;
+    DWORD r2_len = e2[0].cbBuffer + e2[1].cbBuffer + e2[2].cbBuffer;
+    unsigned char *both = malloc(r1_len + r2_len);
+    memcpy(both, r1, r1_len);
+    memcpy(both + r1_len, r2, r2_len);
+    set_buf(&db[0], SECBUFFER_DATA, both, r1_len + r2_len);
+    set_buf(&db[1], SECBUFFER_EMPTY, NULL, 0);
+    set_buf(&db[2], SECBUFFER_EMPTY, NULL, 0);
+    set_buf(&db[3], SECBUFFER_EMPTY, NULL, 0);
+    CHECKHR(t->DecryptMessage(&ctx, &dm, 0, &qop), SEC_E_OK, "two records in one buffer: the first decrypts");
+    CHECK(db[1].cbBuffer == n && !memcmp(db[1].pvBuffer, req, n), "the first record is the first request");
+    CHECK(db[3].BufferType == SECBUFFER_EXTRA && db[3].cbBuffer == r2_len,
+          "EXTRA reports exactly the second record");
+    unsigned char *suffix = malloc(db[3].cbBuffer ? db[3].cbBuffer : 1);
+    memcpy(suffix, both + r1_len + r2_len - db[3].cbBuffer, db[3].cbBuffer);
+    set_buf(&db[0], SECBUFFER_DATA, suffix, db[3].cbBuffer);
+    set_buf(&db[1], SECBUFFER_EMPTY, NULL, 0);
+    set_buf(&db[2], SECBUFFER_EMPTY, NULL, 0);
+    set_buf(&db[3], SECBUFFER_EMPTY, NULL, 0);
+    CHECKHR(t->DecryptMessage(&ctx, &dm, 0, &qop), SEC_E_OK, "the reported suffix decrypts");
+    CHECK(db[1].cbBuffer == n2 && !memcmp(db[1].pvBuffer, req2, n2), "the suffix is the second request");
+    free(suffix);
+    free(both);
+    free(r1);
+    free(r2);
+
+    int *fwrites = (int *)(void *)GetProcAddress(ssl_lib, "fake_writes");
+    CHECK(fwrites != NULL, "the fake exports its record counter");
+    int writes_before = fwrites ? *fwrites : -1;
+
     unsigned char small[5 + 8];
     SecBuffer ssb[3];
     SecBufferDesc smsg;
@@ -188,6 +372,34 @@ int main(void)
     smsg.pBuffers = ssb;
     memcpy(ssb[1].pvBuffer, "12345678", 8);
     CHECKHR(t->EncryptMessage(&ctx, 0, &smsg, 0), SEC_E_BUFFER_TOO_SMALL, "trailer-less message refused");
+    CHECK(fwrites && *fwrites == writes_before, "the refused message committed no record");
+
+    /* The same context and message with room for the trailer succeeds, and its record decrypts. */
+    unsigned char hdr3[5], body3[8], trl3[64];
+    memcpy(body3, "12345678", sizeof body3);
+    SecBuffer ssb3[3];
+    SecBufferDesc smsg3;
+    set_buf(&ssb3[0], SECBUFFER_STREAM_HEADER, hdr3, sizeof hdr3);
+    set_buf(&ssb3[1], SECBUFFER_DATA, body3, sizeof body3);
+    set_buf(&ssb3[2], SECBUFFER_STREAM_TRAILER, trl3, sizeof trl3);
+    smsg3.ulVersion = SECBUFFER_VERSION;
+    smsg3.cBuffers = 3;
+    smsg3.pBuffers = ssb3;
+    CHECKHR(t->EncryptMessage(&ctx, 0, &smsg3, 0), SEC_E_OK, "the retry with trailer space succeeds");
+    CHECK(fwrites && *fwrites == writes_before + 1, "the successful message committed one record");
+    DWORD rec3_len = ssb3[0].cbBuffer + ssb3[1].cbBuffer + ssb3[2].cbBuffer;
+    unsigned char *rec3 = malloc(rec3_len);
+    memcpy(rec3, hdr3, ssb3[0].cbBuffer);
+    memcpy(rec3 + ssb3[0].cbBuffer, body3, ssb3[1].cbBuffer);
+    memcpy(rec3 + ssb3[0].cbBuffer + ssb3[1].cbBuffer, trl3, ssb3[2].cbBuffer);
+    set_buf(&db[0], SECBUFFER_DATA, rec3, rec3_len);
+    set_buf(&db[1], SECBUFFER_EMPTY, NULL, 0);
+    set_buf(&db[2], SECBUFFER_EMPTY, NULL, 0);
+    set_buf(&db[3], SECBUFFER_EMPTY, NULL, 0);
+    CHECKHR(t->DecryptMessage(&ctx, &dm, 0, &qop), SEC_E_OK, "the retried record decrypts");
+    CHECK(db[1].cbBuffer == sizeof body3 && !memcmp(db[1].pvBuffer, body3, sizeof body3),
+          "the retried record decrypts to the retried plaintext");
+    free(rec3);
 
     /* A descriptor without the EXTRA slot must be refused, not written past. */
     unsigned char junk[64] = {0};

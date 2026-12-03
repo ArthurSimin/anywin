@@ -84,6 +84,7 @@ static unsigned long g_ctx_generation = 1;
 #define FWD_SLOTS 192
 
 static void **g_fwd_vt;
+static void *g_fp_slot[3]; /* ISteamUserStats slots 3-5, which may carry a float and/or double */
 static void *g_thunk_mem;
 static size_t g_thunk_bytes;
 
@@ -124,7 +125,13 @@ static unsigned char *emit_xmm_mem(unsigned char *p, int store, int reg, uint32_
     return p;
 }
 
-static unsigned char *emit_thunk(unsigned char *p, unsigned slot, void *restore)
+/* Steamworks has exactly two methods with floating-point arguments: ISteamUserStats::SetStat
+ * (const char *, float) and UpdateAvgRateStat (const char *, float, double), and their game-server
+ * counterparts. Windows passes those by position (float in xmm2, double in xmm3) while SysV packs
+ * them (xmm0, xmm1), so those slots need the extra two moves below. Emitting them together with
+ * the normal integer shuffle keeps every slot safe whether it is the float form or an integer /
+ * pointer method that occupies the same index in another interface version. */
+static unsigned char *emit_thunk(unsigned char *p, unsigned slot, void *restore, int fp)
 {
     uint32_t off = slot * 8;
     uint64_t restore_addr = (uint64_t)(uintptr_t)restore;
@@ -162,6 +169,10 @@ static unsigned char *emit_thunk(unsigned char *p, unsigned slot, void *restore)
     EMIT(0x48, 0x89, 0xd6);             /* mov rsi,rdx (arg1) */
     EMIT(0x4c, 0x89, 0xc2);             /* mov rdx,r8  (arg2) */
     EMIT(0x4c, 0x89, 0xc9);             /* mov rcx,r9  (arg3) */
+    if (fp) {
+        EMIT(0x0f, 0x28, 0xc2);         /* movaps xmm0,xmm2 (float in argument position 2) */
+        EMIT(0x0f, 0x28, 0xcb);         /* movaps xmm1,xmm3 (double in argument position 3) */
+    }
     /* The frame is 0x120 below the entry rsp, so the caller's stack arguments are at +0x148/+0x150. */
     EMIT(0x4c, 0x8b, 0x84, 0x24, 0x48, 0x01, 0x00, 0x00); /* mov r8,[rsp+0x148] (arg4) */
     EMIT(0x4c, 0x8b, 0x8c, 0x24, 0x50, 0x01, 0x00, 0x00); /* mov r9,[rsp+0x150] (arg5) */
@@ -203,7 +214,17 @@ static int build_forwarders(void)
             return 0;
         }
         vt[i] = p;
-        p = emit_thunk(p, (unsigned)i, mem);
+        p = emit_thunk(p, (unsigned)i, mem, 0);
+    }
+    void *fp[3] = {NULL, NULL, NULL};
+    for (int k = 0; k < 3; k++) {
+        if ((size_t)(p - (unsigned char *)mem) + per_slot > bytes) {
+            munmap(mem, bytes);
+            free(vt);
+            return 0;
+        }
+        fp[k] = p; /* native slots 3, 4 and 5 */
+        p = emit_thunk(p, (unsigned)(3 + k), mem, 1);
     }
     size_t used = (size_t)(p - (unsigned char *)mem);
     size_t page = 4096;
@@ -215,6 +236,8 @@ static int build_forwarders(void)
     }
     __builtin___clear_cache((char *)mem, (char *)p);
     g_fwd_vt = vt;
+    for (int k = 0; k < 3; k++)
+        g_fp_slot[k] = fp[k];
     g_thunk_mem = mem;
     g_thunk_bytes = mapped;
     return 1;
@@ -243,7 +266,20 @@ static steam_iface *wrap_interface(void *native, const char *version)
         return NULL;
     }
     s->native = native;
-    s->vtable = g_fwd_vt;
+    /* A per-interface vtable lets the float-taking stats methods get a shuffle that also moves the
+     * FP registers. Slots 3-5 cover both possible ISteamUserStats layouts (with or without the
+     * private RequestCurrentStats slot): the extra moves are harmless for an integer method. */
+    void **vt = malloc(FWD_SLOTS * sizeof *vt);
+    if (!vt) {
+        free(s->version);
+        free(s);
+        return NULL;
+    }
+    memcpy(vt, g_fwd_vt, FWD_SLOTS * sizeof *vt);
+    if (!strncmp(version, "STEAMUSERSTATS_INTERFACE_VERSION", 32))
+        for (int k = 0; k < 3; k++)
+            vt[3 + k] = g_fp_slot[k];
+    s->vtable = vt;
     return s;
 }
 
@@ -531,9 +567,29 @@ typedef struct cb_entry {
 } cb_entry;
 
 static cb_entry *g_cbs;
+static int g_dispatching;
+static pthread_t g_dispatch_thread;
 static pthread_mutex_t g_cb_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cb_cond = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t g_run_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Free every entry no dispatch or unregister is using. An entry that is busy is freed by the
+ * dispatch that holds it; one with a waiter is freed by UnregisterCallback after it wakes. Called
+ * with g_cb_lock held. */
+static void cb_shutdown_locked(void)
+{
+    cb_entry **pp = &g_cbs;
+    while (*pp) {
+        cb_entry *e = *pp;
+        e->removed = 1;
+        if (!e->busy && e->waiters == 0) {
+            *pp = e->next;
+            free(e);
+        } else {
+            pp = &e->next;
+        }
+    }
+}
 
 static void cb_unlink_locked(cb_entry *e)
 {
@@ -597,20 +653,34 @@ API(steam_api64, void, SteamAPI_UnregisterCallback, (void *cb))
 
 static void dispatch_callback(CallbackMsg_t *msg)
 {
-    cb_entry *hits[32];
-    int nh = 0;
+    /* Every matching registration must receive the message, so the hit list grows on demand
+     * instead of stopping at a fixed capacity. Collect them under g_cb_lock, marking each busy so
+     * its entry cannot be freed while it is dispatched, then invoke them with the lock released as
+     * before. */
     pthread_t self = pthread_self();
+    size_t cap = 8, nh = 0;
+    cb_entry **hits = malloc(cap * sizeof *hits);
+    if (!hits)
+        return;
 
     pthread_mutex_lock(&g_cb_lock);
-    for (cb_entry *e = g_cbs; e && nh < 32; e = e->next)
+    for (cb_entry *e = g_cbs; e; e = e->next)
         if (!e->removed && e->id == msg->m_iCallback) {
+            if (nh == cap) {
+                size_t ncap = cap * 2;
+                cb_entry **grown = realloc(hits, ncap * sizeof *grown);
+                if (!grown)
+                    break; /* out of memory: dispatch the entries already marked busy */
+                hits = grown;
+                cap = ncap;
+            }
             e->busy++;
             e->owner = self;
             hits[nh++] = e;
         }
     pthread_mutex_unlock(&g_cb_lock);
 
-    for (int i = 0; i < nh; i++) {
+    for (size_t i = 0; i < nh; i++) {
         cb_entry *e = hits[i];
         pthread_mutex_lock(&g_cb_lock);
         int removed = e->removed;
@@ -631,6 +701,7 @@ static void dispatch_callback(CallbackMsg_t *msg)
         pthread_cond_broadcast(&g_cb_cond);
         pthread_mutex_unlock(&g_cb_lock);
     }
+    free(hits);
 }
 
 API(steam_api64, void, SteamAPI_RunCallbacks, (void))
@@ -647,6 +718,8 @@ API(steam_api64, void, SteamAPI_RunCallbacks, (void))
         return;
     }
 
+    g_dispatching = 1;
+    g_dispatch_thread = pthread_self();
     CallbackMsg_t msg;
     int call;
     while (p_BGetCallback(g_pipe, &msg, &call)) {
@@ -654,6 +727,7 @@ API(steam_api64, void, SteamAPI_RunCallbacks, (void))
         if (p_FreeLastCallback)
             p_FreeLastCallback(g_pipe);
     }
+    g_dispatching = 0;
     pthread_mutex_unlock(&g_run_lock);
 }
 
@@ -674,16 +748,22 @@ API(steam_api64, void, SteamAPI_Shutdown, (void))
     g_niface = 0;
     g_ctx_generation++;
     pthread_mutex_unlock(&g_state_lock);
-    /* Stop dispatching before freeing the callback list: RunCallbacks holds g_run_lock while it
-     * dereferences an entry, so taking it here makes the free exclusive. Lock order is run -> cb,
-     * the same order dispatch_callback uses. */
-    pthread_mutex_lock(&g_run_lock);
-    pthread_mutex_lock(&g_cb_lock);
-    while (g_cbs) {
-        cb_entry *e = g_cbs;
-        g_cbs = e->next;
-        free(e);
+    if (g_dispatching && pthread_equal(g_dispatch_thread, pthread_self())) {
+        /* A callback called SteamAPI_Shutdown. RunCallbacks owns g_run_lock, so taking it here
+         * would deadlock; the entries are released under the callback lock, and the dispatch that
+         * is running frees the one it holds once its busy count drops. A later re-init can
+         * register callbacks again. */
+        pthread_mutex_lock(&g_cb_lock);
+        cb_shutdown_locked();
+        pthread_mutex_unlock(&g_cb_lock);
+    } else {
+        /* Stop dispatching before freeing the callback list: RunCallbacks holds g_run_lock while it
+         * dereferences an entry, so taking it here makes the free exclusive. Lock order is run ->
+         * cb, the same order dispatch_callback uses. */
+        pthread_mutex_lock(&g_run_lock);
+        pthread_mutex_lock(&g_cb_lock);
+        cb_shutdown_locked();
+        pthread_mutex_unlock(&g_cb_lock);
+        pthread_mutex_unlock(&g_run_lock);
     }
-    pthread_mutex_unlock(&g_cb_lock);
-    pthread_mutex_unlock(&g_run_lock);
 }

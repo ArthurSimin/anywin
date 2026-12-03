@@ -1479,6 +1479,15 @@ int main(int argc, char **argv)
         usage();
     if (opt_no_dlls && (nbundles || opt_bundle_all))
         die("--no-dlls cannot be combined with --bundle or --bundle-all");
+    /* --steam arms the Steam bridge, which needs a dynamic ELF to dlopen the host
+     * steamclient.so. That link is chosen from the exe's imports during DLL discovery, which
+     * --no-dlls skips; allowing the pair in auto link mode would silently produce a static ELF
+     * whose Steam init can never work. An explicit --static (or --dynamic) remains allowed:
+     * --static --steam is the documented clean-failure path. */
+    if (opt_steam && opt_no_dlls && link_dynamic < 0)
+        die("--steam cannot be combined with --no-dlls: --no-dlls skips the import check that "
+            "--steam needs to link the Steam bridge dynamically, so Steam could never init; drop "
+            "--no-dlls (or pass --static for a deliberate static, Steam-less build)");
     if (!cc)
         cc = "cc";
     char outbuf[PATH_MAX];
