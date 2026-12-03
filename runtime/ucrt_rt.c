@@ -469,6 +469,29 @@ API(msvcrt, int, _heapmin, (void))
     return 0;
 }
 
+/* ---- errno access ---------------------------------------------------------------------- */
+/* _get_errno stores the CRT errno in *p (0 on success); _set_errno replaces it. Both reject a
+ * null output pointer / negative value with EINVAL, like the UCRT. */
+API(msvcrt, int, _get_errno, (int *p))
+{
+    if (!p) {
+        errno = EINVAL;
+        return EINVAL;
+    }
+    *p = errno;
+    return 0;
+}
+
+API(msvcrt, int, _set_errno, (int value))
+{
+    if (value < 0) {
+        errno = EINVAL;
+        return EINVAL;
+    }
+    errno = value;
+    return 0;
+}
+
 /* ---- invalid parameter / fatal errors -------------------------------------------------- */
 
 typedef void(AWCALL *IPHANDLER)(const WCHAR *, const WCHAR *, const WCHAR *, unsigned, uintptr_t);

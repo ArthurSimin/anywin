@@ -33,12 +33,40 @@
 #define SERVICE_CONFIG_DESCRIPTION 1
 #define SERVICE_CONFIG_FAILURE_ACTIONS 2
 #define SERVICE_CONFIG_DELAYED_AUTO_START_INFO 3
+#define TOKEN_USER_CLASS 1
+#define TOKEN_OWNER_CLASS 4
+#define TOKEN_PRIMARY_GROUP_CLASS 5
+#define TOKEN_STATISTICS_CLASS 10
 #define TOKEN_ELEVATION_TYPE_CLASS 18
 #define TOKEN_ELEVATION_CLASS 20
 #define TOKEN_INTEGRITY_LEVEL_CLASS 25
 #define SECURITY_MANDATORY_HIGH_RID 0x3000
 #define SECURITY_MANDATORY_MEDIUM_RID 0x2000
 #define SE_GROUP_INTEGRITY 0x20
+
+/* a SID for the effective user: S-1-5-21-<uid>-<gid>-<pid>-1000 */
+typedef struct {
+    BYTE Revision, SubAuthorityCount;
+    BYTE IdentifierAuthority[6];
+    DWORD SubAuthority[4];
+} user_sid;
+
+static const user_sid *current_user_sid(void)
+{
+    static user_sid sid;
+    static int ready;
+    if (!ready) {
+        sid.Revision = 1;
+        sid.SubAuthorityCount = 4;
+        sid.IdentifierAuthority[5] = 5; /* SECURITY_NT_AUTHORITY */
+        sid.SubAuthority[0] = 21;       /* SECURITY_NT_NON_UNIQUE */
+        sid.SubAuthority[1] = (DWORD)geteuid();
+        sid.SubAuthority[2] = (DWORD)getegid();
+        sid.SubAuthority[3] = 1000;
+        ready = 1;
+    }
+    return &sid;
+}
 
 BOOL WINAPI __aw_kernel32_CloseHandle(HANDLE h);
 
@@ -461,7 +489,12 @@ API(advapi32, BOOL, GetTokenInformation, (HANDLE token, DWORD cls, void *buf, DW
     int root = geteuid() == 0;
     uint8_t tmp[64];
     DWORD size;
-    if (cls == TOKEN_ELEVATION_TYPE_CLASS || cls == TOKEN_ELEVATION_CLASS) {
+    if (cls == TOKEN_USER_CLASS || cls == TOKEN_OWNER_CLASS || cls == TOKEN_PRIMARY_GROUP_CLASS) {
+        /* SID_AND_ATTRIBUTES for TokenUser (16 bytes), a bare pointer for the other two */
+        size = (cls == TOKEN_USER_CLASS ? 16 : sizeof(void *)) + sizeof(user_sid);
+    } else if (cls == TOKEN_STATISTICS_CLASS) {
+        size = 56;
+    } else if (cls == TOKEN_ELEVATION_TYPE_CLASS || cls == TOKEN_ELEVATION_CLASS) {
         uint32_t v = cls == TOKEN_ELEVATION_CLASS ? (root ? 1u : 0u) : (root ? 2u : 1u);
         memcpy(tmp, &v, 4);
         size = 4;
@@ -477,7 +510,23 @@ API(advapi32, BOOL, GetTokenInformation, (HANDLE token, DWORD cls, void *buf, DW
         aw_set_last_error(ERR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (cls == TOKEN_INTEGRITY_LEVEL_CLASS) {
+    if (cls == TOKEN_USER_CLASS || cls == TOKEN_OWNER_CLASS || cls == TOKEN_PRIMARY_GROUP_CLASS) {
+        /* the SID pointer must refer to the caller's buffer, so the record is built in place */
+        uint8_t *out = buf;
+        size_t off = cls == TOKEN_USER_CLASS ? 16 : sizeof(void *);
+        uint64_t sp = (uint64_t)(uintptr_t)(out + off);
+        memset(out, 0, size);
+        memcpy(out, &sp, 8);
+        memcpy(out + off, current_user_sid(), sizeof(user_sid));
+    } else if (cls == TOKEN_STATISTICS_CLASS) {
+        uint8_t *out = buf;
+        memset(out, 0, 56);
+        *(uint32_t *)(out + 16) = (uint32_t)-1;     /* ExpirationTime */
+        *(uint32_t *)(out + 20) = 0x7fffffff;
+        *(uint32_t *)(out + 24) = 1;                /* TokenType = TokenPrimary */
+        *(uint32_t *)(out + 28) = 2;                /* ImpersonationLevel = SecurityImpersonation */
+        *(uint32_t *)(out + 48) = (uint32_t)getpid(); /* ModifiedId */
+    } else if (cls == TOKEN_INTEGRITY_LEVEL_CLASS) {
         /* the label's SID pointer must refer to the caller's buffer, so the record is built in place */
         uint8_t *out = buf;
         uint8_t *sid = out + 16;

@@ -53,4 +53,13 @@ void aw_set_std_handle(int which, HANDLE h);
 int aw_pipe_name(const char *win);
 HANDLE aw_pipe_open(const char *win, DWORD access, DWORD disp);
 
+/* ---- k32_iocp.c: completion ports and overlapped I/O completion ---- */
+void aw_iocp_close(aw_object *o);
+void aw_iocp_associate(HANDLE file, HANDLE iocp, uint64_t key);
+void aw_iocp_dissociate(HANDLE file);
+/* Fills OVERLAPPED.Internal/.InternalHigh, sets its event and queues a packet on the completion port
+ * the handle is associated with (none: only the event is signalled). */
+void aw_iocp_complete(HANDLE file, void *ov, uint32_t status, uint64_t bytes);
+int aw_iocp_skip_success(HANDLE file); /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is in effect */
+
 #endif

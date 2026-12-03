@@ -67,6 +67,11 @@ void aw_apply_cursor(aw_win *w)
 }
 
 /* ------------------------------------------------------------------ capture */
+/* X window holding the pointer grab taken for a popup's capture. The grab is released by what was
+ * grabbed, not by what the window's style says at release time: a style change in between must not
+ * leave the whole display grabbed. */
+static uint32_t g_grab_xwin;
+
 void aw_capture_set(HWND h)
 {
     aw_queue *q = cur_q();
@@ -74,17 +79,20 @@ void aw_capture_set(HWND h)
     if (old == h)
         return;
     q->capture = h;
-    aw_win *ow = from(old);
-    if (ow && ow->xwin) {
-        aw_win *ot = aw_top_ancestor(ow);
-        if (ot && ot->xwin && aw_window_kind(ot) == PLAT_WIN_POPUP) plat_grab(ot->xwin, 0);
+    if (g_grab_xwin) {
+        plat_grab(g_grab_xwin, 0);
+        g_grab_xwin = 0;
     }
+    aw_win *ow = from(old);
     if (ow)
         aw_call_proc(ow, WM_CAPTURECHANGED, 0, (LPARAM)h, ow->unicode);
     aw_win *nw = from(h);
-    if (nw) {
+    if (nw && q->capture == h) { /* WM_CAPTURECHANGED may have moved the capture again */
         aw_win *nt = aw_top_ancestor(nw);
-        if (nt && nt->xwin && aw_window_kind(nt) == PLAT_WIN_POPUP) plat_grab(nt->xwin, 1);
+        if (nt && nt->xwin && aw_window_kind(nt) == PLAT_WIN_POPUP) {
+            plat_grab(nt->xwin, 1);
+            g_grab_xwin = nt->xwin;
+        }
     }
 }
 
@@ -148,6 +156,41 @@ void aw_activate_top(aw_win *top, int active)
     top->active = 0;
     aw_win *t2 = from(top->hwnd);
     if (t2) aw_call_proc(t2, WM_ACTIVATE, 0 /* WA_INACTIVE */, 0, t2->unicode);
+}
+
+/* X focus loss is applied after a short delay: window managers move the focus away and back
+ * within a few milliseconds when they restack or fullscreen a window, and a program that minimizes
+ * itself on WM_KILLFOCUS (fullscreen games do) would otherwise minimize on every such burst. A focus
+ * gain arriving in the meantime cancels the loss without any message. */
+#define AW_FOCUS_OUT_DELAY_MS 200
+static HWND g_focus_out_hwnd;
+static uint32_t g_focus_out_due;
+
+static void focus_out_later(aw_win *top)
+{
+    g_focus_out_hwnd = top->hwnd;
+    g_focus_out_due = now_ms() + AW_FOCUS_OUT_DELAY_MS;
+}
+
+/* milliseconds until a pending focus loss is due, -1 with none */
+int aw_focus_idle_ms(void)
+{
+    if (!g_focus_out_hwnd)
+        return -1;
+    int32_t left = (int32_t)(g_focus_out_due - now_ms());
+    return left < 0 ? 0 : left;
+}
+
+void aw_focus_idle(void)
+{
+    if (!g_focus_out_hwnd || (int32_t)(now_ms() - g_focus_out_due) < 0)
+        return;
+    aw_win *w = from(g_focus_out_hwnd);
+    if (w && queue_of(w) != cur_q())
+        return; /* the owning thread applies it from its own message loop */
+    g_focus_out_hwnd = NULL;
+    if (w)
+        aw_activate_top(w, 0);
 }
 
 API(user32, HWND, SetFocus, (HWND h))
@@ -574,6 +617,8 @@ void aw_input_dispatch(aw_plat_event *ev)
                 return;
         }
     }
+    if (aw_rawinput_event(ev)) /* WM_INPUT; RIDEV_NOLEGACY: no WM_MOUSE* / WM_KEY* */
+        return;
     aw_win *w = aw_win_from_xwin(ev->win);
     switch (ev->type) {
     case PEV_EXPOSE:
@@ -591,10 +636,17 @@ void aw_input_dispatch(aw_plat_event *ev)
             aw_post_input(w, WM_SYSCOMMAND, SC_CLOSE, 0, ev->time, 0, 0);
         break;
     case PEV_FOCUSIN:
-        if (w) aw_activate_top(aw_top_ancestor(w), 1);
+        if (w) {
+            g_focus_out_hwnd = NULL; /* a pending loss is cancelled, or superseded by this activation */
+            aw_activate_top(aw_top_ancestor(w), 1);
+        }
         break;
     case PEV_FOCUSOUT:
-        if (w) aw_activate_top(aw_top_ancestor(w), 0);
+        if (w) focus_out_later(aw_top_ancestor(w));
+        break;
+    case PEV_WMSTATE:
+        if (w && !w->parent)
+            aw_on_wm_state(w, ev->x);
         break;
     case PEV_KEYDOWN:
     case PEV_KEYUP:
@@ -618,4 +670,226 @@ void aw_input_dispatch(aw_plat_event *ev)
     default:
         break;
     }
+}
+
+/* ---- SendInput ---------------------------------------------------------------------------
+ * Injects input into the runtime's own window manager: keyboard events go to the focused window
+ * of the active top level, mouse events to the top-level window (and child) under the pointer, and
+ * both update the live key state like X input does. Absolute coordinates are mapped over the
+ * screen the way MOUSEEVENTF_ABSOLUTE specifies (0..65535). */
+typedef struct {
+    DWORD type, pad;
+    union {
+        struct {
+            LONG dx, dy;
+            DWORD data, flags, time, pad2;
+            ULONG_PTR extra;
+        } mouse;
+        struct {
+            WORD vk, scan;
+            DWORD flags, time, pad3;
+            ULONG_PTR extra;
+        } key;
+    } u;
+} INPUT_L;
+_Static_assert(sizeof(INPUT_L) == 40, "INPUT layout");
+
+#define INPUT_MOUSE 0
+#define INPUT_KEYBOARD 1
+#define INPUT_HARDWARE 2
+
+UINT WINAPI __aw_user32_MapVirtualKeyA(UINT code, UINT type);
+int WINAPI __aw_user32_ToAscii(UINT vk, UINT scancode, const BYTE *ks, WORD *buf, UINT flags);
+HWND WINAPI __aw_user32_WindowFromPoint(POINT pt);
+
+static uint32_t live_mods(void)
+{
+    uint32_t m = 0;
+    if (aw_key_live[0x10] & 0x80)
+        m |= AW_MOD_SHIFT;
+    if ((aw_key_live[0x11] & 0x80) || (aw_key_live[0xA2] & 0x80) || (aw_key_live[0xA3] & 0x80))
+        m |= AW_MOD_CTRL;
+    if ((aw_key_live[0x12] & 0x80) || (aw_key_live[0xA4] & 0x80) || (aw_key_live[0xA5] & 0x80))
+        m |= AW_MOD_ALT;
+    if (aw_key_live[1] & 0x80)
+        m |= AW_MOD_LBUTTON;
+    if (aw_key_live[2] & 0x80)
+        m |= AW_MOD_RBUTTON;
+    if (aw_key_live[4] & 0x80)
+        m |= AW_MOD_MBUTTON;
+    return m;
+}
+
+static aw_win *active_top_window(void)
+{
+    aw_queue *q = cur_q();
+    aw_win *w = from(q->active);
+    return w ? aw_top_ancestor(w) : NULL;
+}
+
+static void send_key(const INPUT_L *in)
+{
+    DWORD flags = in->u.key.flags;
+    int down = !(flags & KEYEVENTF_KEYUP);
+    aw_win *top = active_top_window();
+    aw_plat_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.time = now_ms();
+    ev.mods = live_mods();
+    if (flags & KEYEVENTF_UNICODE) {
+        WCHAR text[2] = {(WCHAR)in->u.key.scan, 0};
+        char *u = aw_w2u(text, -1);
+        if (u) {
+            if (strlen(u) < sizeof ev.text)
+                memcpy(ev.text, u, strlen(u) + 1);
+            free(u);
+        }
+        ev.vk = 0xE7; /* VK_PACKET: the character travels in the message, not in a key */
+        ev.scancode = 0;
+    } else {
+        if (flags & KEYEVENTF_SCANCODE) { /* wVk is ignored: the key comes from the scan code */
+            UINT sc = in->u.key.scan & 0xFF;
+            ev.vk = (int)__aw_user32_MapVirtualKeyA((flags & KEYEVENTF_EXTENDEDKEY) ? 0xE000 | sc : sc, 3);
+            ev.scancode = (int)sc;
+        } else {
+            ev.vk = in->u.key.vk;
+            ev.scancode = in->u.key.scan ? in->u.key.scan : (int)__aw_user32_MapVirtualKeyA(ev.vk, 0);
+        }
+        if (flags & KEYEVENTF_EXTENDEDKEY)
+            ev.scancode |= 0x100;
+        WORD ch[2];
+        BYTE ks[256];
+        memcpy(ks, aw_key_live, sizeof ks);
+        if (__aw_user32_ToAscii((UINT)ev.vk, (UINT)(ev.scancode & 0xFF), ks, ch, 0) == 1) {
+            char *u = aw_w2u(ch, 1);
+            if (u) {
+                if (strlen(u) < sizeof ev.text)
+                    memcpy(ev.text, u, strlen(u) + 1);
+                free(u);
+            }
+        }
+    }
+    if (!top || !top->xwin) { /* no window has focus: the input goes to the system */
+        if (ev.vk)
+            aw_key_set(ev.vk, down, 0);
+        return;
+    }
+    ev.win = top->xwin;
+    key_message(&ev, down);
+}
+
+static void move_pointer(const INPUT_L *in)
+{
+    int x = 0, y = 0;
+    if (aw_display)
+        plat_cursor_pos(&x, &y);
+    if (in->u.mouse.flags & MOUSEEVENTF_ABSOLUTE) {
+        int sw = 1024, sh = 768;
+        if (aw_display)
+            plat_screen_size(&sw, &sh);
+        uint32_t nx = (uint32_t)in->u.mouse.dx & 0xFFFFu;
+        uint32_t ny = (uint32_t)in->u.mouse.dy & 0xFFFFu;
+        x = (int)((uint64_t)nx * (uint32_t)(sw - 1) / 65535u);
+        y = (int)((uint64_t)ny * (uint32_t)(sh - 1) / 65535u);
+    } else {
+        x += in->u.mouse.dx;
+        y += in->u.mouse.dy;
+    }
+    if (aw_display)
+        plat_warp_pointer(x, y);
+    aw_queue *q = cur_q();
+    q->last_pt.x = x;
+    q->last_pt.y = y;
+}
+
+static aw_win *window_at(int x, int y)
+{
+    POINT pt = {x, y};
+    HWND h = __aw_user32_WindowFromPoint(pt);
+    aw_win *w = from(h);
+    return w ? aw_top_ancestor(w) : NULL;
+}
+
+static void mouse_event_at(const INPUT_L *in)
+{
+    int x, y;
+    if (aw_display) {
+        plat_cursor_pos(&x, &y);
+    } else {
+        aw_queue *q = cur_q();
+        x = q->last_pt.x;
+        y = q->last_pt.y;
+    }
+    aw_win *top = window_at(x, y);
+    if (!top)
+        top = active_top_window();
+    if (!top || !top->xwin)
+        return;
+    aw_plat_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.win = top->xwin;
+    ev.time = now_ms();
+    ev.mods = live_mods();
+    ev.x = x - top->rect.left;
+    ev.y = y - top->rect.top;
+    ev.root_x = x;
+    ev.root_y = y;
+    /* one INPUT may carry several actions (a click is often LEFTDOWN | LEFTUP): each flag is an
+     * event of its own, in the order Windows processes them */
+    DWORD f = in->u.mouse.flags;
+    if (f & MOUSEEVENTF_MOVE)
+        motion_event(&ev);
+    static const struct { DWORD flag; int btn, down; } acts[] = {
+        {MOUSEEVENTF_LEFTDOWN, 1, 1},   {MOUSEEVENTF_LEFTUP, 1, 0},   {MOUSEEVENTF_RIGHTDOWN, 3, 1},
+        {MOUSEEVENTF_RIGHTUP, 3, 0},    {MOUSEEVENTF_MIDDLEDOWN, 2, 1}, {MOUSEEVENTF_MIDDLEUP, 2, 0},
+        {MOUSEEVENTF_XDOWN, 4, 1},      {MOUSEEVENTF_XUP, 4, 0},
+    };
+    for (size_t i = 0; i < sizeof acts / sizeof acts[0]; i++) {
+        if (!(f & acts[i].flag))
+            continue;
+        int btn = acts[i].btn;
+        if (btn == 4 && (in->u.mouse.data & 0x0002)) /* XBUTTON2 */
+            btn = 5;
+        ev.mods = live_mods(); /* X semantics: the state before this event */
+        ev.button = btn;
+        button_event(&ev, acts[i].down);
+    }
+    /* the wheel delta is mouseData itself, a signed multiple of WHEEL_DELTA (120) */
+    if (f & MOUSEEVENTF_WHEEL) {
+        ev.wheel_delta = (int)(LONG)in->u.mouse.data;
+        ev.wheel_horizontal = 0;
+        wheel_event(&ev);
+    }
+    if (f & MOUSEEVENTF_HWHEEL) {
+        ev.wheel_delta = (int)(LONG)in->u.mouse.data;
+        ev.wheel_horizontal = 1;
+        wheel_event(&ev);
+    }
+}
+
+API(user32, UINT, SendInput, (UINT count, const INPUT_L *inputs, int size))
+{
+    if (size != sizeof(INPUT_L) || (count && !inputs)) {
+        aw_set_last_error(87);
+        return 0;
+    }
+    for (UINT i = 0; i < count; i++) {
+        const INPUT_L *in = &inputs[i];
+        switch (in->type) {
+        case INPUT_KEYBOARD:
+            send_key(in);
+            break;
+        case INPUT_MOUSE:
+            if (in->u.mouse.flags & MOUSEEVENTF_MOVE)
+                move_pointer(in);
+            mouse_event_at(in);
+            break;
+        case INPUT_HARDWARE:
+            break;
+        default:
+            aw_set_last_error(87);
+            return 0;
+        }
+    }
+    return count;
 }

@@ -435,7 +435,8 @@ static void cb_open(HWND hwnd, cb_t *c)
     cb_geom(hwnd, c, &r, &rows);
     lb = c->popup;
     if (!lb) {
-        lb = __aw_user32_CreateWindowExW(0, cb_cls_lbox, NULL, WS_POPUP | WS_BORDER, r.left, r.top,
+        /* WS_EX_TOOLWINDOW, as on Windows: the drop list is an unmanaged popup (override-redirect) */
+        lb = __aw_user32_CreateWindowExW(0x00000080 /* WS_EX_TOOLWINDOW */, cb_cls_lbox, NULL, WS_POPUP | WS_BORDER, r.left, r.top,
                                          r.right - r.left, r.bottom - r.top, NULL, NULL, NULL, hwnd);
         if (!lb)
             return;

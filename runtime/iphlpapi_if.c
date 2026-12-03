@@ -150,3 +150,19 @@ API(iphlpapi, DWORD, GetIfTable2Ex, (int level, void **table))
 }
 
 API(iphlpapi, void, FreeMibTable, (void *table)) { free(table); }
+
+/* ConvertInterfaceIndexToLuid: the same encoding GetIfTable2 and GetAdaptersAddresses report. */
+API(iphlpapi, DWORD, ConvertInterfaceIndexToLuid, (UINT index, uint64_t *luid))
+{
+    if (!index || !luid)
+        return ERR_INVALID_PARAMETER;
+    char name[IF_NAMESIZE];
+    if (!if_indextoname(index, name))
+        return ERR_FILE_NOT_FOUND;
+    uint32_t iftype = IF_TYPE_ETHERNET;
+    char t[16];
+    if (sys_read(name, "type", t, sizeof t) && atoi(t) == 772)
+        iftype = IF_TYPE_LOOPBACK;
+    *luid = ((uint64_t)index << 24) | ((uint64_t)iftype << 48);
+    return 0;
+}

@@ -319,6 +319,81 @@ static void ft_store(FILETIME *f, uint64_t v)
 
 API(kernel32, void, GetSystemTimeAsFileTime, (FILETIME * ft)) { ft_store(ft, aw_now_filetime()); }
 
+/* the 100 ns resolution of GetSystemTimeAsFileTime is as precise as this clock gets */
+API(kernel32, void, GetSystemTimePreciseAsFileTime, (FILETIME * ft)) { ft_store(ft, aw_now_filetime()); }
+
+API(kernel32, LONG, CompareFileTime, (const FILETIME *a, const FILETIME *b))
+{
+    uint64_t x = ft_value(*a), y = ft_value(*b);
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+typedef struct {
+    LONG Bias;
+    WCHAR StandardName[32];
+    SYSTEMTIME StandardDate;
+    LONG StandardBias;
+    WCHAR DaylightName[32];
+    SYSTEMTIME DaylightDate;
+    LONG DaylightBias;
+} tz_info_l;
+
+DWORD WINAPI __aw_kernel32_GetTimeZoneInformation(tz_info_l *tzi);
+
+/* UTC calendar fields to local fields: the zone given (NULL = the process zone) supplies the offset */
+API(kernel32, BOOL, SystemTimeToTzSpecificLocalTime, (const void *tz, const SYSTEMTIME *utc, SYSTEMTIME *local))
+{
+    if (!utc || !local)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    struct tm t = {0};
+    t.tm_year = utc->wYear - 1900;
+    t.tm_mon = utc->wMonth - 1;
+    t.tm_mday = utc->wDay;
+    t.tm_hour = utc->wHour;
+    t.tm_min = utc->wMinute;
+    t.tm_sec = utc->wSecond;
+    t.tm_isdst = -1;
+    time_t secs = timegm(&t);
+    struct tm lt;
+    if (tz) {
+        const tz_info_l *z = tz;
+        secs -= (time_t)z->Bias * 60; /* Windows Bias: local = UTC - Bias */
+        if (!gmtime_r(&secs, &lt))
+            return fail(ERR_INVALID_PARAMETER), FALSE;
+    } else if (!localtime_r(&secs, &lt)) {
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    }
+    memset(local, 0, sizeof *local);
+    local->wYear = (WORD)(lt.tm_year + 1900);
+    local->wMonth = (WORD)(lt.tm_mon + 1);
+    local->wDayOfWeek = (WORD)lt.tm_wday;
+    local->wDay = (WORD)lt.tm_mday;
+    local->wHour = (WORD)lt.tm_hour;
+    local->wMinute = (WORD)lt.tm_min;
+    local->wSecond = (WORD)lt.tm_sec;
+    local->wMilliseconds = utc->wMilliseconds;
+    return TRUE;
+}
+
+/* DYNAMIC_TIME_ZONE_INFORMATION is TIME_ZONE_INFORMATION plus the key name and the disabled flag */
+API(kernel32, DWORD, GetDynamicTimeZoneInformation, (void *dtzi))
+{
+    if (!dtzi)
+        return fail(ERR_INVALID_PARAMETER), 0xFFFFFFFFu;
+    memset(dtzi, 0, sizeof(tz_info_l) + 128 * sizeof(WCHAR) + 4);
+    DWORD r = __aw_kernel32_GetTimeZoneInformation(dtzi);
+    WCHAR *key = (WCHAR *)((uint8_t *)dtzi + sizeof(tz_info_l));
+    const char *name = tzname[0] ? tzname[0] : "UTC";
+    WCHAR *w = aw_u2w(name, -1);
+    if (w) {
+        size_t k = 0;
+        for (; w[k] && k < 127; k++)
+            key[k] = w[k];
+        free(w);
+    }
+    return r;
+}
+
 /* local time to UTC with the UTC offset in force at that instant */
 API(kernel32, BOOL, LocalFileTimeToFileTime, (const FILETIME *local, FILETIME *utc))
 {

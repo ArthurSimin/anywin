@@ -578,6 +578,9 @@ static void idle_wait(aw_queue *q, int max_ms)
         if (timeout < 0 || left < timeout)
             timeout = left;
     }
+    int fl = aw_focus_idle_ms(); /* a delayed focus loss */
+    if (fl >= 0 && (timeout < 0 || fl < timeout))
+        timeout = fl;
     int poller = 0;
     pthread_mutex_lock(&aw_wnd_lock);
     if (q->head || q->sent) { /* a post raced with the caller's check: do not sleep */
@@ -639,6 +642,7 @@ static int get_message_core(aw_queue *q, MSG *m, HWND filter, UINT min, UINT max
     aw_user_init();
     for (;;) {
         pump_sent(q);
+        aw_focus_idle();
         if (remove && q->owned_last) {
             free(q->owned_last);
             q->owned_last = NULL;

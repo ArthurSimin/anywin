@@ -18,6 +18,7 @@
 #include "msvcp.h"
 #include <errno.h>
 #include <math.h>
+#include <pthread.h>
 
 #define EOF_ (-1)
 
@@ -58,6 +59,289 @@ static vt1_t vt_istream = {NULL, {(void *)istream_sdd}};
 static vt1_t vt_iostream = {NULL, {(void *)iostream_sdd}};
 VFTABLE_EXPORT("??_7ios_base@std@@6B@", msvcp_vt_ios_base);
 VFTABLE_EXPORT("??_7" IOSN "6B@", msvcp_vt_basic_ios);
+
+/* ---- locale facets -------------------------------------------------------------------------------
+ * The library has no locale machinery of its own: the "C" locale is one inert _Locimp whose facet
+ * vector is empty, plus a codecvt<char,char,_Mbstatet> facet built on demand by _Getcat (the
+ * use_facet path of <locale>: a miss in the vector calls the category function, which allocates the
+ * facet and hands it back). The objects follow the x64 layout of <xlocale>:
+ *
+ *   _Facet_base / facet   vptr, _Myrefs (4 bytes at +8)
+ *   codecvt_base          no data; vtable adds do_always_noconv, do_max_length, do_encoding
+ *   codecvt<Elem,Byte,..> no data; vtable adds do_in, do_out, do_unshift, do_length
+ *   locale::_Locimp       facet, _Facetvec (+16), _Facetcount (+24), _Catmask (+32),
+ *                         _Xparent (+36), _Yarn<char> _Name (+40)
+ *
+ * char<->char conversion is the identity, so the facet's do_in/do_out/do_unshift report noconv
+ * like _Is_codecvt_do_always_noconv_v<char, char> does in the headers. */
+typedef struct {
+    void *vft;
+    void *spare;
+    char name[64];
+} msvcp_type_descriptor;
+typedef struct {
+    uint32_t signature, offset, cdOffset;
+    int32_t ptd, pchd, pself;
+} msvcp_col;
+typedef struct {
+    uint32_t signature, attributes, numBaseClasses;
+    int32_t pbca;
+} msvcp_chd;
+typedef struct {
+    int32_t ptd;
+    uint32_t numContainedBases;
+    int32_t mdisp, pdisp, vdisp;
+    uint32_t attributes;
+    int32_t pchd;
+} msvcp_bcd;
+
+typedef struct {
+    void *vptr;
+    uint32_t refs;
+    uint32_t pad;
+    void **facetvec;
+    uint64_t facetcount;
+    int32_t catmask;
+    uint8_t xparent;
+    uint8_t pad2[3];
+    const char *name;
+    uint8_t yarn[8];
+} msvcp_locimp;
+_Static_assert(sizeof(msvcp_locimp) == 56, "locale::_Locimp layout");
+_Static_assert(offsetof(msvcp_locimp, facetvec) == 16, "_Locimp::_Facetvec");
+_Static_assert(offsetof(msvcp_locimp, facetcount) == 24, "_Locimp::_Facetcount");
+_Static_assert(offsetof(msvcp_locimp, xparent) == 36, "_Locimp::_Xparent");
+_Static_assert(offsetof(msvcp_locimp, name) == 40, "_Locimp::_Name");
+
+enum {
+    FACET_DTOR, FACET_INCREF, FACET_DECREF,
+    CV_ALWAYS_NOCONV, CV_MAX_LENGTH, CV_ENCODING, CV_IN, CV_OUT, CV_UNSHIFT, CV_LENGTH, FACET_NSLOTS
+};
+
+static void *WINAPI facet_dtor(void *p, unsigned flags)
+{
+    if (flags & 1)
+        free(p);
+    return p;
+}
+
+static void WINAPI facet_inc(void *p)
+{
+    __atomic_add_fetch((uint32_t *)((char *)p + 8), 1, __ATOMIC_RELAXED);
+}
+
+static msvcp_locimp msvcp_global_locimp; /* the C locale, defined below */
+
+static void *WINAPI facet_dec(void *p)
+{
+    uint32_t now = __atomic_sub_fetch((uint32_t *)((char *)p + 8), 1, __ATOMIC_ACQ_REL);
+    if (p == (void *)&msvcp_global_locimp)
+        return NULL; /* the C locale lives forever */
+    return now == 0 ? p : NULL;
+}
+
+static BYTE WINAPI cv_always_noconv(const void *p) { (void)p; return 1; }
+static int WINAPI cv_max_length(const void *p) { (void)p; return 1; }
+static int WINAPI cv_encoding(const void *p) { (void)p; return 1; }
+
+/* result = {ok, partial, error, noconv}; identity conversion is noconv and leaves the mids at the
+ * start of their ranges, exactly like the header implementation for char<->char. */
+static int WINAPI cv_in(const void *p, void *state, const char *f1, const char *l1, const char **mid1, char *f2,
+                        char *l2, char **mid2)
+{
+    (void)p, (void)state, (void)l1, (void)l2;
+    *mid1 = f1;
+    *mid2 = f2;
+    return 3;
+}
+static int WINAPI cv_out(const void *p, void *state, const char *f1, const char *l1, const char **mid1, char *f2,
+                         char *l2, char **mid2)
+{
+    (void)p, (void)state, (void)l1, (void)l2;
+    *mid1 = f1;
+    *mid2 = f2;
+    return 3;
+}
+static int WINAPI cv_unshift(const void *p, void *state, char *f2, char *l2, char **mid2)
+{
+    (void)p, (void)state, (void)l2;
+    *mid2 = f2;
+    return 3;
+}
+static int WINAPI cv_length(const void *p, void *state, const char *f1, const char *l1, size_t count)
+{
+    (void)p, (void)state;
+    size_t n = (size_t)(l1 - f1);
+    return (int)(n < count ? n : count);
+}
+
+static void *facet_vt[FACET_NSLOTS + 1] = {
+    NULL, /* RTTI locator, filled in by the constructor below */
+    (void *)facet_dtor,        (void *)facet_inc,       (void *)facet_dec,
+    (void *)cv_always_noconv,  (void *)cv_max_length,   (void *)cv_encoding,
+    (void *)cv_in,             (void *)cv_out,          (void *)cv_unshift,
+    (void *)cv_length,
+};
+
+static struct {
+    msvcp_type_descriptor td;
+    msvcp_col col;
+    msvcp_chd chd;
+    uint32_t bca[1];
+    msvcp_bcd bcd[1];
+} codecvt_rtti;
+
+/* RTTI of the codecvt facet: a complete object locator with 32-bit RVAs from a page base below the
+ * tables, so a dynamic_cast or typeid on the facet sees a normal MSVC class. */
+__attribute__((constructor)) static void codecvt_rtti_init(void)
+{
+    uintptr_t base = (uintptr_t)&codecvt_rtti & ~(uintptr_t)0xfff;
+    facet_vt[0] = &codecvt_rtti.col;
+    memset(&codecvt_rtti, 0, sizeof codecvt_rtti);
+    strcpy(codecvt_rtti.td.name, ".?AV?$codecvt@DDU_Mbstatet@@@std@@");
+    codecvt_rtti.col.signature = 1;
+    codecvt_rtti.col.ptd = (int32_t)((uintptr_t)&codecvt_rtti.td - base);
+    codecvt_rtti.col.pchd = (int32_t)((uintptr_t)&codecvt_rtti.chd - base);
+    codecvt_rtti.col.pself = (int32_t)((uintptr_t)&codecvt_rtti.col - base);
+    codecvt_rtti.chd.numBaseClasses = 1;
+    codecvt_rtti.chd.pbca = (int32_t)((uintptr_t)codecvt_rtti.bca - base);
+    codecvt_rtti.bca[0] = (uint32_t)((uintptr_t)codecvt_rtti.bcd - base);
+    codecvt_rtti.bcd[0].ptd = (int32_t)((uintptr_t)&codecvt_rtti.td - base);
+    codecvt_rtti.bcd[0].pdisp = -1;
+    codecvt_rtti.bcd[0].attributes = 0x40; /* BCD_HASPCHD */
+    codecvt_rtti.bcd[0].pchd = (int32_t)((uintptr_t)&codecvt_rtti.chd - base);
+}
+
+static msvcp_locimp msvcp_global_locimp = {
+    .vptr = &facet_vt[1],
+    .refs = 1,
+    .facetvec = NULL,
+    .facetcount = 0,
+    .catmask = 0,
+    .xparent = 0,
+    .name = "*",
+};
+
+static void *msvcp_facet_new(void)
+{
+    char *p = calloc(1, 16);
+    if (p)
+        *(void ***)p = &facet_vt[1];
+    return p;
+}
+
+/* a locale value (8 bytes: just the _Locimp pointer) for ios_base::_Ploc / streambuf::_Plocale.
+ * The C locale is immortal, so the stored reference needs no counting. */
+static void *msvcp_locale_alloc(void)
+{
+    void **l = malloc(sizeof *l);
+    if (l)
+        *l = &msvcp_global_locimp;
+    return l;
+}
+
+/* locale::_Getgloballocale: the classic "C" locale implementation */
+API_ASM(msvcp140, "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ", void *, msvcp_Getgloballocale, (void))
+{
+    return &msvcp_global_locimp;
+}
+
+APIDATA_ASM(msvcp140, "?_Id_cnt@id@locale@std@@0HA", int, msvcp_locale_Id_cnt) = 0;
+APIDATA_ASM(msvcp140, "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A", uint64_t, msvcp_codecvt_id) = 0;
+
+/* codecvt<char,char,_Mbstatet>::_Getcat(const facet**, const locale*): build the facet on demand
+ * and report the C category it stands for (LC_CTYPE). */
+API_ASM(msvcp140, "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", size_t,
+        msvcp_codecvt_Getcat, (const void **ppfacet, const void *ploc))
+{
+    (void)ploc;
+    if (ppfacet && !*ppfacet)
+        *ppfacet = msvcp_facet_new();
+    return 2; /* LC_CTYPE */
+}
+
+/* the non-virtual facet wrappers call the object's virtual do_* slot (a program may derive from
+ * codecvt and override them, so this cannot be the identity implementation unconditionally) */
+static void *facet_slot(const void *p, int slot)
+{
+    return (*(void *const *const *)p)[slot];
+}
+
+API_ASM(msvcp140, "?always_noconv@codecvt_base@std@@QEBA_NXZ", BYTE, msvcp_codecvt_always_noconv, (const void *p))
+{
+    return ((BYTE(WINAPI *)(const void *))facet_slot(p, CV_ALWAYS_NOCONV))(p);
+}
+
+#define CODECVT_WRAPPER(expname, cname, slot, args, call)                                                 \
+    API_ASM(msvcp140, expname, int, cname, args)                                                          \
+    {                                                                                                     \
+        return ((int(WINAPI *)(const void *, void *, const char *, const char *, const char **, char *,    \
+                               char *, char **))facet_slot(p, slot)) call;                                \
+    }
+
+CODECVT_WRAPPER("?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
+                msvcp_codecvt_in, CV_IN,
+                (const void *p, void *state, const char *f1, const char *l1, const char **mid1, char *f2, char *l2,
+                 char **mid2),
+                (p, state, f1, l1, mid1, f2, l2, mid2))
+CODECVT_WRAPPER("?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
+                msvcp_codecvt_out, CV_OUT,
+                (const void *p, void *state, const char *f1, const char *l1, const char **mid1, char *f2, char *l2,
+                 char **mid2),
+                (p, state, f1, l1, mid1, f2, l2, mid2))
+
+API_ASM(msvcp140, "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", int,
+        msvcp_codecvt_unshift, (const void *p, void *state, char *f2, char *l2, char **mid2))
+{
+    return ((int(WINAPI *)(const void *, void *, char *, char *, char **))facet_slot(p, CV_UNSHIFT))(p, state, f2, l2,
+                                                                                                    mid2);
+}
+
+/* ---- the runtime's private _Lockit mutexes --------------------------------------------------------- */
+enum { LOCKIT_LOCALE = 0, LOCKIT_MAX = 8 };
+static pthread_mutex_t lockit_mtx[LOCKIT_MAX] = {
+    PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP, PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP,
+    PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP, PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP,
+    PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP, PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP,
+    PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP, PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP,
+};
+extern void WINAPI __aw_msvcrt__lock_locales(void);
+extern void WINAPI __aw_msvcrt__unlock_locales(void);
+
+static void lockit_lock(int kind)
+{
+    if (kind == LOCKIT_LOCALE)
+        __aw_msvcrt__lock_locales();
+    else if (kind > LOCKIT_LOCALE && kind < LOCKIT_MAX)
+        pthread_mutex_lock(&lockit_mtx[kind]);
+}
+static void lockit_unlock(int kind)
+{
+    if (kind == LOCKIT_LOCALE)
+        __aw_msvcrt__unlock_locales();
+    else if (kind > LOCKIT_LOCALE && kind < LOCKIT_MAX)
+        pthread_mutex_unlock(&lockit_mtx[kind]);
+}
+
+API_ASM(msvcp140, "??0_Lockit@std@@QEAA@H@Z", void *, msvcp_Lockit_ctor_kind, (int *p, int kind))
+{
+    *p = kind;
+    lockit_lock(kind);
+    return p;
+}
+
+API_ASM(msvcp140, "??0_Lockit@std@@QEAA@XZ", void *, msvcp_Lockit_ctor, (int *p))
+{
+    *p = LOCKIT_LOCALE;
+    lockit_lock(LOCKIT_LOCALE);
+    return p;
+}
+
+API_ASM(msvcp140, "??1_Lockit@std@@QEAA@XZ", void, msvcp_Lockit_dtor, (int *p))
+{
+    if (p)
+        lockit_unlock(*p);
+}
 
 /* ---- ios_base -------------------------------------------------------------------------------------- */
 typedef struct fnnode {
@@ -131,6 +415,11 @@ API_ASM(msvcp140, "?setf@ios_base@std@@QEAAHHH@Z", int, msvcp_ios_setf2, (IB * b
     return old;
 }
 API_ASM(msvcp140, "?unsetf@ios_base@std@@QEAAXH@Z", void, msvcp_ios_unsetf, (IB * b, int f)) { b->fmtfl &= ~f; }
+/* ios_base::operator bool(): true unless failbit or badbit is set */
+API_ASM(msvcp140, "??Bios_base@std@@QEBA_NXZ", BYTE, msvcp_ios_bool, (const IB *b))
+{
+    return (b->mystate & (IOS_FAIL | IOS_BAD)) == 0;
+}
 API_ASM(msvcp140, "?good@ios_base@std@@QEBA_NXZ", BYTE, msvcp_ios_good, (const IB *b)) { return b->mystate == 0; }
 API_ASM(msvcp140, "?eof@ios_base@std@@QEBA_NXZ", BYTE, msvcp_ios_eof, (const IB *b)) { return (b->mystate & IOS_EOF) != 0; }
 API_ASM(msvcp140, "?fail@ios_base@std@@QEBA_NXZ", BYTE, msvcp_ios_fail, (const IB *b))
@@ -209,7 +498,7 @@ MSVCP_EXPORT_THROWING("?setstate@" IOSN "QEAAXH_N@Z", void, msvcp_basic_ios_sets
 /* ---- basic_ios ----------------------------------------------------------------------------------- */
 static void basic_ios_init(BI *ios, SB *sb, int isstd)
 {
-    ios->base.ploc = calloc(1, 16); /* new locale */
+    ios->base.ploc = msvcp_locale_alloc(); /* new locale */
     ios->base.except = 0;
     ios->base.fmtfl = FMT_SKIPWS | FMT_DEC;
     ios->base.prec = 6;
@@ -270,6 +559,18 @@ API_ASM(msvcp140, "?fill@" IOSN "QEAADD@Z", char, msvcp_basic_ios_set_fill, (BI 
     char old = ios->fillch;
     ios->fillch = c;
     return old;
+}
+API_ASM(msvcp140, "?tie@" IOSN "QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@2@XZ", void *, msvcp_basic_ios_tie,
+        (const BI *ios))
+{
+    return ios->tie;
+}
+
+/* basic_ios<wchar_t>: same layout as the narrow base (ios_base, stream buffer, tie, fill) */
+MSVCP_EXPORT_THROWING("?clear@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z", void, msvcp_basic_ios_W_clear,
+                      (BI * ios, int state, BYTE reraise))
+{
+    ios_clear(ios, state, reraise != 0);
 }
 
 /* ---- streambuf helpers ------------------------------------------------------------------------------ */
@@ -440,7 +741,7 @@ static void sb_init(SB *sb)
     sb->ipcount = &sb->pcount;
     sb->gfirst = sb->pfirst = sb->gnext = sb->pnext = NULL;
     sb->gcount = sb->pcount = 0;
-    sb->plocale = calloc(1, 16); /* new locale */
+    sb->plocale = msvcp_locale_alloc(); /* new locale */
 }
 
 static void sb_destroy(SB *sb)
@@ -531,6 +832,66 @@ API_ASM(msvcp140, "?in_avail@" SBN "QEAA_JXZ", int64_t, msvcp_sb_in_avail, (SB *
     return n > 0 ? n : ((int64_t(WINAPI *)(SB *))SBV(sb, SB_SHOWMANYC))(sb);
 }
 API_ASM(msvcp140, "?pubsync@" SBN "QEAAHXZ", int, msvcp_sb_pubsync, (SB * sb)) { return sb_sync(sb); }
+
+/* _Init: point the six indirection slots at the members (and clear the buffers), or at the caller's
+ * parallel storage; the protected member functions below are the ones inlined header code imports. */
+API_ASM(msvcp140, "?_Init@" SBN "IEAAXXZ", void, msvcp_sb_Init, (SB * sb))
+{
+    sb->igfirst = &sb->gfirst;
+    sb->ipfirst = &sb->pfirst;
+    sb->ignext = &sb->gnext;
+    sb->ipnext = &sb->pnext;
+    sb->igcount = &sb->gcount;
+    sb->ipcount = &sb->pcount;
+    sb->pfirst = sb->pnext = NULL;
+    sb->pcount = 0;
+    sb->gfirst = sb->gnext = NULL;
+    sb->gcount = 0;
+}
+
+API_ASM(msvcp140, "?_Init@" SBN "IEAAXPEAPEAD0PEAH001@Z", void, msvcp_sb_Init6,
+        (SB * sb, char **gf, char **gn, int *gc, char **pf, char **pn, int *pc))
+{
+    sb->igfirst = gf;
+    sb->ipfirst = pf;
+    sb->ignext = gn;
+    sb->ipnext = pn;
+    sb->igcount = gc;
+    sb->ipcount = pc;
+}
+
+API_ASM(msvcp140, "?_Gnavail@" SBN "IEBA_JXZ", int64_t, msvcp_sb_Gnavail, (const SB *sb))
+{
+    return *sb->ignext ? *sb->igcount : 0;
+}
+
+API_ASM(msvcp140, "?_Pnavail@" SBN "IEBA_JXZ", int64_t, msvcp_sb_Pnavail, (const SB *sb))
+{
+    return *sb->ipnext ? *sb->ipcount : 0;
+}
+
+API_ASM(msvcp140, "?_Gninc@" SBN "IEAAPEADXZ", char *, msvcp_sb_Gninc, (SB * sb))
+{
+    --*sb->igcount;
+    return (*sb->ignext)++;
+}
+
+API_ASM(msvcp140, "?_Gndec@" SBN "IEAAPEADXZ", char *, msvcp_sb_Gndec, (SB * sb))
+{
+    ++*sb->igcount;
+    return --(*sb->ignext);
+}
+
+/* basic_streambuf::getloc() returns * _Plocale by value. A class with a copy constructor and
+ * destructor is returned through a hidden buffer (rcx), with `this` in rdx; the returned locale
+ * owns a reference to the _Locimp, as locale's copy constructor makes one. */
+API_ASM(msvcp140, "?getloc@" SBN "QEBA?AVlocale@2@XZ", void *, msvcp_sb_getloc, (void *ret, const SB *sb))
+{
+    void *imp = sb->plocale ? *(void *const *)sb->plocale : (void *)&msvcp_global_locimp;
+    facet_inc(imp);
+    *(void **)ret = imp;
+    return ret;
+}
 
 /* the protected virtuals' default implementations (programs derive from the class and import the
  * ones they do not override) */
@@ -957,6 +1318,36 @@ static void isentry_end(sentry_t *s)
         sb_unlock(s->sb);
 }
 
+/* basic_istream::_Ipfx(bool noskip): the body of the inline sentry, exported for code that calls
+ * it directly. A set state bit fails the sentry (setstate(failbit)); end of input after skipping
+ * white space sets eofbit too. */
+MSVCP_EXPORT_THROWING("?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z", BYTE, msvcp_istream_Ipfx,
+                      (void *is, BYTE noskip))
+{
+    BI *ios = ios_of(is);
+    if (ios->base.mystate != 0) {
+        ios_clear(ios, ios->base.mystate | IOS_FAIL, 0);
+        return 0;
+    }
+    if (ios->tie)
+        ostream_flush_impl(ios->tie);
+    int eof = 0;
+    if (!noskip && (ios->base.fmtfl & FMT_SKIPWS) && ios->strbuf) {
+        int c = sb_sgetc(ios->strbuf);
+        for (;; c = sb_snextc(ios->strbuf)) {
+            if (c == EOF_) {
+                eof = 1;
+                break;
+            }
+            if (!isspace(c))
+                break;
+        }
+    }
+    if (eof)
+        ios_clear(ios, ios->base.mystate | IOS_EOF | IOS_FAIL, 0);
+    return ios->base.mystate == 0;
+}
+
 MSVCP_EXPORT_THROWING("?peek@" ISN "QEAAHXZ", int, msvcp_istream_peek, (void *is))
 {
     CHCOUNT(is) = 0;
@@ -1322,4 +1713,269 @@ static void *WINAPI iostream_sdd(BI *ios, unsigned flags)
     if (flags & 1)
         free((char *)ios - 24);
     return (char *)ios - 24;
+}
+
+/* ---- short extraction and ios_base manipulators ------------------------------------------------------- */
+MSVCP_EXPORT_THROWING("??5" ISN "QEAAAEAV01@AEAF@Z", void *, msvcp_istream_short, (void *is, int16_t *v))
+{
+    in_integer(is, v, 16, 1);
+    return is;
+}
+
+/* basic_istream& operator>>(ios_base& (*pf)(ios_base&)): std::hex, std::dec, std::fixed, ... */
+MSVCP_EXPORT_THROWING("??5" ISN "QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", void *, msvcp_istream_manip_ios,
+                      (void *is, void *(WINAPI *pf)(void *)))
+{
+    pf(ios_of(is));
+    return is;
+}
+
+/* ---- wide (wchar_t, 2-byte elements) stream members ---------------------------------------------------- */
+/* The virtual functions of basic_streambuf<wchar_t> take wchar_t* / streamsize; everything else
+ * (the object layout, the ios_base part, the sentry logic) is shared with the narrow streams. */
+static int64_t sbw_gnavail(SB *sb) { return *sb->ignext ? *sb->igcount : 0; }
+static int sbw_underflow(SB *sb) { return ((int(WINAPI *)(SB *))SBV(sb, SB_UNDERFLOW))(sb); }
+static int sbw_uflow(SB *sb) { return ((int(WINAPI *)(SB *))SBV(sb, SB_UFLOW))(sb); }
+static int64_t sbw_xsgetn(SB *sb, uint16_t *p, int64_t n)
+{
+    return ((int64_t(WINAPI *)(SB *, uint16_t *, int64_t))SBV(sb, SB_XSGETN))(sb, p, n);
+}
+static int64_t sbw_xsputn(SB *sb, const uint16_t *p, int64_t n)
+{
+    return ((int64_t(WINAPI *)(SB *, const uint16_t *, int64_t))SBV(sb, SB_XSPUTN))(sb, p, n);
+}
+static int sbw_sgetc(SB *sb) { return sbw_gnavail(sb) > 0 ? *(const uint16_t *)*sb->ignext : sbw_underflow(sb); }
+static int sbw_snextc(SB *sb)
+{
+    int c = sbw_gnavail(sb) > 0 ? (--*sb->igcount, *(const uint16_t *)(*sb->ignext)++) : sbw_uflow(sb);
+    return c == EOF_ ? EOF_ : sbw_sgetc(sb);
+}
+
+MSVCP_EXPORT_THROWING("?write@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEB_W_J@Z", void *,
+                      msvcp_ostream_W_write, (void *os, const uint16_t *p, int64_t n))
+{
+    sentry_t se;
+    osentry_begin(&se, os);
+    if (se.ok && se.sb && n > 0 && sbw_xsputn(se.sb, p, n) != n)
+        msvcp_ios_setstate(se.ios, IOS_BAD);
+    osentry_end(&se, os);
+    return os;
+}
+
+MSVCP_EXPORT_THROWING("?read@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEA_W_J@Z", void *,
+                      msvcp_istream_W_read, (void *is, uint16_t *p, int64_t n))
+{
+    CHCOUNT(is) = 0;
+    sentry_t se;
+    int state = 0;
+    if (isentry_begin(&se, is, 1) && n > 0) {
+        int64_t got = sbw_xsgetn(se.sb, p, n);
+        CHCOUNT(is) = got;
+        if (got != n)
+            state |= IOS_EOF | IOS_FAIL;
+    }
+    msvcp_ios_setstate(se.ios, state);
+    isentry_end(&se);
+    return is;
+}
+
+API_ASM(msvcp140, "?gcount@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEBA_JXZ", int64_t, msvcp_istream_W_gcount,
+        (const void *is))
+{
+    return CHCOUNT(is);
+}
+
+/* fpos<mbstate_t>: {streamoff; fpos_t; _Mbstatet} = 24 bytes, returned through a hidden pointer */
+typedef struct {
+    int64_t off;
+    int64_t pos;
+    int32_t state;
+    int32_t pad;
+} msvcp_fpos;
+_Static_assert(sizeof(msvcp_fpos) == 24, "fpos<mbstate_t>");
+
+static void sb_seekoff_fp(SB *sb, msvcp_fpos *ret, int64_t off, int dir, int mode)
+{
+    ((void(WINAPI *)(SB *, void *, int64_t, int, int))SBV(sb, SB_SEEKOFF))(sb, ret, off, dir, mode);
+}
+static void sb_seekpos_fp(SB *sb, msvcp_fpos *ret, const void *pos, int mode)
+{
+    ((void(WINAPI *)(SB *, void *, const void *, int))SBV(sb, SB_SEEKPOS))(sb, ret, pos, mode);
+}
+
+/* seekg/tellg: clear eofbit, run the sentry with noskip, then pubseekpos/pubseekoff(mode = in).
+ * A returned offset of -1 is the failure marker the STL checks. */
+static void *istream_seek_is(void *is, const void *pos, int64_t off, int dir, int by_pos)
+{
+    BI *ios = ios_of(is);
+    msvcp_fpos fp = {-1, 0, 0, 0};
+    ios_clear(ios, ios->base.mystate & ~IOS_EOF, 0);
+    sentry_t se;
+    int state = 0;
+    if (isentry_begin(&se, is, 1)) {
+        if (se.sb) {
+            if (by_pos)
+                sb_seekpos_fp(se.sb, &fp, pos, 1);
+            else
+                sb_seekoff_fp(se.sb, &fp, off, dir, 1);
+        }
+        if (fp.off == -1)
+            state |= IOS_FAIL;
+    }
+    msvcp_ios_setstate(se.ios, state);
+    isentry_end(&se);
+    return is;
+}
+
+MSVCP_EXPORT_THROWING("?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z", void *,
+                      msvcp_istream_seekg_off, (void *is, int64_t off, int dir))
+{
+    return istream_seek_is(is, NULL, off, dir, 0);
+}
+
+MSVCP_EXPORT_THROWING("?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z",
+                      void *, msvcp_istream_seekg_pos, (void *is, const void *pos))
+{
+    return istream_seek_is(is, pos, 0, 0, 1);
+}
+
+MSVCP_EXPORT_THROWING("?seekg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@_JH@Z", void *,
+                      msvcp_istream_W_seekg_off, (void *is, int64_t off, int dir))
+{
+    return istream_seek_is(is, NULL, off, dir, 0);
+}
+
+MSVCP_EXPORT_THROWING("?seekg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z",
+                      void *, msvcp_istream_W_seekg_pos, (void *is, const void *pos))
+{
+    return istream_seek_is(is, pos, 0, 0, 1);
+}
+
+static void *istream_tell_is(void *ret, void *is)
+{
+    msvcp_fpos *fp = ret;
+    memset(fp, 0, sizeof *fp);
+    fp->off = -1;
+    sentry_t se;
+    if (isentry_begin(&se, is, 1)) {
+        if (se.sb)
+            sb_seekoff_fp(se.sb, fp, 0, 1 /*cur*/, 1 /*in*/);
+    }
+    isentry_end(&se);
+    return ret;
+}
+
+MSVCP_EXPORT_THROWING("?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", void *,
+                      msvcp_istream_tellg, (void *ret, void *is))
+{
+    return istream_tell_is(ret, is);
+}
+
+MSVCP_EXPORT_THROWING("?tellg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", void *,
+                      msvcp_istream_W_tellg, (void *ret, void *is))
+{
+    return istream_tell_is(ret, is);
+}
+
+/* ---- std::_Fiopen: the std::filebuf open helper -------------------------------------------------------- */
+/* ios_base::openmode bits (MSVC <ios>) */
+enum {
+    OM_IN = 0x01, OM_OUT = 0x02, OM_ATE = 0x04, OM_APP = 0x08, OM_TRUNC = 0x10, OM_BINARY = 0x20,
+    OM_NOCREATE = 0x40, OM_NOREPLACE = 0x80
+};
+
+extern void *WINAPI __aw_msvcrt__fsopen(const char *path, const char *mode, int shflag);
+extern void *WINAPI __aw_msvcrt__wfsopen(const WCHAR *path, const WCHAR *mode, int shflag);
+extern int WINAPI __aw_msvcrt_fseek(void *f, int32_t off, int whence);
+extern int WINAPI __aw_msvcrt_fclose(void *f);
+extern int WINAPI __aw_msvcrt__access(const char *path, int mode);
+extern int WINAPI __aw_msvcrt__waccess(const WCHAR *path, int mode);
+
+/* the mode index table of <fstream>'s _Xfiopen, with the mode strings of _Xfsopen */
+static void *fiopen_impl(const void *filename, int mode, int prot, int wide)
+{
+    static const char *const mods[20] = {"r",  "w",  "w",   "a",   "rb",  "wb",  "wb",   "ab",
+                                         "r+", "w+", "a+",  "r+b", "w+b", "a+b", "wx",   "wx",
+                                         "w+x", "wbx", "wbx", "w+bx"};
+    static const int valid[20] = {
+        OM_IN,
+        OM_OUT,
+        OM_OUT | OM_TRUNC,
+        OM_OUT | OM_APP,
+        OM_IN | OM_BINARY,
+        OM_OUT | OM_BINARY,
+        OM_OUT | OM_TRUNC | OM_BINARY,
+        OM_OUT | OM_APP | OM_BINARY,
+        OM_IN | OM_OUT,
+        OM_IN | OM_OUT | OM_TRUNC,
+        OM_IN | OM_OUT | OM_APP,
+        OM_IN | OM_OUT | OM_BINARY,
+        OM_IN | OM_OUT | OM_TRUNC | OM_BINARY,
+        OM_IN | OM_OUT | OM_APP | OM_BINARY,
+        OM_OUT | OM_NOREPLACE,
+        OM_OUT | OM_TRUNC | OM_NOREPLACE,
+        OM_OUT | OM_IN | OM_TRUNC | OM_NOREPLACE,
+        OM_OUT | OM_BINARY | OM_NOREPLACE,
+        OM_OUT | OM_BINARY | OM_TRUNC | OM_NOREPLACE,
+        OM_OUT | OM_IN | OM_TRUNC | OM_BINARY | OM_NOREPLACE,
+    };
+    int at_end = (mode & OM_ATE) != 0;
+    int noreplace = (mode & OM_NOREPLACE) != 0;
+    if (mode & OM_NOCREATE)
+        mode |= OM_IN;
+    if (mode & OM_APP)
+        mode |= OM_OUT;
+    mode &= ~(OM_ATE | OM_NOCREATE);
+    int n = -1;
+    for (int i = 0; i < 20; i++)
+        if (valid[i] == mode) {
+            n = i;
+            break;
+        }
+    if (n < 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    char m[8];
+    snprintf(m, sizeof m, "%s", mods[n]);
+    char *x = strchr(m, 'x'); /* our fopen has no exclusive-create mode; checked below instead */
+    if (x)
+        memmove(x, x + 1, strlen(x + 1) + 1);
+    if (noreplace && (wide ? __aw_msvcrt__waccess((const WCHAR *)filename, 0) : __aw_msvcrt__access(filename, 0)) == 0) {
+        errno = EEXIST;
+        return NULL;
+    }
+    void *fp;
+    if (wide) {
+        WCHAR wm[8];
+        for (int i = 0; i < 8; i++)
+            wm[i] = (WCHAR)m[i];
+        fp = __aw_msvcrt__wfsopen((const WCHAR *)filename, wm, prot);
+    } else {
+        fp = __aw_msvcrt__fsopen(filename, m, prot);
+    }
+    if (!fp)
+        return NULL;
+    if (at_end && __aw_msvcrt_fseek(fp, 0, 2) != 0) {
+        __aw_msvcrt_fclose(fp);
+        return NULL;
+    }
+    return fp;
+}
+
+API_ASM(msvcp140, "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z", void *, msvcp_Fiopen, (const char *name, int mode, int prot))
+{
+    return fiopen_impl(name, mode, prot, 0);
+}
+
+API_ASM(msvcp140, "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z", void *, msvcp_Fiopen_W, (const WCHAR *name, int mode, int prot))
+{
+    return fiopen_impl(name, mode, prot, 1);
+}
+
+/* TRANSITION, ABI: the unsigned short* spelling is another name for the wide form */
+API_ASM(msvcp140, "?_Fiopen@std@@YAPEAU_iobuf@@PEBGHH@Z", void *, msvcp_Fiopen_U,
+        (const uint16_t *name, int mode, int prot))
+{
+    return fiopen_impl(name, mode, prot, 1);
 }

@@ -136,3 +136,15 @@ runtime/msvcrt_undname.c
 runtime/msvcrt_cxx.c
 runtime/ntdll_ldr.c
 runtime/ntdll_kusd.c
+runtime/xinput.c
+runtime/k32_iocp.c
+runtime/k32_procstat.c
+runtime/k32_job.c
+runtime/ws2_io.c
+runtime/crypt32_cert.c
+runtime/dbghelp.c
+runtime/ole32_marshal.c
+runtime/user32_display.c
+runtime/user32_rawinput.c
+runtime/secur32.c
+runtime/k32_appmodel.c

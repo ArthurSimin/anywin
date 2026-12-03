@@ -1518,6 +1518,8 @@ int aw_is_visible(const aw_win *w);
 BOOL aw_show_window(aw_win *w, int cmd);
 void aw_set_pos(aw_win *w, int x, int y, int cx, int cy, UINT flags);
 void aw_on_configure(aw_win *w, int x, int y, int cx, int cy);
+void aw_on_wm_state(aw_win *w, int state); /* window manager minimized (3) or restored (1) w */
+void aw_update_x_frame(aw_win *w);         /* WM decorations / fullscreen state from style and rect */
 
 /* user32_nc.c */
 void aw_nc_calc(aw_win *w);
@@ -1569,6 +1571,10 @@ void aw_input_dispatch(aw_plat_event *ev);
 void aw_activate_top(aw_win *top, int active);
 void aw_capture_set(HWND h);
 void aw_hover_idle(void);
+int aw_rawinput_event(const aw_plat_event *ev); /* user32_rawinput.c: 1 = no legacy messages */
+int aw_clip_cursor_rect(RECT *r);               /* stk_user.c: the ClipCursor rectangle, 0 when none */
+void aw_focus_idle(void);   /* applies an X focus loss once its delay has passed */
+int aw_focus_idle_ms(void); /* ms until that, -1 with none pending */
 void aw_apply_cursor(aw_win *w);
 void aw_key_set(int vk, int down, int toggled);
 extern uint8_t aw_key_state[256]; /* key state of the message being processed (see user32_input.c) */

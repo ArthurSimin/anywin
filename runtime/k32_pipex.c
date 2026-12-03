@@ -3,6 +3,7 @@
  * Pipes are H_FILE objects over pipe/socket descriptors. */
 #include "aw.h"
 #include "k32.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -191,4 +192,125 @@ API(kernel32, BOOL, CancelIoEx, (HANDLE h, void *ov))
     if (aw_dirwatch_cancel(o, ov))
         return TRUE;
     return fail(ERR_NOT_FOUND), FALSE;
+}
+
+/* ---- A forms and the endpoint process ids ------------------------------------------------ */
+API(kernel32, BOOL, GetNamedPipeHandleStateA,
+    (HANDLE h, DWORD *state, DWORD *cur, DWORD *collect, DWORD *timeout, char *user, DWORD usermax))
+{
+    int fd = aw_handle_fd(h);
+    if (fd < 0 && !aw_handle_get(h, H_FILE))
+        return fail(ERR_INVALID_HANDLE), FALSE;
+    if (state) {
+        int fl = fd < 0 ? 0 : fcntl(fd, F_GETFL);
+        *state = fl > 0 && (fl & O_NONBLOCK) ? PIPE_NOWAIT : 0;
+    }
+    if (cur)
+        *cur = 1;
+    if (collect)
+        *collect = 0;
+    if (timeout)
+        *timeout = 0;
+    if (user && usermax) {
+        struct passwd *pw = getpwuid(getuid());
+        const char *name = pw ? pw->pw_name : "user";
+        size_t n = strlen(name);
+        if (n + 1 > usermax)
+            return fail(122), FALSE; /* ERROR_INSUFFICIENT_BUFFER */
+        memcpy(user, name, n + 1);
+    }
+    return TRUE;
+}
+
+/* pid of the other end of a socketpair/Unix socket, through SO_PEERCRED */
+static int socket_peer_pid(int fd)
+{
+    int domain = 0;
+    socklen_t l = sizeof domain;
+    if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &l) != 0 || domain != AF_UNIX)
+        return -1;
+    struct ucred {
+        pid_t pid;
+        uid_t uid;
+        gid_t gid;
+    } cr;
+    l = sizeof cr;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &l) != 0)
+        return -1;
+    return (int)cr.pid;
+}
+
+/* pid of a process (or the other end in this process) that has the same FIFO open */
+static int fifo_peer_pid(const struct stat *mine, int self_fd)
+{
+    DIR *proc = opendir("/proc");
+    if (!proc)
+        return 0;
+    int found = 0;
+    struct dirent *pe;
+    while (!found && (pe = readdir(proc))) {
+        if (pe->d_name[0] < '0' || pe->d_name[0] > '9')
+            continue;
+        unsigned long pid = strtoul(pe->d_name, NULL, 10);
+        int self = (pid_t)pid == getpid();
+        char fddir[64];
+        snprintf(fddir, sizeof fddir, "/proc/%lu/fd", pid);
+        DIR *fds = opendir(fddir);
+        if (!fds)
+            continue;
+        struct dirent *fe;
+        while ((fe = readdir(fds))) {
+            if (fe->d_name[0] == '.')
+                continue;
+            if (self && atoi(fe->d_name) == self_fd)
+                continue;
+            char path[320];
+            snprintf(path, sizeof path, "%s/%s", fddir, fe->d_name);
+            struct stat st;
+            if (stat(path, &st) == 0 && st.st_dev == mine->st_dev && st.st_ino == mine->st_ino) {
+                found = (int)pid;
+                break;
+            }
+        }
+        closedir(fds);
+    }
+    closedir(proc);
+    return found;
+}
+
+static BOOL pipe_peer(HANDLE h, DWORD *pid)
+{
+    int fd = aw_handle_fd(h);
+    if (pid)
+        *pid = 0;
+    if (!pid)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    if (fd < 0)
+        return fail(ERR_INVALID_HANDLE), FALSE;
+    struct stat st;
+    if (fstat(fd, &st) != 0)
+        return fail(ERR_INVALID_HANDLE), FALSE;
+    int p = -1;
+    if (S_ISSOCK(st.st_mode))
+        p = socket_peer_pid(fd);
+    else if (S_ISFIFO(st.st_mode))
+        p = fifo_peer_pid(&st, fd);
+    else
+        return fail(ERR_INVALID_FUNCTION), FALSE; /* not a pipe */
+    if (p <= 0)
+        return fail(ERR_NOT_FOUND), FALSE;
+    *pid = (DWORD)p;
+    return TRUE;
+}
+
+/* The runtime has no distinct server/client ends for a FIFO: both report the process at the other
+ * end. For a socketpair the peer credentials give exactly that process. */
+API(kernel32, BOOL, GetNamedPipeClientProcessId, (HANDLE h, DWORD *pid))
+{
+    return pipe_peer(h, pid);
+}
+
+API(kernel32, BOOL, GetNamedPipeServerProcessId, (HANDLE h, DWORD *pid))
+{
+    return pipe_peer(h, pid);
 }

@@ -148,3 +148,67 @@ API(shell32, HRESULT, SHGetFolderPathA, (HWND hwnd, int csidl, HANDLE token, DWO
     }
     return 0;
 }
+
+/* ---- SHCreateDirectoryEx: recursive mkdir, Windows error codes ---- */
+#include <errno.h>
+#include <sys/stat.h>
+
+static int make_path(const char *unixpath)
+{
+    char buf[4096];
+    size_t n = strlen(unixpath);
+    if (n >= sizeof buf)
+        return 0xCE; /* ERROR_FILENAME_EXCED_RANGE */
+    memcpy(buf, unixpath, n + 1);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p != '/')
+            continue;
+        *p = 0;
+        if (mkdir(buf, 0777) != 0 && errno != EEXIST)
+            return 0x1000 | errno;
+        *p = '/';
+    }
+    if (mkdir(buf, 0777) == 0)
+        return 0;
+    if (errno == EEXIST) {
+        struct stat st;
+        return stat(buf, &st) == 0 && S_ISDIR(st.st_mode) ? 0 : 0xB7; /* already a directory: success */
+    }
+    return 0x1000 | errno;
+}
+
+API(shell32, int, SHCreateDirectoryExA, (HWND hwnd, const char *path, const void *sa))
+{
+    (void)hwnd;
+    (void)sa;
+    if (!path || !*path)
+        return 0xA1; /* ERROR_BAD_PATHNAME */
+    char *u = aw_unix_path(path);
+    if (!u)
+        return 0xA1;
+    int r = make_path(u);
+    free(u);
+    return r;
+}
+
+API(shell32, int, SHCreateDirectoryExW, (HWND hwnd, const WCHAR *path, const void *sa))
+{
+    if (!path || !*path)
+        return 0xA1;
+    char *u = aw_unix_pathW(path);
+    if (!u)
+        return 0xA1;
+    int r = make_path(u);
+    free(u);
+    return r;
+}
+
+/* No drag-and-drop is ever delivered (WM_DROPFILES is never posted), so there is no drop point:
+ * report the origin and FALSE, as Windows does for a drop outside the client area. */
+API(shell32, BOOL, DragQueryPoint, (HANDLE hdrop, POINT *pt))
+{
+    (void)hdrop;
+    if (pt)
+        pt->x = pt->y = 0;
+    return FALSE;
+}

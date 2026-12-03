@@ -329,3 +329,41 @@ API(msvcp140, void, _Thrd_sleep, (const xtime_t *t))
 }
 
 API(msvcp140, void, _Thrd_sleep_for, (uint32_t ms)) { msleep(ms); }
+
+/* ---- time and random_device -------------------------------------------------------------------- */
+/* _Xtime_get_ticks: 100-nanosecond intervals since 1970-01-01 (GetSystemTimeAsFileTime minus the
+ * FILETIME epoch), the clock <chrono>'s system_clock uses. */
+API(msvcp140, int64_t, _Xtime_get_ticks, (void))
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 10000000 + ts.tv_nsec / 100;
+}
+
+/* the same counter Windows' QueryPerformanceCounter pair provides (kernel32_ext.c) */
+extern BOOL WINAPI __aw_kernel32_QueryPerformanceCounter(int64_t *count);
+extern BOOL WINAPI __aw_kernel32_QueryPerformanceFrequency(int64_t *freq);
+extern int WINAPI __aw_msvcrt_rand_s(unsigned *out);
+
+API(msvcp140, int64_t, _Query_perf_counter, (void))
+{
+    int64_t c = 0;
+    __aw_kernel32_QueryPerformanceCounter(&c);
+    return c;
+}
+
+API(msvcp140, int64_t, _Query_perf_frequency, (void))
+{
+    int64_t f = 0;
+    __aw_kernel32_QueryPerformanceFrequency(&f);
+    return f;
+}
+
+/* std::_Random_device: rand_s, as in msvcp140's xrngdev.cpp (a failure there would throw
+ * out_of_range; the CRT's rand_s does not fail here) */
+API_ASM(msvcp140, "?_Random_device@std@@YAIXZ", unsigned, _Random_device, (void))
+{
+    unsigned v = 0;
+    __aw_msvcrt_rand_s(&v);
+    return v;
+}

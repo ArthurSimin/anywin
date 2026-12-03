@@ -213,3 +213,46 @@ API(hid, LONG, HidP_GetLinkCollectionNodes, (void *nodes, ULONG *len, void *pp))
         *len = 0;
     return HIDP_STATUS_INVALID_PREPARSED_DATA;
 }
+
+/* ---- device interface queries on an empty set -------------------------------------------- */
+#define E_NO_SUCH_DEVINST 0xE000020Bu /* APPLICATION_ERROR_MASK | ERROR_SEVERITY_ERROR | 0x20B */
+
+API(setupapi, BOOL, SetupDiGetDeviceRegistryPropertyW,
+    (HANDLE set, void *info, DWORD prop, DWORD *type, BYTE *buf, DWORD size, DWORD *need))
+{
+    (void)info;
+    (void)prop;
+    if (type)
+        *type = 0;
+    if (need)
+        *need = 0;
+    if (!devset_get(set))
+        return FALSE;
+    if (buf && size)
+        buf[0] = 0;
+    aw_set_last_error(E_NO_SUCH_DEVINST);
+    return FALSE;
+}
+
+API(setupapi, HKEY, SetupDiOpenDeviceInterfaceRegKey, (HANDLE set, void *info, DWORD index, DWORD sam))
+{
+    (void)info;
+    (void)index;
+    (void)sam;
+    if (!devset_get(set))
+        return INVALID_HANDLE_VALUE;
+    aw_set_last_error(E_NO_SUCH_DEVINST);
+    return INVALID_HANDLE_VALUE;
+}
+
+API(setupapi, BOOL, SetupDiGetDeviceInterfaceAlias, (HANDLE set, void *info, const GUID_W *alias, void *out))
+{
+    (void)info;
+    (void)alias;
+    if (out)
+        memset(out, 0, 32); /* SP_DEVICE_INTERFACE_DATA */
+    if (!devset_get(set))
+        return FALSE;
+    aw_set_last_error(E_NO_SUCH_DEVINST);
+    return FALSE;
+}

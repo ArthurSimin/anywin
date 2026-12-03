@@ -72,7 +72,8 @@ enum {
 
 enum {
     PEV_NONE, PEV_EXPOSE, PEV_CONFIGURE, PEV_CLOSE, PEV_KEYDOWN, PEV_KEYUP, PEV_BUTTONDOWN, PEV_BUTTONUP,
-    PEV_MOTION, PEV_WHEEL, PEV_ENTER, PEV_LEAVE, PEV_FOCUSIN, PEV_FOCUSOUT, PEV_MAP, PEV_UNMAP
+    PEV_MOTION, PEV_WHEEL, PEV_ENTER, PEV_LEAVE, PEV_FOCUSIN, PEV_FOCUSOUT, PEV_MAP, PEV_UNMAP,
+    PEV_WMSTATE /* x: ICCCM WM_STATE of a managed window (1 normal, 3 iconic, 0 withdrawn) */
 };
 
 /* modifier / button state bits in aw_plat_event.mods */
@@ -116,6 +117,7 @@ void plat_window_set_resizable(uint32_t win, int resizable);
 void plat_window_activate(uint32_t win);            /* raise + ask WM/X server for focus */
 void plat_window_minimize(uint32_t win);
 void plat_window_maximize(uint32_t win, int on);
+void plat_window_set_frame(uint32_t win, int decorated, int fullscreen); /* WM frame + fullscreen state */
 void plat_window_get_pos(uint32_t win, int *x, int *y); /* screen pos of window top-left */
 void plat_put(uint32_t win, const aw_surface *s, const RECT *r); /* copy r (surface==window coords) */
 void plat_flush(void);

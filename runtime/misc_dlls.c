@@ -7,6 +7,8 @@
 #include <sys/random.h>
 #include <unistd.h>
 
+HRESULT WINAPI __aw_shell32_SHGetFolderPathW(HWND hwnd, int csidl, HANDLE token, DWORD flags, WCHAR *path);
+
 #define S_OK 0
 #define E_INVALIDARG ((HRESULT)0x80070057u)
 #define E_OUTOFMEMORY ((HRESULT)0x8007000Eu)
@@ -495,3 +497,25 @@ API(setupapi, DWORD, CM_Get_Device_IDA, (DWORD inst, char *buf, ULONG len, ULONG
 ALIAS(cfgmgr32, CM_Locate_DevNodeA, __aw_setupapi_CM_Locate_DevNodeA);
 ALIAS(cfgmgr32, CM_Get_Parent, __aw_setupapi_CM_Get_Parent);
 ALIAS(cfgmgr32, CM_Get_Device_IDA, __aw_setupapi_CM_Get_Device_IDA);
+
+/* userenv: the profile directory is the home directory in the Windows form. */
+API(userenv, BOOL, GetUserProfileDirectoryW, (HANDLE token, WCHAR *path, DWORD *size))
+{
+    (void)token;
+    if (!size)
+        return FALSE;
+    WCHAR buf[1024];
+    if (!__aw_shell32_SHGetFolderPathW(NULL, 40 /* CSIDL_PROFILE */, NULL, 0, buf)) {
+        DWORD need = (DWORD)(aw_wcslen(buf) + 1);
+        if (!path || *size < need) {
+            *size = need;
+            aw_set_last_error(122); /* ERROR_INSUFFICIENT_BUFFER */
+            return FALSE;
+        }
+        memcpy(path, buf, need * sizeof(WCHAR));
+        *size = need;
+        return TRUE;
+    }
+    aw_set_last_error(5);
+    return FALSE;
+}

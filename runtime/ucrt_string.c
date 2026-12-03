@@ -334,6 +334,7 @@ API(msvcrt, unsigned long long, strtoull, (const char *s, char **end, int base))
 API(msvcrt, long long, _strtoi64, (const char *s, char **end, int base)) { return strtoll(s, end, base); }
 API(msvcrt, unsigned long long, _strtoui64, (const char *s, char **end, int base)) { return strtoull(s, end, base); }
 API(msvcrt, long long, _atoi64, (const char *s)) { return strtoll(s, NULL, 10); }
+API(msvcrt, int64_t, atoll, (const char *s)) { return s ? strtoll(s, NULL, 10) : 0; }
 
 static int wspace(unsigned c)
 {
@@ -727,6 +728,83 @@ API(msvcrt, int, wctomb, (char *s, WCHAR wc))
     mbst st = {0, 0, 0};
     size_t r = wcrtomb_impl(s, wc, &st);
     return r == (size_t)-1 || !r ? -1 : (int)r;
+}
+
+/* ---- secure string conversion (mbstowcs_s / wcstombs_s) ---------------------------------------- */
+/* count is the maximum number of output elements (wide characters or bytes) without the
+ * terminating null, or _TRUNCATE. *ret gets the converted size including the terminator.
+ * Truncation returns STRUNCATE (80), like the UCRT; a count larger than the buffer is an invalid
+ * parameter (EINVAL instead of the UCRT's fast-fail, so a caller can recover). */
+#define SECURE_TRUNCATE ((size_t)-1)
+#define STRUNCATE 80
+
+API(msvcrt, int, mbstowcs_s, (size_t *ret, WCHAR *dst, size_t size_in_words, const char *src, size_t count))
+{
+    if (!src || (!dst && size_in_words) || (dst && !size_in_words)) {
+        errno = EINVAL;
+        return EINVAL;
+    }
+    int need = aw_u2w_buf(src, -1, NULL, 0);
+    if (!dst) { /* size_in_words == 0: report the buffer size the caller needs */
+        if (ret)
+            *ret = (size_t)need + 1;
+        return 0;
+    }
+    if (count != SECURE_TRUNCATE && count > size_in_words - 1) {
+        errno = EINVAL;
+        return EINVAL;
+    }
+    size_t take = (size_t)need;
+    if (count == SECURE_TRUNCATE)
+        take = size_in_words - 1;
+    else if (take > count)
+        take = count;
+    int truncated = take < (size_t)need;
+    if (take)
+        aw_u2w_buf(src, -1, dst, (int)take);
+    dst[take] = 0;
+    if (ret)
+        *ret = take + 1;
+    return truncated ? STRUNCATE : 0;
+}
+
+API(msvcrt, int, wcstombs_s, (size_t *ret, char *dst, size_t size_in_bytes, const WCHAR *src, size_t count))
+{
+    if (!src || (!dst && size_in_bytes) || (dst && !size_in_bytes)) {
+        errno = EINVAL;
+        return EINVAL;
+    }
+    char *u = aw_w2u(src, -1);
+    if (!u) {
+        errno = ENOMEM;
+        return ENOMEM;
+    }
+    size_t need = strlen(u);
+    if (!dst) {
+        free(u);
+        if (ret)
+            *ret = need + 1;
+        return 0;
+    }
+    if (count != SECURE_TRUNCATE && count > size_in_bytes - 1) {
+        free(u);
+        errno = EINVAL;
+        return EINVAL;
+    }
+    size_t take = need;
+    if (count == SECURE_TRUNCATE)
+        take = size_in_bytes - 1;
+    else if (take > count)
+        take = count;
+    int truncated = take < need;
+    while (take > 0 && take < need && ((unsigned char)u[take] & 0xc0) == 0x80)
+        take--; /* do not split a UTF-8 sequence */
+    memcpy(dst, u, take);
+    dst[take] = 0;
+    free(u);
+    if (ret)
+        *ret = take + 1;
+    return truncated ? STRUNCATE : 0;
 }
 
 /* ---- locale data ---------------------------------------------------------------------------------------------------------- */

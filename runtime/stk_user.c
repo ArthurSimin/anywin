@@ -4,8 +4,7 @@
  *  - display enumeration: one adapter "\\.\DISPLAY1", one monitor, one mode (the X screen size,
  *    32 bpp, 60 Hz); ChangeDisplaySettingsEx accepts only that mode (no mode switching)
  *  - ClipCursor / GetClipCursor: pointer confinement with an X pointer grab (plat_confine_pointer)
- *  - raw input: RegisterRawInputDevices fails cleanly, so SDL falls back to warp-based relative
- *    mouse mode (SetCursorPos warps the X pointer); the device list is empty
+ *  - raw input: user32_rawinput.c
  *  - icons: CreateIconIndirect, CreateIconFromResource, CopyImage
  *  - IMM32: no input method, "nothing" answers; SHELL32 drag and drop: accepted, never delivered
  */
@@ -208,6 +207,16 @@ API(user32, BOOL, EnumDisplayMonitors, (HDC hdc, const RECT *clip, MONITORENUMPR
 static RECT g_clip;
 static int g_clip_set;
 
+/* The ClipCursor rectangle, for the pointer motion handling (an X grab confines the pointer to a
+ * window only: a smaller rectangle is kept by warping the pointer back into it). */
+int aw_clip_cursor_rect(RECT *r)
+{
+    if (!g_clip_set)
+        return 0;
+    *r = g_clip;
+    return 1;
+}
+
 API(user32, BOOL, GetClipCursor, (RECT *r))
 {
     if (!r) {
@@ -267,51 +276,7 @@ API(user32, BOOL, ClipCursor, (const RECT *r))
     return TRUE;
 }
 
-/* ====================================================================== */
-/* raw input: not available, SDL falls back to warping the pointer          */
-/* ====================================================================== */
-
-API(user32, BOOL, RegisterRawInputDevices, (const void *devs, UINT n, UINT size))
-{
-    (void)devs;
-    (void)n;
-    (void)size;
-    aw_set_last_error(E_NOT_SUPPORTED);
-    return FALSE;
-}
-
-API(user32, UINT, GetRawInputData, (HANDLE h, UINT cmd, void *data, UINT *size, UINT hdr))
-{
-    (void)h;
-    (void)cmd;
-    (void)data;
-    (void)size;
-    (void)hdr;
-    aw_set_last_error(E_INVALID_HANDLE);
-    return (UINT)-1;
-}
-
-API(user32, UINT, GetRawInputDeviceList, (void *list, UINT *num, UINT size))
-{
-    (void)list;
-    (void)size;
-    if (!num) {
-        aw_set_last_error(E_INVALID_PARAMETER);
-        return (UINT)-1;
-    }
-    *num = 0; /* no raw input devices */
-    return 0;
-}
-
-API(user32, UINT, GetRawInputDeviceInfoA, (HANDLE dev, UINT cmd, void *data, UINT *size))
-{
-    (void)dev;
-    (void)cmd;
-    (void)data;
-    (void)size;
-    aw_set_last_error(E_INVALID_HANDLE);
-    return (UINT)-1;
-}
+/* raw input lives in user32_rawinput.c */
 
 /* ====================================================================== */
 /* hooks, device notifications, thread input, misc                          */

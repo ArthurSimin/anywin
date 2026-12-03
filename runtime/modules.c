@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #define ERR_INVALID_HANDLE 6
+#define ERR_INVALID_PARAMETER 87
 #define ERR_MOD_NOT_FOUND 126
 #define ERR_PROC_NOT_FOUND 127
 #define ERR_DLL_INIT_FAILED 1114
@@ -812,6 +813,37 @@ API(kernel32, DWORD, GetModuleFileNameW, (HMODULE h, WCHAR *buf, DWORD n))
     free(w);
     return need - 1;
 }
+
+/* K32GetModuleBaseNameW: the file name part of the module path (no directory). */
+API(kernel32, DWORD, K32GetModuleBaseNameW, (HANDLE process, HMODULE h, WCHAR *buf, DWORD n))
+{
+    if (process != (HANDLE)(intptr_t)-1 && !aw_handle_get(process, H_PROCESS)) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return 0;
+    }
+    if (!buf || !n) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return 0;
+    }
+    WCHAR full[4096];
+    DWORD r = __aw_kernel32_GetModuleFileNameW(h, full, 4096);
+    if (!r)
+        return 0;
+    DWORD start = 0;
+    for (DWORD i = 0; i < r; i++)
+        if (full[i] == '\\' || full[i] == '/')
+            start = i + 1;
+    DWORD len = r - start;
+    if (len >= n) { /* Windows copies what fits without a terminator and fails with a small buffer */
+        memcpy(buf, full + start, (size_t)(n - 1) * sizeof(WCHAR));
+        buf[n - 1] = 0;
+        aw_set_last_error(122);
+        return 0;
+    }
+    memcpy(buf, full + start, ((size_t)len + 1) * sizeof(WCHAR));
+    return len;
+}
+
 
 /* ---- per-DLL atexit tables ------------------------------------------------------------------
  * A MinGW DLL's own startup (DllMainCRTStartup, called as its entry point) registers its

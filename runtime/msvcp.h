@@ -65,7 +65,8 @@ enum {
 /* ---- C++ exceptions (msvcp_exc.c) -------------------------------------------------------------- */
 enum {
     MX_EXCEPTION, MX_BAD_ALLOC, MX_LOGIC_ERROR, MX_LENGTH_ERROR, MX_OUT_OF_RANGE, MX_BAD_FUNCTION_CALL,
-    MX_RUNTIME_ERROR, MX_SYSTEM_ERROR, MX_IOS_FAILURE, MX_INVALID_ARGUMENT, MX_COUNT
+    MX_RUNTIME_ERROR, MX_SYSTEM_ERROR, MX_IOS_FAILURE, MX_INVALID_ARGUMENT, MX_BAD_CAST, MX_BAD_TYPEID,
+    MX_COUNT
 };
 
 /* Queues a C++ exception of class `cls` (message `msg`, error value `code` for system_error) on this

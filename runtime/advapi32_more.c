@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <pwd.h>
 #include <strings.h>
+#include <sys/random.h>
 #include <syslog.h>
 #include <unistd.h>
 
@@ -26,6 +27,9 @@ LONG WINAPI __aw_advapi32_RegCreateKeyExW(HKEY hkey, LPCWSTR sub, DWORD reserved
 LONG WINAPI __aw_advapi32_RegCreateKeyExA(HKEY hkey, LPCSTR sub, DWORD reserved, LPSTR cls, DWORD opts, DWORD sam,
                                           void *secattr, HKEY *out, DWORD *disp);
 LONG WINAPI __aw_advapi32_RegDeleteKeyW(HKEY hkey, LPCWSTR sub);
+LONG WINAPI __aw_advapi32_RegOpenKeyExW(HKEY hkey, LPCWSTR sub, DWORD opts, DWORD sam, HKEY *out);
+LONG WINAPI __aw_advapi32_RegQueryValueExW(HKEY hkey, LPCWSTR name, DWORD *reserved, DWORD *type, BYTE *data,
+                                           DWORD *cb);
 HLOCAL WINAPI __aw_kernel32_LocalAlloc(DWORD flags, SIZE_T bytes);
 
 /* ---- privileges ---- */
@@ -183,6 +187,97 @@ API(advapi32, LONG, RegFlushKey, (HKEY hkey))
 {
     (void)hkey;
     return 0;
+}
+
+/* RegGetValue: open the subkey (if any), read the value, filter by the RRF_RT_* type mask. */
+#define RRF_RT_REG_MASK 0x0000FFFFu
+#define RRF_ZEROONFAILURE 0x20000000u
+
+BOOL WINAPI __aw_kernel32_CloseHandle(HANDLE h);
+LONG WINAPI __aw_advapi32_RegOpenKeyExA(HKEY hkey, LPCSTR sub, DWORD opts, DWORD sam, HKEY *out);
+LONG WINAPI __aw_advapi32_RegQueryValueExA(HKEY hkey, LPCSTR name, DWORD *reserved, DWORD *type, BYTE *data,
+                                           DWORD *cb);
+
+static LONG rrf_filter(DWORD flags, DWORD t, LONG r, void *data, DWORD *cb)
+{
+    if (r == 0 && (flags & RRF_RT_REG_MASK) && !((1u << t) & (flags & RRF_RT_REG_MASK))) {
+        if ((flags & RRF_ZEROONFAILURE) && data && cb)
+            memset(data, 0, *cb);
+        return 2; /* ERROR_FILE_NOT_FOUND: the value exists but is not of a requested type */
+    }
+    return r;
+}
+
+static LONG reg_get_value_w(HKEY hkey, const WCHAR *subkey, const WCHAR *value, DWORD flags, DWORD *type, void *data,
+                            DWORD *cb)
+{
+    HKEY key = hkey;
+    DWORD t = 0;
+    LONG r = 0;
+    if (subkey && *subkey) {
+        r = __aw_advapi32_RegOpenKeyExW(hkey, subkey, 0, 0x20019 /* KEY_READ */, &key);
+        if (r)
+            return r;
+    }
+    r = __aw_advapi32_RegQueryValueExW(key, value, NULL, &t, data, cb);
+    if (r == 0 && type)
+        *type = t;
+    r = rrf_filter(flags, t, r, data, cb);
+    if (key != hkey)
+        __aw_kernel32_CloseHandle(key);
+    return r;
+}
+
+static LONG reg_get_value_a(HKEY hkey, const char *subkey, const char *value, DWORD flags, DWORD *type, void *data,
+                            DWORD *cb)
+{
+    HKEY key = hkey;
+    DWORD t = 0;
+    LONG r = 0;
+    if (subkey && *subkey) {
+        r = __aw_advapi32_RegOpenKeyExA(hkey, subkey, 0, 0x20019, &key);
+        if (r)
+            return r;
+    }
+    r = __aw_advapi32_RegQueryValueExA(key, value, NULL, &t, data, cb);
+    if (r == 0 && type)
+        *type = t;
+    r = rrf_filter(flags, t, r, data, cb);
+    if (key != hkey)
+        __aw_kernel32_CloseHandle(key);
+    return r;
+}
+
+API(advapi32, LONG, RegGetValueW, (HKEY hkey, LPCWSTR subkey, LPCWSTR value, DWORD flags, DWORD *type, void *data,
+                                   DWORD *cb))
+{
+    return reg_get_value_w(hkey, subkey, value, flags, type, data, cb);
+}
+
+API(advapi32, LONG, RegGetValueA, (HKEY hkey, LPCSTR subkey, LPCSTR value, DWORD flags, DWORD *type, void *data,
+                                   DWORD *cb))
+{
+    return reg_get_value_a(hkey, subkey, value, flags, type, data, cb);
+}
+
+/* SystemFunction036 (RtlGenRandom): fill the buffer from the kernel's random source. */
+API(advapi32, BOOL, SystemFunction036, (void *buf, ULONG len))
+{
+    if (!buf && len)
+        return FALSE;
+    uint8_t *p = buf;
+    ULONG left = len;
+    while (left) {
+        ssize_t n = getrandom(p, left, 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        p += n;
+        left -= (ULONG)n;
+    }
+    return left == 0;
 }
 
 /* Saving and loading hive files needs SeBackupPrivilege / SeRestorePrivilege, which a Linux

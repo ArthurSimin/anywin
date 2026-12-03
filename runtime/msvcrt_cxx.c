@@ -200,3 +200,16 @@ API_ASM(msvcrt, "??_V@YAXPEAX@Z", void, aw_op_delete_array, (void *p))
 {
     free(p);
 }
+
+/* the sized forms MSVC 2015+ emits for deleting destructors: the size is not needed by malloc */
+API_ASM(msvcrt, "??3@YAXPEAX_K@Z", void, aw_op_delete_sized, (void *p, size_t n))
+{
+    (void)n;
+    free(p);
+}
+
+API_ASM(msvcrt, "??_V@YAXPEAX_K@Z", void, aw_op_delete_array_sized, (void *p, size_t n))
+{
+    (void)n;
+    free(p);
+}

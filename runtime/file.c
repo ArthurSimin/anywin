@@ -265,6 +265,45 @@ API(kernel32, HANDLE, CreateFileA, (const char *name, DWORD access, DWORD share,
     return open_file(name, access, disp, flags);
 }
 
+/* CREATEFILE2_EXTENDED_PARAMETERS (x64): dwSize, dwFileAttributes, dwFileFlags, dwSecurityQosFlags,
+ * lpSecurityAttributes, hTemplateFile. */
+typedef struct {
+    DWORD dwSize, dwFileAttributes, dwFileFlags, dwSecurityQosFlags;
+    void *sa;
+    HANDLE tmpl;
+} CREATE_FILE2_PARAMS;
+
+API(kernel32, HANDLE, CreateFile2,
+    (const WCHAR *name, DWORD access, DWORD share, DWORD disp, const CREATE_FILE2_PARAMS *params))
+{
+    DWORD flags = 0;
+    void *sa = NULL;
+    HANDLE tmpl = NULL;
+    if (params) {
+        if (params->dwSize < sizeof *params) {
+            aw_set_last_error(ERR_INVALID_PARAMETER);
+            return INVALID_HANDLE_VALUE;
+        }
+        flags = params->dwFileAttributes | params->dwFileFlags;
+        sa = params->sa;
+        tmpl = params->tmpl;
+    }
+    return __aw_kernel32_CreateFileW(name, access, share, sa, disp, flags, tmpl);
+}
+
+/* ReOpenFile: a new handle on the same path with the requested access and flags. The original
+ * handle is left untouched, as on Windows. */
+API(kernel32, HANDLE, ReOpenFile, (HANDLE file, DWORD access, DWORD share, DWORD flags))
+{
+    aw_object *o = aw_handle_get(file, H_FILE);
+    char **path = o ? aw_obj_path(o) : NULL;
+    if (!o || !path || !*path || aw_obj_fd(o) < 0) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return INVALID_HANDLE_VALUE;
+    }
+    return __aw_kernel32_CreateFileA(*path, access, share, NULL, 3 /* OPEN_EXISTING */, flags, NULL);
+}
+
 API(kernel32, BOOL, ReadFile, (HANDLE h, void *buf, DWORD n, DWORD *nread, void *ov))
 {
     if (nread)

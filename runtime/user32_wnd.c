@@ -123,8 +123,15 @@ int aw_window_kind(const aw_win *w)
     /* WS_CAPTION is WS_BORDER | WS_DLGFRAME: a popup with only one of them (a combo's drop list is
      * WS_POPUP | WS_BORDER) has no title bar and is not managed */
     int caption = (w->style & WS_CAPTION) == WS_CAPTION;
-    if ((w->style & WS_POPUP) && !caption)
-        return PLAT_WIN_POPUP;
+    if ((w->style & WS_POPUP) && !caption) {
+        /* An owned or tool popup is a menu, drop list or tooltip: override-redirect. A frameless
+         * top-level window with no owner is an application window (borderless fullscreen windows are
+         * such windows): the window manager must manage it, or the user cannot switch away from it or
+         * close it. It gets no decorations (aw_update_x_frame). */
+        if (w->owner || (w->exstyle & WS_EX_TOOLWINDOW))
+            return PLAT_WIN_POPUP;
+        return PLAT_WIN_NORMAL;
+    }
     if (w->owner && (w->style & WS_POPUP) && caption)
         return PLAT_WIN_DIALOG;
     return PLAT_WIN_NORMAL;
@@ -821,6 +828,7 @@ static LONG_PTR set_wl(HWND h, int idx, LONG_PTR val, int size, int unicode)
         ss.styleNew = (DWORD)val;
         aw_call_proc(w, WM_STYLECHANGING, (WPARAM)(LONG_PTR)idx, (LPARAM)&ss, w->unicode);
         if (idx == -16) w->style = ss.styleNew; else w->exstyle = ss.styleNew;
+        aw_update_x_frame(w); /* a caption added or removed changes the window-manager frame */
         aw_call_proc(w, WM_STYLECHANGED, (WPARAM)(LONG_PTR)idx, (LPARAM)&ss, w->unicode);
         return old;
     }

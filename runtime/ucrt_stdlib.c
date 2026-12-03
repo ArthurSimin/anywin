@@ -5,6 +5,8 @@
  * output buffers emptied. */
 #include "aw.h"
 #include <errno.h>
+#include <math.h>
+#include <malloc.h>
 #include <time.h>
 
 extern char *WINAPI __aw_msvcrt_getenv(const char *name);
@@ -96,6 +98,104 @@ API(msvcrt, WCHAR *, _wctime64, (const int64_t *t))
 API(msvcrt, WCHAR *, _wctime, (const int64_t *t))
 {
     return __aw_msvcrt__wctime64(t);
+}
+
+/* ---- _ftime64 --------------------------------------------------------------------------- */
+
+/* struct __timeb64 { __time64_t time; unsigned short millitm; short timezone; short dstflag; }:
+ * seconds and milliseconds since the epoch, minutes west of UTC, and the daylight flag. */
+typedef struct {
+    int64_t time;
+    uint16_t millitm;
+    int16_t timezone;
+    int16_t dstflag;
+    uint16_t pad;
+} win_timeb64;
+_Static_assert(sizeof(win_timeb64) == 16, "struct __timeb64");
+
+API(msvcrt, void, _ftime64, (win_timeb64 * out))
+{
+    if (!out)
+        return;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tm;
+    localtime_r(&ts.tv_sec, &tm);
+    out->time = (int64_t)ts.tv_sec;
+    out->millitm = (uint16_t)(ts.tv_nsec / 1000000);
+    out->timezone = (int16_t)(-tm.tm_gmtoff / 60);
+    out->dstflag = tm.tm_isdst > 0;
+    out->pad = 0;
+}
+
+/* ---- _mkgmtime64 ------------------------------------------------------------------------ */
+
+/* the UTC counterpart of _mktime64: normalize the fields in place and return seconds since the
+ * epoch (glibc's timegm does exactly that) */
+API(msvcrt, int64_t, _mkgmtime64, (struct tm * tm))
+{
+    if (!tm)
+        return -1;
+    return (int64_t)timegm(tm);
+}
+
+/* ---- _msize ----------------------------------------------------------------------------- */
+
+API(msvcrt, size_t, _msize, (void *p))
+{
+    if (!p) {
+        errno = EINVAL;
+        aw_invalid_parameter_soft();
+        return (size_t)-1;
+    }
+    return malloc_usable_size(p);
+}
+
+/* ---- _ecvt_s ---------------------------------------------------------------------------- */
+
+/* count significant digits without a decimal point; *dec is the decimal-point position (digits to
+ * the left of the point) and *sign the sign. The conversion is done with printf's correctly rounded
+ * %e form. The UCRT needs two spare bytes beyond the digits (it also writes a sign) and reports
+ * infinities and NaNs as the digits "1#INF" / "1#IND". */
+API(msvcrt, int, _ecvt_s, (char *buf, size_t size, double value, int count, int *dec, int *sign))
+{
+    if (!buf || !dec || !sign || count < 0 || size < (size_t)count + 2) {
+        errno = EINVAL;
+        aw_invalid_parameter_soft();
+        return EINVAL;
+    }
+    int neg = signbit(value) != 0;
+    *sign = neg;
+    if (isnan(value) || isinf(value)) {
+        const char *special = isnan(value) ? "1#IND" : "1#INF";
+        int n = 0;
+        while (special[n] && n < count)
+            buf[n] = special[n], n++;
+        while (n < count)
+            buf[n++] = '0';
+        buf[count] = 0;
+        *dec = 1;
+        return 0;
+    }
+    if (value == 0.0) {
+        memset(buf, '0', (size_t)count);
+        buf[count] = 0;
+        *dec = 0;
+        return 0;
+    }
+    char tmp[512];
+    snprintf(tmp, sizeof tmp, "%.*e", count > 0 ? count - 1 : 0, neg ? -value : value);
+    char *e = strchr(tmp, 'e');
+    int exp10 = e ? atoi(e + 1) : 0;
+    int n = 0;
+    for (char *p = tmp; *p && *p != 'e' && n < count; p++)
+        if (*p >= '0' && *p <= '9')
+            buf[n++] = *p;
+    while (n < count)
+        buf[n++] = '0';
+    buf[count] = 0;
+    *dec = exp10 + 1;
+    return 0;
 }
 
 /* ---- _splitpath / _makepath ------------------------------------------------------------ */

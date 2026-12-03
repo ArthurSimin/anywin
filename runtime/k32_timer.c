@@ -235,6 +235,14 @@ API(kernel32, HANDLE, CreateWaitableTimerW, (void *sa, BOOL manual, const WCHAR 
     return __aw_kernel32_CreateWaitableTimerExW(sa, name, manual ? 1 : 0, 0x1f0003);
 }
 
+API(kernel32, HANDLE, CreateWaitableTimerA, (void *sa, BOOL manual, const char *name))
+{
+    WCHAR *w = name ? aw_u2w(name, -1) : NULL;
+    HANDLE h = __aw_kernel32_CreateWaitableTimerExW(sa, w, manual ? 1 : 0, 0x1f0003);
+    free(w);
+    return h;
+}
+
 API(kernel32, BOOL, SetWaitableTimerEx,
     (HANDLE h, const int64_t *due, LONG period, void *completion, void *arg, void *reason, ULONG tolerable))
 {

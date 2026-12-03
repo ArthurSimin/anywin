@@ -196,6 +196,32 @@ static int opt_no_dlls, opt_bundle_all;
 static uint64_t rtbase;
 
 /* ---------- runtime symbols ---------- */
+/* MSVC decorated C++ names contain '@'. GNU ld reads a symbol name with '@' as a versioned
+ * symbol, so two overloads that share the prefix before the first '@' (the narrow and wide
+ * variants of a stream method, say) are a "multiple definition" error. The runtime object is
+ * copied with every such name rewritten to "$at$"; the relinker builds the same names. */
+static char *sanitize_sym(const char *s)
+{
+    size_t n = strlen(s), extra = 0;
+    for (const char *p = s; *p; p++)
+        if (*p == '@')
+            extra += 3; /* "$at$" is four bytes for one */
+    char *out = malloc(n + extra + 1);
+    if (!out)
+        die("out of memory");
+    char *q = out;
+    for (const char *p = s; *p; p++) {
+        if (*p == '@') {
+            memcpy(q, "$at$", 4);
+            q += 4;
+        } else {
+            *q++ = *p;
+        }
+    }
+    *q = 0;
+    return out;
+}
+
 
 static int runtime_has(const char *sym)
 {
@@ -303,7 +329,7 @@ static void add_import(Module *m, uint32_t slot, const char *dll, const char *fu
     im->ord = ord;
     im->delay = delay;
     im->bound = 1;
-    im->dsym = fmtstr("__aw_%s_%s", aw_normalize_module(dll), func);
+    im->dsym = sanitize_sym(fmtstr("__aw_%s_%s", aw_normalize_module(dll), func));
     im->sym = im->dsym;
     im->tdll = im->dll;
     im->tfunc = im->func;
@@ -856,7 +882,7 @@ static void chase(int t, const char *fname, int ord, Import *out, int depth)
                 return;
             }
             out->abs = 0;
-            out->sym = fmtstr("__aw_%s_%s", ns, name);
+            out->sym = sanitize_sym(fmtstr("__aw_%s_%s", ns, name));
             out->tdll = strdup(dll);
             out->tfunc = strdup(name);
             return;
@@ -1472,9 +1498,11 @@ int main(int argc, char **argv)
             while (fgets(line, sizeof line, p)) {
                 char *s = strrchr(line, ' ');
                 if (s && !strncmp(s + 1, "__aw_", 5)) {
-                    fputs(s + 1, m);
+                    char *sym = strchr(s + 1, '@') ? sanitize_sym(s + 1) : strdup(s + 1);
+                    fputs(sym, m);
                     if (s - line >= 2 && strchr("TtWi", s[-1]))
-                        fputs(s + 1, mc);
+                        fputs(sym, mc);
+                    free(sym);
                 }
             }
             fputc(0, m);
@@ -1576,6 +1604,44 @@ int main(int argc, char **argv)
     char asmf[PATH_MAX], obj[PATH_MAX];
     snprintf(asmf, sizeof asmf, "%s/image.S", wd);
     snprintf(obj, sizeof obj, "%s/image.o", wd);
+
+    /* copy the runtime object with the '@' in decorated names rewritten (see sanitize_sym) */
+    char rtsan[PATH_MAX], renames[PATH_MAX];
+    snprintf(rtsan, sizeof rtsan, "%s/runtime.o", wd);
+    snprintf(renames, sizeof renames, "%s/renames.txt", wd);
+    {
+        char cmd[2 * PATH_MAX + 64];
+        snprintf(cmd, sizeof cmd, "nm -g --defined-only '%s' 2>/dev/null", rt);
+        FILE *p = popen(cmd, "r");
+        FILE *rf = fopen(renames, "w");
+        int any = 0;
+        if (p && rf) {
+            char line[4096];
+            while (fgets(line, sizeof line, p)) {
+                char *s = strrchr(line, ' ');
+                if (!s || strncmp(s + 1, "__aw_", 5) || !strchr(s + 1, '@'))
+                    continue;
+                char *old = strdup(s + 1);
+                char *nl = strchr(old, '\n');
+                if (nl)
+                    *nl = 0;
+                char *new = sanitize_sym(old);
+                fprintf(rf, "%s %s\n", old, new);
+                free(old);
+                free(new);
+                any = 1;
+            }
+        }
+        if (p)
+            pclose(p);
+        if (rf)
+            fclose(rf);
+        if (any) {
+            char *oc[] = {"objcopy", "--redefine-syms", renames, (char *)rt, rtsan, NULL};
+            if (run(oc))
+                die("objcopy of the runtime object failed");
+        }
+    }
     char **bins = calloc(nmods, sizeof *bins);
     for (int i = 0; i < nmods; i++) {
         if (asprintf(&bins[i], "%s/image%d.bin", wd, i) < 0)
@@ -1629,7 +1695,7 @@ int main(int argc, char **argv)
     ld[n++] = "-o";
     ld[n++] = (char *)out;
     ld[n++] = obj;
-    ld[n++] = (char *)rt;
+    ld[n++] = access(rtsan, R_OK) == 0 ? rtsan : (char *)rt;
     ld[n++] = ttext;
     for (int i = 0; i < nsectopts; i++)
         ld[n++] = sectopts[i];

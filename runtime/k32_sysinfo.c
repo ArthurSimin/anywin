@@ -44,6 +44,21 @@ API(kernel32, DWORD, GetVersion, (void)) { return 10u | (0u << 8) | (19045u << 1
 API(kernel32, UINT, GetErrorMode, (void)) { return __atomic_load_n(&aw_error_mode, __ATOMIC_RELAXED); }
 
 /* OSVERSIONINFOEXA keeps szCSDVersion as 128 bytes, the W form as 256 bytes: copy the fields over */
+/* RtlVerifyVersionInfo is the ntdll form of VerifyVersionInfoW: NTSTATUS, no last error. */
+API(ntdll, LONG, RtlVerifyVersionInfo, (void *vi, DWORD types, ULONGLONG mask))
+{
+    DWORD saved = aw_get_last_error();
+    if (!vi) {
+        aw_set_last_error(saved);
+        return (LONG)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    }
+    BOOL ok = __aw_kernel32_VerifyVersionInfoW(vi, types, mask);
+    LONG st = ok ? 0 : aw_get_last_error() == 1150 ? (LONG)0xC0000059 /* STATUS_REVISION_MISMATCH, ERROR_OLD_WIN_VERSION */
+                                                 : (LONG)0xC000000D;
+    aw_set_last_error(saved);
+    return st;
+}
+
 API(kernel32, BOOL, VerifyVersionInfoA, (void *vi, DWORD types, ULONGLONG mask))
 {
     const uint8_t *a = vi;
@@ -59,6 +74,8 @@ API(kernel32, BOOL, VerifyVersionInfoA, (void *vi, DWORD types, ULONGLONG mask))
     }
     return __aw_kernel32_VerifyVersionInfoW(w, types, mask);
 }
+
+/* ntdll!RtlVerifyVersionInfo: the same test with an NTSTATUS result instead of the Win32 error. */
 
 API(kernel32, BOOL, GetSystemTimeAdjustment, (DWORD *adj, DWORD *inc, BOOL *disabled))
 {

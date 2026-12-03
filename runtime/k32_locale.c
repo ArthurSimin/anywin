@@ -524,3 +524,103 @@ API(kernel32, DWORD, GetTimeZoneInformation, (TIME_ZONE_INFORMATION_L * tzi))
     }
     return 0; /* TIME_ZONE_ID_UNKNOWN */
 }
+
+/* ---- locale names (the Ex family) --------------------------------------------------------- */
+/* One locale name: en-US. The LCID 0x0409 is its Windows form, the neutral "en" is accepted as a
+ * name and maps back to the same LCID. */
+static int locale_name_is(const WCHAR *name, const char *want)
+{
+    if (!name)
+        return 0;
+    size_t i = 0;
+    for (; name[i] && want[i]; i++)
+        if (tolower((unsigned char)name[i]) != want[i])
+            return 0;
+    return !name[i] && !want[i];
+}
+
+static DWORD lcid_from_name(const WCHAR *name)
+{
+    if (!name || !*name)
+        return 0x0409; /* LDL_*: the user default */
+    if (locale_name_is(name, "en-us") || locale_name_is(name, "en"))
+        return LCID_EN_US;
+    return 0;
+}
+
+API(kernel32, int, GetUserDefaultLocaleName, (WCHAR *name, int cch))
+{
+    static const char def[] = "en-US";
+    int need = (int)sizeof def;
+    if (!name || cch < need)
+        return (aw_set_last_error(ERR_INSUFFICIENT_BUFFER), 0);
+    WCHAR *w = aw_u2w(def, -1);
+    memcpy(name, w, sizeof def * sizeof(WCHAR));
+    free(w);
+    return need;
+}
+
+API(kernel32, BOOL, IsValidLocaleName, (const WCHAR *name))
+{
+    return lcid_from_name(name) == LCID_EN_US;
+}
+
+API(kernel32, int, LCIDToLocaleName, (DWORD lcid, WCHAR *name, int cch, DWORD flags))
+{
+    (void)flags;
+    if (lcid != 0 && lcid != 0x0400 && lcid != 0x0800 && lcid != LCID_EN_US && lcid != 0x0009)
+        return (aw_set_last_error(ERR_INVALID_PARAMETER), 0);
+    const char *s = lcid == 0x0009 ? "en" : "en-US";
+    int need = (int)strlen(s) + 1;
+    if (!name || cch < need)
+        return (aw_set_last_error(ERR_INSUFFICIENT_BUFFER), 0);
+    WCHAR *w = aw_u2w(s, -1);
+    memcpy(name, w, (size_t)need * sizeof(WCHAR));
+    free(w);
+    return need;
+}
+
+API(kernel32, DWORD, LocaleNameToLCID, (const WCHAR *name, DWORD flags))
+{
+    (void)flags;
+    if (locale_name_is(name, "en"))
+        return 0x0009;
+    DWORD lcid = lcid_from_name(name);
+    return lcid ? lcid : 0;
+}
+
+API(kernel32, BOOL, EnumSystemLocalesEx,
+    (BOOL(WINAPI * proc)(WCHAR *, DWORD, LPARAM), DWORD flags, LPARAM param, const void *reserved))
+{
+    (void)reserved;
+    const DWORD known = 0x1 | 0x2 | 0x4; /* LOCALE_WINDOWS | LOCALE_SUPPLEMENTAL | LOCALE_ALTERNATE_SORTS */
+    if (!proc || (flags & ~known)) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    WCHAR name[16];
+    WCHAR *w = aw_u2w("en-US", -1);
+    memcpy(name, w, 6 * sizeof(WCHAR));
+    free(w);
+    return proc(name, flags, param) ? TRUE : FALSE;
+}
+
+API(kernel32, int, GetDateFormatEx,
+    (const WCHAR *locale, DWORD flags, const SYSTEMTIME *date, const WCHAR *format, WCHAR *out, int cch,
+     const WCHAR *calendar))
+{
+    (void)calendar;
+    DWORD lcid = locale ? lcid_from_name(locale) : LCID_EN_US;
+    if (!lcid)
+        return (aw_set_last_error(ERR_INVALID_PARAMETER), 0);
+    return __aw_kernel32_GetDateFormatW(lcid, flags, date, format, out, cch);
+}
+
+API(kernel32, int, GetTimeFormatEx,
+    (const WCHAR *locale, DWORD flags, const SYSTEMTIME *time, const WCHAR *format, WCHAR *out, int cch))
+{
+    DWORD lcid = locale ? lcid_from_name(locale) : LCID_EN_US;
+    if (!lcid)
+        return (aw_set_last_error(ERR_INVALID_PARAMETER), 0);
+    return __aw_kernel32_GetTimeFormatW(lcid, flags, time, format, out, cch);
+}

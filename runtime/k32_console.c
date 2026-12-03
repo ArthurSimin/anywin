@@ -72,6 +72,22 @@ static pthread_mutex_t in_lock = PTHREAD_MUTEX_INITIALIZER;
 static KEY_REC pending_up;
 static int have_up;
 
+/* records written by WriteConsoleInputW: they are returned before any terminal input */
+struct synth_rec {
+    struct synth_rec *next;
+    KEY_REC rec;
+};
+static struct synth_rec *synth_head, *synth_tail;
+static DWORD synth_count;
+
+DWORD aw_console_input_events(void)
+{
+    pthread_mutex_lock(&in_lock);
+    DWORD n = synth_count + (have_up ? 1 : 0);
+    pthread_mutex_unlock(&in_lock);
+    return n;
+}
+
 static int next_byte(int fd, int block)
 {
     for (;;) {
@@ -194,6 +210,15 @@ API(kernel32, BOOL, ReadConsoleInputA, (HANDLE h, KEY_REC *buf, DWORD len, DWORD
         return fail(ERR_INVALID_PARAMETER), FALSE;
     DWORD n = 0;
     pthread_mutex_lock(&in_lock);
+    while (n < len && synth_head) {
+        struct synth_rec *s = synth_head;
+        synth_head = s->next;
+        if (!synth_head)
+            synth_tail = NULL;
+        synth_count--;
+        buf[n++] = s->rec;
+        free(s);
+    }
     while (n < len) {
         if (have_up) {
             buf[n++] = pending_up;
@@ -391,4 +416,308 @@ API(kernel32, BOOL, SetConsoleCtrlHandler, (CTRL_HANDLER handler, BOOL add))
     }
     pthread_mutex_unlock(&ctrl_lock);
     return ok;
+}
+
+/* ---- console output: title, cursor, fills ------------------------------------------------
+ * There is one screen buffer, the terminal. The title and cursor are kept here and written to the
+ * terminal with the standard ANSI sequences; the console handle's descriptor is used when it is a
+ * terminal and /dev/tty otherwise, so a program whose stdio is redirected still controls the
+ * console it was started from, as on Windows. */
+static WCHAR console_title[1024];
+static int console_title_set;
+static DWORD cursor_size = 25;
+static BOOL cursor_visible = TRUE;
+int aw_console_cursor_x, aw_console_cursor_y;
+
+static int console_out_fd(HANDLE h)
+{
+    aw_object *o = aw_handle_get(h, H_FILE);
+    if (!o) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return -1;
+    }
+    int fd = aw_obj_fd(o);
+    if (fd >= 0 && isatty(fd) && *aw_obj_console(o) != 2)
+        return fd;
+    int tty = open("/dev/tty", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+    if (tty < 0)
+        aw_set_last_error(ERR_INVALID_HANDLE);
+    return tty; /* caller closes it */
+}
+
+static int console_tty(void)
+{
+    for (int i = 0; i < 3; i++) {
+        HANDLE h = aw_std_handle(i);
+        aw_object *o = aw_handle_get(h, H_FILE);
+        int fd = o ? aw_obj_fd(o) : -1;
+        if (fd >= 0 && isatty(fd) && (i != 0 || *aw_obj_console(o) == 2))
+            if (i != 0)
+                return fd;
+    }
+    return open("/dev/tty", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+}
+
+static int write_all(int fd, const char *s, size_t n)
+{
+    size_t done = 0;
+    while (done < n) {
+        ssize_t w = write(fd, s + done, n - done);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return 0;
+        }
+        done += (size_t)w;
+    }
+    return 1;
+}
+
+static int emit_ansi(HANDLE h, const char *s, size_t n)
+{
+    int fd = console_out_fd(h);
+    if (fd < 0)
+        return 0;
+    int ok = write_all(fd, s, n);
+    int e = errno;
+    if (fd != aw_handle_fd(h))
+        close(fd);
+    if (!ok)
+        aw_set_last_error(aw_errno_to_win(e));
+    return ok;
+}
+
+static const char *exe_title(void)
+{
+    static char name[4096];
+    if (!name[0]) {
+        const char *base = aw_exe_win;
+        for (const char *p = aw_exe_win; *p; p++)
+            if (*p == '\\' || *p == '/')
+                base = p + 1;
+        snprintf(name, sizeof name, "%s", base);
+        char *dot = strrchr(name, '.');
+        if (dot && !strcasecmp(dot, ".exe"))
+            *dot = 0;
+    }
+    return name;
+}
+
+API(kernel32, BOOL, SetConsoleTitleW, (const WCHAR *title))
+{
+    if (!title) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    int fd = console_tty();
+    if (fd < 0) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return FALSE;
+    }
+    char *u = aw_w2u(title, -1);
+    if (!u) {
+        close(fd);
+        aw_set_last_error(8);
+        return FALSE;
+    }
+    size_t n = aw_wcslen(title);
+    if (n > 1023)
+        n = 1023;
+    memcpy(console_title, title, n * sizeof(WCHAR));
+    console_title[n] = 0;
+    console_title_set = 1;
+    char seq[8192];
+    int len = snprintf(seq, sizeof seq, "\x1b]0;%s\x07", u);
+    int ok = write_all(fd, seq, (size_t)len);
+    free(u);
+    if (fd != 1 && fd != 2)
+        close(fd);
+    if (!ok) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+API(kernel32, DWORD, GetConsoleTitleW, (WCHAR *buf, DWORD n))
+{
+    if (!buf || !n) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return 0;
+    }
+    int tty = console_tty();
+    if (tty < 0) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return 0;
+    }
+    if (tty > 2)
+        close(tty);
+    if (!console_title_set) {
+        WCHAR *w = aw_u2w(exe_title(), -1);
+        size_t k = w ? aw_wcslen(w) : 0;
+        if (k > 1023)
+            k = 1023;
+        if (w)
+            memcpy(console_title, w, k * sizeof(WCHAR));
+        console_title[k] = 0;
+        free(w);
+        console_title_set = 1;
+    }
+    size_t len = aw_wcslen(console_title);
+    if (len >= n) {
+        memcpy(buf, console_title, (size_t)(n - 1) * sizeof(WCHAR));
+        buf[n - 1] = 0;
+        aw_set_last_error(122);
+        return n;
+    }
+    memcpy(buf, console_title, (len + 1) * sizeof(WCHAR));
+    return (DWORD)len;
+}
+
+/* CONSOLE_CURSOR_INFO: DWORD dwSize, BOOL bVisible */
+API(kernel32, BOOL, GetConsoleCursorInfo, (HANDLE h, void *info))
+{
+    if (!aw_handle_get(h, H_FILE)) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!info) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *(DWORD *)info = cursor_size;
+    *(BOOL *)((char *)info + 4) = cursor_visible;
+    return TRUE;
+}
+
+API(kernel32, BOOL, SetConsoleCursorInfo, (HANDLE h, const void *info))
+{
+    if (!aw_handle_get(h, H_FILE)) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!info) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD size = *(const DWORD *)info;
+    BOOL vis = *(const BOOL *)((const char *)info + 4);
+    if (!size || size > 100) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    cursor_size = size;
+    cursor_visible = vis;
+    return emit_ansi(h, vis ? "\x1b[?25h" : "\x1b[?25l", vis ? 6 : 6);
+}
+
+API(kernel32, BOOL, SetConsoleCursorPosition, (HANDLE h, DWORD pos))
+{
+    int x = (int)(pos & 0xFFFF), y = (int)(pos >> 16);
+    if (x > 0x7FFF || y > 0x7FFF) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    char seq[32];
+    int n = snprintf(seq, sizeof seq, "\x1b[%d;%dH", y + 1, x + 1);
+    if (!emit_ansi(h, seq, (size_t)n))
+        return FALSE;
+    aw_console_cursor_x = x;
+    aw_console_cursor_y = y;
+    return TRUE;
+}
+
+/* The terminal cannot repaint the cells a buffer fill would colour; the call succeeds and reports
+ * the whole run as written, as the parts of Windows that use a fill to clear the screen expect. */
+API(kernel32, BOOL, FillConsoleOutputAttribute, (HANDLE h, WORD attr, DWORD len, DWORD pos, DWORD *written))
+{
+    (void)attr;
+    if (!aw_handle_get(h, H_FILE)) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (written)
+        *written = len;
+    (void)pos;
+    return TRUE;
+}
+
+API(kernel32, BOOL, FillConsoleOutputCharacterW, (HANDLE h, WCHAR ch, DWORD len, DWORD pos, DWORD *written))
+{
+    if (written)
+        *written = 0;
+    if (!aw_handle_get(h, H_FILE)) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return FALSE;
+    }
+    int x = (int)(pos & 0xFFFF), y = (int)(pos >> 16);
+    char seq[32];
+    int hs = snprintf(seq, sizeof seq, "\0337\033[%d;%dH", y + 1, x + 1);
+    if (!emit_ansi(h, seq, (size_t)hs))
+        return FALSE;
+    WCHAR text[2] = {ch ? ch : L' ', 0};
+    char *u = aw_w2u(text, -1);
+    char cell[8];
+    size_t clen = 1;
+    cell[0] = ' ';
+    if (u && strlen(u) < sizeof cell) {
+        clen = strlen(u);
+        memcpy(cell, u, clen);
+    }
+    free(u);
+    char buf[512];
+    size_t used = 0;
+    DWORD left = len;
+    while (left) {
+        size_t take = left < sizeof buf / sizeof cell ? left : sizeof buf / sizeof cell;
+        for (size_t i = 0; i < take; i++) {
+            memcpy(buf + used, cell, clen);
+            used += clen;
+        }
+        if (!emit_ansi(h, buf, used))
+            return FALSE;
+        used = 0;
+        left -= (DWORD)take;
+    }
+    if (!emit_ansi(h, "\0338", 2))
+        return FALSE;
+    if (written)
+        *written = len;
+    return TRUE;
+}
+
+/* The INPUT_RECORD layout is the same for ReadConsoleInputA and W; the wide entry point reports
+ * the same key events (the character of a terminal byte is placed in the wide field). */
+API(kernel32, BOOL, ReadConsoleInputW, (HANDLE h, KEY_REC *buf, DWORD len, DWORD *nread))
+{
+    return __aw_kernel32_ReadConsoleInputA(h, buf, len, nread);
+}
+
+API(kernel32, BOOL, WriteConsoleInputW, (HANDLE h, const KEY_REC *buf, DWORD len, DWORD *written))
+{
+    if (written)
+        *written = 0;
+    int fd = console_in_fd(h);
+    if (fd < 0)
+        return FALSE;
+    if ((!buf && len) || !written) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    pthread_mutex_lock(&in_lock);
+    for (DWORD i = 0; i < len; i++) {
+        struct synth_rec *s = calloc(1, sizeof *s);
+        if (!s)
+            break;
+        s->rec = buf[i];
+        if (synth_tail)
+            synth_tail->next = s;
+        else
+            synth_head = s;
+        synth_tail = s;
+        synth_count++;
+    }
+    *written = len;
+    pthread_mutex_unlock(&in_lock);
+    return TRUE;
 }

@@ -139,6 +139,115 @@ API(user32, UINT, GetDpiForSystem, (void)) { return 96; }
 API(user32, BOOL, SetProcessDPIAware, (void)) { return TRUE; }
 API(user32, BOOL, IsProcessDPIAware, (void)) { return TRUE; }
 
+/* DPI awareness contexts are the pseudo-handles -1 .. -5; the runtime always reports
+ * per-monitor-v2 (the most capable) and remembers the last process/thread request. */
+API(user32, BOOL, SetProcessDpiAwarenessContext, (HANDLE ctx))
+{
+    intptr_t v = (intptr_t)ctx;
+    if (v < -5 || v > -1)
+        return FALSE;
+    return TRUE;
+}
+API(user32, HANDLE, GetThreadDpiAwarenessContext, (void)) { return (HANDLE)(intptr_t)-4; }
+API(user32, HANDLE, SetThreadDpiAwarenessContext, (HANDLE ctx))
+{
+    (void)ctx;
+    return (HANDLE)(intptr_t)-4;
+}
+API(user32, int, GetAwarenessFromDpiAwarenessContext, (HANDLE ctx))
+{
+    intptr_t v = (intptr_t)ctx;
+    return v == -1 ? 0 : v == -2 ? 1 : v == -3 ? 1 : 2; /* unaware / system / per-monitor / per-monitor-v2 */
+}
+API(user32, BOOL, AreDpiAwarenessContextsEqual, (HANDLE a, HANDLE b)) { return a == b; }
+API(user32, BOOL, EnableNonClientDpiScaling, (HWND hwnd)) { (void)hwnd; return TRUE; }
+
+/* message filters exist per window on Windows; accepting every call is enough without UIPI */
+API(user32, BOOL, ChangeWindowMessageFilter, (UINT msg, DWORD flag))
+{
+    (void)msg;
+    (void)flag;
+    return TRUE;
+}
+API(user32, BOOL, ChangeWindowMessageFilterEx, (HWND hwnd, UINT msg, DWORD action, void *info))
+{
+    if (info)
+        *(DWORD *)info = 0; /* CHANGEFILTERSTRUCT.cbSize/ExtStatus */
+    (void)hwnd;
+    (void)msg;
+    (void)action;
+    return TRUE;
+}
+
+/* shcore: the system-DPI APIs that later Windows moved to user32 */
+API(shcore, HRESULT, SetProcessDpiAwareness, (int value))
+{
+    return value >= 0 && value <= 2 ? 0 : (HRESULT)0x80070057;
+}
+API(shcore, HRESULT, GetProcessDpiAwareness, (HANDLE proc, int *value))
+{
+    (void)proc;
+    if (!value)
+        return (HRESULT)0x80070057;
+    *value = 2; /* PROCESS_PER_MONITOR_DPI_AWARE */
+    return 0;
+}
+API(shcore, HRESULT, GetDpiForMonitor, (HMONITOR mon, int type, UINT *x, UINT *y))
+{
+    (void)mon;
+    (void)type;
+    if (!x || !y)
+        return (HRESULT)0x80070057;
+    *x = *y = 96;
+    return 0;
+}
+
+/* dwmapi: composition is always on, there is no DWM to configure */
+API(dwmapi, HRESULT, DwmIsCompositionEnabled, (BOOL *enabled))
+{
+    if (!enabled)
+        return (HRESULT)0x80070057;
+    *enabled = TRUE;
+    return 0;
+}
+API(dwmapi, HRESULT, DwmFlush, (void)) { return 0; }
+API(dwmapi, HRESULT, DwmEnableBlurBehindWindow, (HWND hwnd, const void *bb))
+{
+    (void)hwnd;
+    (void)bb;
+    return 0;
+}
+API(dwmapi, HRESULT, DwmExtendFrameIntoClientArea, (HWND hwnd, const void *margins))
+{
+    (void)hwnd;
+    (void)margins;
+    return 0;
+}
+API(dwmapi, HRESULT, DwmSetWindowAttribute, (HWND hwnd, DWORD attr, const void *value, DWORD size))
+{
+    (void)hwnd;
+    (void)attr;
+    (void)value;
+    (void)size;
+    return 0;
+}
+API(dwmapi, HRESULT, DwmGetWindowAttribute, (HWND hwnd, DWORD attr, void *value, DWORD size))
+{
+    (void)hwnd;
+    (void)attr;
+    if (value && size)
+        memset(value, 0, size);
+    return 0;
+}
+API(dwmapi, HRESULT, DwmGetColorizationColor, (DWORD *color, BOOL *opaque))
+{
+    if (color)
+        *color = 0xC4000000u; /* ARGB, opaque black-blue */
+    if (opaque)
+        *opaque = TRUE;
+    return 0;
+}
+
 /* ---- accelerator tables ------------------------------------------------- */
 /* ACCEL is 6 bytes on Windows (fVirt, key, cmd) with no padding */
 typedef struct __attribute__((packed)) { BYTE fVirt; WORD key; WORD cmd; } ACCEL_W;
@@ -273,5 +382,36 @@ API(user32, BOOL, SystemParametersInfoW, (UINT action, UINT param, void *pv, UIN
             aw_set_last_error(87);
             return FALSE;
         }
+    return TRUE;
+}
+
+/* ---- power setting notifications ----------------------------------------------------------
+ * A registration is a token. The runtime has no power-event source (no battery/ACPI notifier is
+ * read), so no WM_POWERBROADCAST is generated; the token's lifetime matches Windows nevertheless. */
+struct power_notify {
+    DWORD magic;
+};
+#define POWER_NOTIFY_MAGIC 0x504E4F54u
+
+API(user32, HANDLE, RegisterPowerSettingNotification, (HANDLE recipient, const void *guid, DWORD flags))
+{
+    (void)recipient;
+    (void)flags;
+    if (!guid)
+        return (aw_set_last_error(87), NULL);
+    struct power_notify *p = calloc(1, sizeof *p);
+    if (!p)
+        return (aw_set_last_error(8), NULL);
+    p->magic = POWER_NOTIFY_MAGIC;
+    return p;
+}
+
+API(user32, BOOL, UnregisterPowerSettingNotification, (HANDLE handle))
+{
+    struct power_notify *p = handle;
+    if (!p || p->magic != POWER_NOTIFY_MAGIC)
+        return (aw_set_last_error(87), FALSE);
+    p->magic = 0;
+    free(p);
     return TRUE;
 }

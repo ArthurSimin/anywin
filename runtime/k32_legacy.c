@@ -46,7 +46,9 @@ API(kernel32, void *, DelayLoadFailureHook, (const char *dll, const char *proc))
 /* __chkstk: probe the stack down to rsp - rax (the frame size the caller is about to allocate)
  * without changing rsp. Preserves every register except r10, r11 and the flags. Pages above the
  * thread's StackLimit (TEB+0x10) are already usable on Linux (the kernel grows the stack on
- * demand), so only an allocation reaching below the limit is touched, page by page. */
+ * demand), so only an allocation reaching below the limit is touched, page by page. When rsp is
+ * not inside the TEB's stack (a signal handler on its alternate stack, or a fiber's stack that
+ * has not been switched in), there is nothing to probe. */
 __asm__(".text\n"
         ".globl __aw_ntdll___chkstk\n"
         ".type __aw_ntdll___chkstk,@function\n"
@@ -54,14 +56,18 @@ __asm__(".text\n"
         "\tsub $0x10, %rsp\n"
         "\tmov %r10, (%rsp)\n"
         "\tmov %r11, 8(%rsp)\n"
-        "\txor %r11, %r11\n"
         "\tlea 0x18(%rsp), %r10\n" /* rsp as the caller had it */
-        "\tsub %rax, %r10\n"
-        "\tcmovb %r11, %r10\n"     /* wrapped below zero: probe as far as possible */
-        "\tmov %gs:0x10, %r11\n"   /* StackLimit */
-        "\tcmp %r11, %r10\n"
+        "\tmov %r10, %r11\n"
+        "\tsub %rax, %r11\n"       /* target: rsp - frame size */
+        "\tcmp %gs:0x8, %r10\n"    /* rsp above the stack base: another stack */
+        "\tja 2f\n"
+        "\tcmp %gs:0x10, %r10\n"   /* rsp below the stack limit: alternate stack */
+        "\tjb 2f\n"
+        "\tcmp %gs:0x10, %r11\n"   /* target still above the limit: already committed */
         "\tjae 2f\n"
+        "\tmov %r11, %r10\n"
         "\tand $-4096, %r10\n"
+        "\tmov %gs:0x10, %r11\n"   /* StackLimit: probe from there down to the target */
         "1:\n"
         "\tlea -0x1000(%r11), %r11\n"
         "\tmovb $0, (%r11)\n"

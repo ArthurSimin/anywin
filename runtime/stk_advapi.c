@@ -10,8 +10,10 @@
 
 #define NTE_BAD_ALGID ((DWORD)0x80090008)
 #define NTE_BAD_FLAGS ((DWORD)0x80090009)
+#define NTE_BAD_TYPE ((DWORD)0x8009000A)
 #define NTE_BAD_HASH ((DWORD)0x80090002)
 #define NTE_BAD_HASH_STATE ((DWORD)0x8009000C)
+#define NTE_NO_KEY ((DWORD)0x8009000D)
 #define NTE_BAD_PROV_TYPE ((DWORD)0x80090014)
 #define NTE_BAD_KEYSET ((DWORD)0x80090016)
 #define NTE_BAD_UID ((DWORD)0x80090001)
@@ -318,6 +320,8 @@ typedef struct {
 #define MAX_PROV 256
 #define MAX_HASH 1024
 static int prov_used[MAX_PROV];
+static DWORD prov_type[MAX_PROV];
+static DWORD prov_alg[MAX_PROV];
 static hash_obj *hashes[MAX_HASH];
 static pthread_mutex_t crypt_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -374,6 +378,7 @@ static BOOL acquire(ULONG_PTR *phprov, const char *prov_name, DWORD type, DWORD 
     pthread_mutex_unlock(&crypt_lock);
     if (slot < 0)
         return cfail(NTE_NO_MEMORY);
+    prov_type[slot] = type;
     *phprov = slot_handle(PROV_TAG, slot);
     return TRUE;
 }
@@ -554,4 +559,219 @@ API(advapi32, BOOL, CryptDestroyHash, (ULONG_PTR hash))
         return cfail(NTE_BAD_HASH);
     free(h);
     return TRUE;
+}
+
+/* ---- provider information ----------------------------------------------------------------
+ * The providers the runtime offers and their algorithms. Enumeration is the Windows one: an
+ * index, ERROR_NO_MORE_ITEMS past the end. */
+static const struct {
+    DWORD type;
+    const char *name;
+} prov_list[] = {
+    {1, "Microsoft Base Cryptographic Provider v1.0"},
+    {12, "Microsoft RSA Schannel Cryptographic Provider"},
+    {24, "Microsoft Enhanced RSA and AES Cryptographic Provider"},
+};
+
+static const struct {
+    DWORD alg, bits;
+    const char *name;
+} prov_algs[] = {
+    {CALG_MD5, 128, "MD5"},
+    {CALG_SHA1, 160, "SHA-1"},
+    {CALG_SHA_256, 256, "SHA-256"},
+    {0x6801, 128, "RC4"},
+    {0x660E, 128, "AES-128"},
+    {0x660F, 192, "AES-192"},
+    {0x6610, 256, "AES-256"},
+};
+
+API(advapi32, BOOL, CryptEnumProvidersW,
+    (DWORD index, DWORD *reserved, DWORD flags, DWORD *type, WCHAR *name, DWORD *cch))
+{
+    if (reserved || flags)
+        return cfail(ERR_INVALID_PARAMETER);
+    if (index >= sizeof prov_list / sizeof prov_list[0]) {
+        aw_set_last_error(259); /* ERROR_NO_MORE_ITEMS */
+        return FALSE;
+    }
+    if (type)
+        *type = prov_list[index].type;
+    if (!cch)
+        return cfail(ERR_INVALID_PARAMETER);
+    WCHAR *w = aw_u2w(prov_list[index].name, -1);
+    if (!w)
+        return cfail(NTE_NO_MEMORY);
+    DWORD need = (DWORD)((aw_wcslen(w) + 1) * sizeof(WCHAR));
+    if (!name) {
+        *cch = need;
+        free(w);
+        return TRUE;
+    }
+    if (*cch < need) {
+        *cch = need;
+        free(w);
+        aw_set_last_error(ERR_MORE_DATA);
+        return FALSE;
+    }
+    memcpy(name, w, need);
+    *cch = need;
+    free(w);
+    return TRUE;
+}
+
+API(advapi32, BOOL, CryptEnumProvidersA,
+    (DWORD index, DWORD *reserved, DWORD flags, DWORD *type, char *name, DWORD *cch))
+{
+    if (reserved || flags)
+        return cfail(ERR_INVALID_PARAMETER);
+    if (index >= sizeof prov_list / sizeof prov_list[0]) {
+        aw_set_last_error(259);
+        return FALSE;
+    }
+    if (type)
+        *type = prov_list[index].type;
+    if (!cch)
+        return cfail(ERR_INVALID_PARAMETER);
+    DWORD need = (DWORD)strlen(prov_list[index].name) + 1;
+    if (!name) {
+        *cch = need;
+        return TRUE;
+    }
+    if (*cch < need) {
+        *cch = need;
+        aw_set_last_error(ERR_MORE_DATA);
+        return FALSE;
+    }
+    memcpy(name, prov_list[index].name, need);
+    *cch = need;
+    return TRUE;
+}
+
+#define PP_ENUMALGS 1
+#define PP_IMPTYPE 3
+#define PP_NAME 4
+#define PP_VERSION 5
+#define PP_PROVTYPE 16
+#define PP_KEYSET_TYPE 27
+#define PP_SIG_KEYSIZE_INC 34
+#define PP_KEYX_KEYSIZE_INC 35
+#define PP_KEYSPEC 39
+#define CRYPT_FIRST 1
+
+/* PROV_ENUMALGS: ALG_ID, DWORD bit length, DWORD name length, CHAR name[20] */
+API(advapi32, BOOL, CryptGetProvParam,
+    (ULONG_PTR prov, DWORD param, BYTE *data, DWORD *len, DWORD flags))
+{
+    int slot = slot_index(PROV_TAG, prov, MAX_PROV);
+    if (slot < 0 || !prov_used[slot])
+        return cfail(NTE_BAD_UID);
+    if (!len)
+        return cfail(ERR_INVALID_PARAMETER);
+    if (flags & ~(DWORD)(CRYPT_FIRST | 2)) /* CRYPT_FIRST | CRYPT_NEXT */
+        return cfail(NTE_BAD_FLAGS);
+    DWORD need;
+    const void *src = NULL;
+    DWORD dw;
+    uint8_t enumbuf[32];
+    if (param == PP_NAME) {
+        src = prov_list[2].name;
+        for (size_t i = 0; i < sizeof prov_list / sizeof prov_list[0]; i++)
+            if (prov_list[i].type == prov_type[slot])
+                src = prov_list[i].name;
+        need = (DWORD)strlen((const char *)src) + 1;
+    } else if (param == PP_VERSION) {
+        dw = 0x0200;
+        src = &dw;
+        need = 4;
+    } else if (param == PP_PROVTYPE) {
+        dw = prov_type[slot];
+        src = &dw;
+        need = 4;
+    } else if (param == PP_IMPTYPE) {
+        dw = 3; /* CRYPT_IMPL_MIXED */
+        src = &dw;
+        need = 4;
+    } else if (param == PP_KEYSET_TYPE) {
+        dw = 0;
+        src = &dw;
+        need = 4;
+    } else if (param == PP_KEYSPEC) {
+        dw = 2; /* AT_SIGNATURE */
+        src = &dw;
+        need = 4;
+    } else if (param == PP_SIG_KEYSIZE_INC || param == PP_KEYX_KEYSIZE_INC) {
+        dw = 64;
+        src = &dw;
+        need = 4;
+    } else if (param == PP_ENUMALGS) {
+        if (flags & CRYPT_FIRST)
+            prov_alg[slot] = 0;
+        DWORD i = prov_alg[slot];
+        if (i >= sizeof prov_algs / sizeof prov_algs[0]) {
+            aw_set_last_error(259); /* ERROR_NO_MORE_ITEMS */
+            return FALSE;
+        }
+        size_t n = strlen(prov_algs[i].name) + 1;
+        if (n > 20)
+            n = 20;
+        memset(enumbuf, 0, sizeof enumbuf);
+        memcpy(enumbuf + 0, &prov_algs[i].alg, 4);
+        memcpy(enumbuf + 4, &prov_algs[i].bits, 4);
+        *(DWORD *)(enumbuf + 8) = (DWORD)n;
+        memcpy(enumbuf + 12, prov_algs[i].name, n);
+        prov_alg[slot] = i + 1;
+        src = enumbuf;
+        need = (DWORD)sizeof enumbuf;
+    } else {
+        return cfail(ERR_INVALID_PARAMETER);
+    }
+    if (!data) {
+        *len = need;
+        return TRUE;
+    }
+    if (*len < need) {
+        *len = need;
+        aw_set_last_error(ERR_MORE_DATA);
+        return FALSE;
+    }
+    memcpy(data, src, need);
+    *len = need;
+    return TRUE;
+}
+
+/* SetHashParam with HP_HASHVAL installs a precomputed digest (what a caller that signed or hashed
+ * elsewhere passes to CryptSignHash). The digest is also what CryptSignHashW would sign. */
+#define HP_HASHVAL 2
+API(advapi32, BOOL, CryptSetHashParam, (ULONG_PTR hash, DWORD param, const BYTE *data, DWORD flags))
+{
+    hash_obj *h = hash_get(hash);
+    if (!h)
+        return cfail(NTE_BAD_HASH);
+    if (flags)
+        return cfail(NTE_BAD_FLAGS);
+    if (param != HP_HASHVAL)
+        return cfail(NTE_BAD_TYPE);
+    if (!data)
+        return cfail(ERR_INVALID_PARAMETER);
+    memcpy(h->digest, data, h->size);
+    h->done = 1;
+    return TRUE;
+}
+
+/* No asymmetric key container exists, so there is no signing key: a valid hash still has nothing
+ * to sign with (NTE_NO_KEY, as on a provider with no key container). */
+API(advapi32, BOOL, CryptSignHashW,
+    (ULONG_PTR hash, DWORD keyspec, const WCHAR *description, DWORD flags, BYTE *sig, DWORD *siglen))
+{
+    (void)keyspec;
+    (void)description;
+    (void)flags;
+    (void)sig;
+    if (!hash_get(hash))
+        return cfail(NTE_BAD_HASH);
+    if (!siglen)
+        return cfail(ERR_INVALID_PARAMETER);
+    *siglen = 0;
+    return cfail(NTE_NO_KEY);
 }

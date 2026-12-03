@@ -184,6 +184,63 @@ static void invalidate_siblings(aw_win *w, const RECT *area)
     }
 }
 
+/* WM_SIZE of a minimize or a restore: a minimized window has an empty client area, as on Windows */
+static void send_min_size(aw_win *w)
+{
+    if (w->minimized) {
+        aw_call_proc(w, WM_SIZE, SIZE_MINIMIZED, 0, w->unicode);
+        return;
+    }
+    int cw = w->client.right - w->client.left, ch = w->client.bottom - w->client.top;
+    aw_call_proc(w, WM_SIZE, w->maximized ? SIZE_MAXIMIZED : SIZE_RESTORED, MAKELONG(cw, ch), w->unicode);
+    aw_win *cur = from(w->hwnd);
+    if (cur)
+        aw_invalidate(cur, NULL, 1);
+}
+
+/* The window manager changed the ICCCM state of a top-level (the user minimized it, or restored it
+ * from the task bar or with Alt+Tab): the window follows, and its program is told as on Windows. */
+void aw_on_wm_state(aw_win *w, int state)
+{
+    if (w->destroyed || w->parent || !w->visible)
+        return;
+    if (state == 3 /* IconicState */ && !w->minimized) {
+        w->minimized = 1;
+        send_min_size(w);
+    } else if (state == 1 /* NormalState */ && w->minimized) {
+        w->minimized = 0;
+        send_min_size(w);
+    } else {
+        return;
+    }
+    if (aw_gl_sync)
+        aw_gl_sync(w->hwnd);
+}
+
+/* A frameless top-level (WS_POPUP without a caption) has no window-manager decorations; one that
+ * covers the whole screen is a fullscreen window for the window manager. */
+static int x_frame_decorated(const aw_win *w)
+{
+    return !(w->style & WS_POPUP) || (w->style & WS_CAPTION) == WS_CAPTION;
+}
+
+static int x_frame_fullscreen(const aw_win *w)
+{
+    if (x_frame_decorated(w) || !w->visible)
+        return 0;
+    int sw = 0, sh = 0;
+    plat_screen_size(&sw, &sh);
+    return sw > 0 && sh > 0 && w->rect.left <= 0 && w->rect.top <= 0 && w->rect.right >= sw &&
+           w->rect.bottom >= sh;
+}
+
+void aw_update_x_frame(aw_win *w)
+{
+    if (!w || w->parent || !w->xwin || w->destroyed)
+        return;
+    plat_window_set_frame(w->xwin, x_frame_decorated(w), x_frame_fullscreen(w));
+}
+
 static BOOL aw_show_window_impl(aw_win *w, int cmd);
 BOOL aw_show_window(aw_win *w, int cmd)
 {
@@ -197,6 +254,7 @@ static BOOL aw_show_window_impl(aw_win *w, int cmd)
     if (w->is_desktop)
         return FALSE;
     int was = w->visible;
+    int was_min = w->minimized;
     int want = 1;
     int activate = 0;
     switch (cmd) {
@@ -225,16 +283,23 @@ static BOOL aw_show_window_impl(aw_win *w, int cmd)
         activate = 1;
         break;
     }
+    w->visible = want ? 1 : 0;
     if (!w->parent && w->xwin) {
+        aw_update_x_frame(w); /* before the map: the window manager reads it when it maps */
         if (want) {
-            plat_window_show(w->xwin, 1);
-            if (w->minimized) plat_window_minimize(w->xwin);
-            else if (w->maximized) plat_window_maximize(w->xwin, 1);
+            /* minimizing a window that is already minimized must not map it (which restores it) */
+            if (!(w->minimized && was && was_min))
+                plat_window_show(w->xwin, 1);
+            if (w->minimized) {
+                if (!(was && was_min))
+                    plat_window_minimize(w->xwin);
+            } else if (w->maximized) {
+                plat_window_maximize(w->xwin, 1);
+            }
         } else {
             plat_window_show(w->xwin, 0);
         }
     }
-    w->visible = want ? 1 : 0;
     if (want && !was) {
         int first_show = !w->shown_once;
         w->shown_once = 1;
@@ -262,6 +327,8 @@ static BOOL aw_show_window_impl(aw_win *w, int cmd)
             aw_invalidate(p, &w->rect, 1);
         invalidate_siblings(w, &w->rect);
     }
+    if (want && was && was_min != w->minimized)
+        send_min_size(w);
     if (!w->parent && want && activate && w->xwin)
         aw_activate_top(w, 1);
     if (was != want) {
@@ -334,8 +401,17 @@ static void apply_geometry_impl(aw_win *w, int x, int y, int cx, int cy, UINT fl
     if (!w->parent && w->xwin) {
         if (sized && w->surf && nw > 0 && nh > 0)
             surface_resize(w->surf, nw, nh);
-        if (!from_x && (moved || sized))
-            plat_window_move(w->xwin, nx, ny, nw > 0 ? nw : 1, nh > 0 ? nh : 1);
+        if (moved || sized) {
+            /* a window leaving fullscreen drops the state before the move (the window manager
+             * ignores moves of a fullscreen window); one entering it asks after the move */
+            int fs = x_frame_fullscreen(w);
+            if (!fs)
+                aw_update_x_frame(w);
+            if (!from_x)
+                plat_window_move(w->xwin, nx, ny, nw > 0 ? nw : 1, nh > 0 ? nh : 1);
+            if (fs)
+                aw_update_x_frame(w);
+        }
     }
     aw_nc_calc(w);
     if (sized || (flags & SWP_FRAMECHANGED)) {
@@ -446,14 +522,25 @@ API(user32, BOOL, SetWindowPos, (HWND h, HWND after, int x, int y, int cx, int c
     if (!w)
         return FALSE;
     flags = wp.flags;
+    RECT oldrect = w->rect;
+    int old_vis = w->visible;
     int ocw = w->client.right - w->client.left, och = w->client.bottom - w->client.top;
+    int zchanged = 0;
     apply_geometry(w, wp.x, wp.y, wp.cx, wp.cy, flags, 0);
     w = from(h);
     if (!w)
         return FALSE;
     /* the client area may change size without the window size changing (a scroll bar appears
      * or vanishes): WM_SIZE is sent whenever the client size changes, even with SWP_NOSIZE */
-    if (w->client.right - w->client.left != ocw || w->client.bottom - w->client.top != och)
+    int client_changed = w->client.right - w->client.left != ocw || w->client.bottom - w->client.top != och;
+    /* as on Windows, WM_WINDOWPOSCHANGED reports an unchanged position or size as SWP_NOMOVE /
+     * SWP_NOSIZE, so DefWindowProc sends WM_MOVE / WM_SIZE only for what really changed */
+    if (w->rect.left == oldrect.left && w->rect.top == oldrect.top)
+        flags |= SWP_NOMOVE;
+    if (w->rect.right - w->rect.left == oldrect.right - oldrect.left &&
+        w->rect.bottom - w->rect.top == oldrect.bottom - oldrect.top)
+        flags |= SWP_NOSIZE;
+    if (client_changed)
         flags &= ~(UINT)SWP_NOSIZE;
     wp.flags = flags;
     if (!(flags & SWP_NOZORDER) && w->parent) {
@@ -463,6 +550,7 @@ API(user32, BOOL, SetWindowPos, (HWND h, HWND after, int x, int y, int cx, int c
             aw_link_child(p, w, wp.hwndInsertAfter);
             aw_invalidate(w, NULL, 1);
             invalidate_siblings(w, &w->rect);
+            zchanged = 1;
         }
     }
     if ((flags & SWP_SHOWWINDOW) && !w->visible)
@@ -472,7 +560,11 @@ API(user32, BOOL, SetWindowPos, (HWND h, HWND after, int x, int y, int cx, int c
     if (!(flags & SWP_NOACTIVATE) && !w->parent && (flags & SWP_SHOWWINDOW) && w->xwin)
         aw_activate_top(w, 1);
     wp.flags = flags;
-    aw_call_proc(w, WM_WINDOWPOSCHANGED, 0, (LPARAM)&wp, w->unicode);
+    /* WM_WINDOWPOSCHANGED means that the position, size or Z order changed: a window procedure
+     * that calls SetWindowPos in response to WM_SIZE would otherwise recurse until the stack ends. */
+    if (memcmp(&oldrect, &w->rect, sizeof oldrect) || old_vis != w->visible || zchanged ||
+        client_changed || (flags & SWP_FRAMECHANGED))
+        aw_call_proc(w, WM_WINDOWPOSCHANGED, 0, (LPARAM)&wp, w->unicode);
     return TRUE;
 }
 

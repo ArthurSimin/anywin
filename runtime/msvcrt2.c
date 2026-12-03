@@ -1211,6 +1211,26 @@ API(msvcrt, int, _wrename, (const WCHAR *from, const WCHAR *to))
     return r;
 }
 
+API(msvcrt, int, rename, (const char *from, const char *to))
+{
+    char *a = aw_unix_path(from), *b = aw_unix_path(to);
+    int r = -1;
+    if (!a || !b) {
+        errno = EINVAL;
+    } else {
+        struct stat st;
+        if (!lstat(b, &st))
+            errno = EEXIST; /* Windows rename never replaces an existing file */
+        else
+            r = rename(a, b);
+    }
+    free(a);
+    free(b);
+    if (r)
+        set_doserr();
+    return r;
+}
+
 API(msvcrt, int, _wmkdir, (const WCHAR *path))
 {
     char *u = aw_unix_pathW(path);

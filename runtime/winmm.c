@@ -706,3 +706,31 @@ API(winmm, UINT, waveOutGetVolume, (HANDLE hwo, DWORD *volume))
     *volume = __atomic_load_n(&g_dev_vol, __ATOMIC_RELAXED);
     return MMSYSERR_NOERROR;
 }
+
+/* ---- device messages and the waveIn error text ------------------------------------------- */
+API(winmm, UINT, waveOutMessage, (HANDLE hwo, UINT msg, DWORD_PTR p1, DWORD_PTR p2))
+{
+    (void)msg;
+    (void)p1;
+    (void)p2;
+    if (wo_get(hwo))
+        return MMSYSERR_NOTSUPPORTED; /* no DRV_* message is implemented for the PulseAudio stream */
+    uintptr_t id = (uintptr_t)hwo;
+    if (id == 0 || (UINT)id == WAVE_MAPPER)
+        return MMSYSERR_NOTSUPPORTED;
+    return id < 0x10000 ? MMSYSERR_BADDEVICEID : MMSYSERR_INVALHANDLE;
+}
+
+API(winmm, UINT, waveInMessage, (HANDLE hwi, UINT msg, DWORD_PTR p1, DWORD_PTR p2))
+{
+    (void)msg;
+    (void)p1;
+    (void)p2;
+    (void)hwi;
+    return MMSYSERR_NODRIVER; /* there is no capture device, so no device to ask */
+}
+
+API(winmm, UINT, waveInGetErrorTextW, (UINT err, WCHAR *text, UINT cch))
+{
+    return __aw_winmm_waveOutGetErrorTextW(err, text, cch);
+}

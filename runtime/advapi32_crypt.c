@@ -707,3 +707,15 @@ API(advapi32, BOOL, CryptDecrypt, (ULONG_PTR hkey, ULONG_PTR hash, BOOL final, D
     *plen = len;
     return TRUE;
 }
+
+/* No key container / asymmetric key exists, so there is no user key to hand out. */
+API(advapi32, BOOL, CryptGetUserKey, (ULONG_PTR prov, DWORD keyspec, ULONG_PTR *phkey))
+{
+    if (phkey)
+        *phkey = 0;
+    if (!aw_crypt_prov_ok(prov))
+        return cfail(NTE_BAD_UID);
+    if (keyspec != 1 && keyspec != 2) /* AT_KEYEXCHANGE, AT_SIGNATURE */
+        return cfail(ERR_INVALID_PARAMETER);
+    return cfail(0x8009000Du /* NTE_NO_KEY */);
+}

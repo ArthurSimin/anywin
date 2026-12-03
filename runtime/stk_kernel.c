@@ -1102,6 +1102,7 @@ API(kernel32, SIZE_T, HeapCompact, (HANDLE h, DWORD flags))
 /* console                                                                */
 /* ===================================================================== */
 static WORD console_attr = 7; /* white on black */
+extern int aw_console_cursor_x, aw_console_cursor_y;
 
 static int tty_fd(HANDLE h)
 {
@@ -1128,8 +1129,8 @@ API(kernel32, BOOL, GetConsoleScreenBufferInfo, (HANDLE h, void *info))
     memset(s, 0, 22);
     s[0] = (int16_t)cols;
     s[1] = (int16_t)rows;
-    s[2] = 0;                       /* cursor column: unknown */
-    s[3] = 0;
+    s[2] = (int16_t)aw_console_cursor_x; /* cursor position as SetConsoleCursorPosition left it */
+    s[3] = (int16_t)aw_console_cursor_y;
     *(WORD *)&s[4] = console_attr;
     s[5] = 0;                       /* srWindow */
     s[6] = 0;

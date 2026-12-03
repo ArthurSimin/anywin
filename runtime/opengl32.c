@@ -63,7 +63,9 @@ static int win_geom(HWND h, unsigned long *parent, int *x, int *y, int *w, int *
     *w = aw->client.right - aw->client.left;
     *hh = aw->client.bottom - aw->client.top;
     *parent = top->xwin;
-    *vis = aw_is_visible(aw) && !top->minimized;
+    /* a minimized window keeps its GL surface mapped: the window manager hides the top-level X
+     * window, and the surface is in place again as soon as the window is restored */
+    *vis = aw_is_visible(aw);
     return 1;
 }
 

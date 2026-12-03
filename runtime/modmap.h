@@ -28,6 +28,8 @@ static inline const char *aw_normalize_module(const char *dll)
         return "advapi32";
     if (!strncmp(buf, "api-ms-win-core-", 16) || !strcmp(buf, "kernelbase"))
         return "kernel32";
+    if (!strncmp(buf, "api-ms-win-appmodel-", 20))
+        return "kernel32";
     if (!strncmp(buf, "api-ms-win-shell-", 17) || !strncmp(buf, "api-ms-win-shcore", 17))
         return "shell32";
     if (!strncmp(buf, "api-ms-win-ntuser", 17))
@@ -64,6 +66,8 @@ static const aw_ordinal_entry aw_ordinals[] = {
     {"oleaut32", 8, "VariantInit"}, {"oleaut32", 9, "VariantClear"},
     {"ws2_32", 53, "getprotobyname"}, {"ws2_32", 54, "getprotobynumber"}, {"ws2_32", 55, "getservbyname"},
     {"ws2_32", 56, "getservbyport"}, {"oleaut32", 200, "GetErrorInfo"},
+    {"xinput1_4", 2, "XInputGetState"}, {"xinput1_4", 3, "XInputSetState"},
+    {"xinput1_3", 2, "XInputGetState"}, {"xinput1_3", 3, "XInputSetState"},
     {NULL, 0, NULL}};
 
 static inline const char *aw_ordinal_name(const char *module, int ord)

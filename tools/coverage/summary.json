@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-02T22:10:12Z",
+ "generated": "2026-12-03T00:35:36Z",
  "inventory": {
   "source": "Microsoft.Windows.SDK.Win32Metadata",
   "version": "71.0.45-preview",
@@ -10,33 +10,40 @@
   "functions": 18319
  },
  "win32_coverage": {
-  "implemented": 1591,
+  "implemented": 1767,
   "total": 18319,
-  "pct": 8.68
+  "pct": 9.65
  },
  "started_modules": {
-  "implemented": 1591,
-  "total": 7873,
-  "pct": 20.21
+  "implemented": 1767,
+  "total": 8890,
+  "pct": 19.88
  },
  "runtime": {
-  "exports": 2635,
-  "modules": 31,
-  "matched": 1591,
-  "outside_inventory": 1044
+  "exports": 2899,
+  "modules": 41,
+  "matched": 1767,
+  "outside_inventory": 1132
  },
  "sample_imports": {
-  "covered": 1446,
-  "total": 1447,
-  "pct": 99.93
+  "covered": 1766,
+  "total": 1767,
+  "pct": 99.94
  },
- "sample_programs": 61,
+ "sample_programs": 72,
  "module_rows": [
   {
    "module": "kernel32",
    "apis": 1585,
-   "implemented": 453,
-   "pct": 28.58,
+   "implemented": 508,
+   "pct": 32.05,
+   "started": true
+  },
+  {
+   "module": "user32",
+   "apis": 780,
+   "implemented": 361,
+   "pct": 46.28,
    "started": true
   },
   {
@@ -47,38 +54,38 @@
    "started": true
   },
   {
-   "module": "user32",
-   "apis": 780,
-   "implemented": 341,
-   "pct": 43.72,
-   "started": true
-  },
-  {
    "module": "gdi32",
    "apis": 431,
-   "implemented": 94,
-   "pct": 21.81,
+   "implemented": 98,
+   "pct": 22.74,
    "started": true
   },
   {
    "module": "advapi32",
    "apis": 624,
-   "implemented": 72,
-   "pct": 11.54,
+   "implemented": 92,
+   "pct": 14.74,
    "started": true
   },
   {
    "module": "ws2_32",
    "apis": 160,
-   "implemented": 68,
-   "pct": 42.5,
+   "implemented": 72,
+   "pct": 45.0,
    "started": true
   },
   {
    "module": "winmm",
    "apis": 176,
-   "implemented": 59,
-   "pct": 33.52,
+   "implemented": 62,
+   "pct": 35.23,
+   "started": true
+  },
+  {
+   "module": "crypt32",
+   "apis": 229,
+   "implemented": 28,
+   "pct": 12.23,
    "started": true
   },
   {
@@ -91,22 +98,15 @@
   {
    "module": "ole32",
    "apis": 319,
-   "implemented": 15,
-   "pct": 4.7,
+   "implemented": 18,
+   "pct": 5.64,
    "started": true
   },
   {
    "module": "shell32",
    "apis": 257,
-   "implemented": 15,
-   "pct": 5.84,
-   "started": true
-  },
-  {
-   "module": "crypt32",
-   "apis": 229,
-   "implemented": 13,
-   "pct": 5.68,
+   "implemented": 18,
+   "pct": 7.0,
    "started": true
   },
   {
@@ -117,10 +117,38 @@
    "started": true
   },
   {
+   "module": "secur32",
+   "apis": 89,
+   "implemented": 13,
+   "pct": 14.61,
+   "started": true
+  },
+  {
+   "module": "setupapi",
+   "apis": 334,
+   "implemented": 11,
+   "pct": 3.29,
+   "started": true
+  },
+  {
    "module": "imm32",
    "apis": 82,
    "implemented": 11,
    "pct": 13.41,
+   "started": true
+  },
+  {
+   "module": "dbghelp",
+   "apis": 217,
+   "implemented": 10,
+   "pct": 4.61,
+   "started": true
+  },
+  {
+   "module": "gdiplus",
+   "apis": 629,
+   "implemented": 8,
+   "pct": 1.27,
    "started": true
   },
   {
@@ -131,17 +159,24 @@
    "started": true
   },
   {
-   "module": "setupapi",
-   "apis": 334,
-   "implemented": 8,
-   "pct": 2.4,
-   "started": true
-  },
-  {
    "module": "oleaut32",
    "apis": 405,
    "implemented": 7,
    "pct": 1.73,
+   "started": true
+  },
+  {
+   "module": "iphlpapi",
+   "apis": 207,
+   "implemented": 7,
+   "pct": 3.38,
+   "started": true
+  },
+  {
+   "module": "dwmapi",
+   "apis": 31,
+   "implemented": 7,
+   "pct": 22.58,
    "started": true
   },
   {
@@ -152,17 +187,17 @@
    "started": true
   },
   {
-   "module": "iphlpapi",
-   "apis": 207,
-   "implemented": 6,
-   "pct": 2.9,
-   "started": true
-  },
-  {
    "module": "version",
    "apis": 14,
    "implemented": 6,
    "pct": 42.86,
+   "started": true
+  },
+  {
+   "module": "xinput1_4",
+   "apis": 7,
+   "implemented": 6,
+   "pct": 85.71,
    "started": true
   },
   {
@@ -229,11 +264,11 @@
    "started": true
   },
   {
-   "module": "gdiplus",
-   "apis": 629,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
+   "module": "userenv",
+   "apis": 44,
+   "implemented": 1,
+   "pct": 2.27,
+   "started": true
   },
   {
    "module": "msajapi",
@@ -294,13 +329,6 @@
   {
    "module": "esent",
    "apis": 229,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
-   "module": "dbghelp",
-   "apis": 217,
    "implemented": 0,
    "pct": 0.0,
    "started": false
@@ -385,13 +413,6 @@
   {
    "module": "icu",
    "apis": 95,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
-   "module": "secur32",
-   "apis": 89,
    "implemented": 0,
    "pct": 0.0,
    "started": false
@@ -600,13 +621,6 @@
    "started": false
   },
   {
-   "module": "userenv",
-   "apis": 44,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
    "module": "computenetwork",
    "apis": 43,
    "implemented": 0,
@@ -763,13 +777,6 @@
   {
    "module": "wsdapi",
    "apis": 32,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
-   "module": "dwmapi",
-   "apis": 31,
    "implemented": 0,
    "pct": 0.0,
    "started": false
@@ -1483,13 +1490,6 @@
   },
   {
    "module": "wdsbp",
-   "apis": 7,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
-   "module": "xinput1_4",
    "apis": 7,
    "implemented": 0,
    "pct": 0.0,
@@ -2247,6 +2247,12 @@
  ],
  "program_rows": [
   {
+   "program": "Geometry Dash/GeometryDash.exe",
+   "imports": 1003,
+   "covered": 1003,
+   "pct": 100.0
+  },
+  {
    "program": "build/Calculator.exe",
    "imports": 59,
    "covered": 59,
@@ -2283,6 +2289,12 @@
    "pct": 98.63
   },
   {
+   "program": "build/core_console_io_probe.exe",
+   "imports": 58,
+   "covered": 58,
+   "pct": 100.0
+  },
+  {
    "program": "build/core_dialog.exe",
    "imports": 67,
    "covered": 67,
@@ -2304,6 +2316,12 @@
    "program": "build/core_gui_probe.exe",
    "imports": 68,
    "covered": 68,
+   "pct": 100.0
+  },
+  {
+   "program": "build/core_iocp_probe.exe",
+   "imports": 85,
+   "covered": 85,
    "pct": 100.0
   },
   {
@@ -2517,6 +2535,18 @@
    "pct": 100.0
   },
   {
+   "program": "build/msvcp_more/probe.exe",
+   "imports": 48,
+   "covered": 48,
+   "pct": 100.0
+  },
+  {
+   "program": "build/msvcp_rtti/probe.exe",
+   "imports": 4,
+   "covered": 4,
+   "pct": 100.0
+  },
+  {
    "program": "build/msvcrt_undname_probe.exe",
    "imports": 58,
    "covered": 58,
@@ -2553,9 +2583,21 @@
    "pct": 100.0
   },
   {
+   "program": "build/stk_gl_sdl.d/probe.exe",
+   "imports": 380,
+   "covered": 380,
+   "pct": 100.0
+  },
+  {
    "program": "build/tuxkart/build-x86_64/bin/supertuxkart.exe",
    "imports": 618,
    "covered": 618,
+   "pct": 100.0
+  },
+  {
+   "program": "build/ucrt_extras_probe.exe",
+   "imports": 70,
+   "covered": 70,
    "pct": 100.0
   },
   {
@@ -2577,9 +2619,33 @@
    "pct": 100.0
   },
   {
+   "program": "build/user32_fullscreen_probe.exe",
+   "imports": 75,
+   "covered": 75,
+   "pct": 100.0
+  },
+  {
    "program": "build/user32_hook_probe.exe",
    "imports": 74,
    "covered": 74,
+   "pct": 100.0
+  },
+  {
+   "program": "build/user32_rawinput_probe.exe",
+   "imports": 67,
+   "covered": 67,
+   "pct": 100.0
+  },
+  {
+   "program": "build/win32_dll_gaps_probe.exe",
+   "imports": 150,
+   "covered": 150,
+   "pct": 100.0
+  },
+  {
+   "program": "build/win32_gaps2_probe.exe",
+   "imports": 83,
+   "covered": 83,
    "pct": 100.0
   },
   {
@@ -2628,8 +2694,15 @@
   "comdlg32": [
    "ChooseColorA.part.0"
   ],
+  "dbghelp": [
+   "SymFromAddr.part.0",
+   "SymGetSymFromAddr64.part.0"
+  ],
   "dnsapi": [
    "DnsQuery_W.part.0.constprop.0"
+  ],
+  "gdi32": [
+   "AddFontResourceW.part.0"
   ],
   "iphlpapi": [
    "GetIfTable2Ex.part.0"
@@ -2642,8 +2715,10 @@
    "GetEnvironmentStringsA",
    "GetFullPathNameA.part.0",
    "GetVolumePathNameW.part.0",
+   "K32GetModuleBaseNameW.part.0",
    "__C_specific_handler",
-   "__chkstk"
+   "__chkstk",
+   "name"
   ],
   "msvcp140": [
    "??0\" IOSN \"IEAA@XZ",
@@ -2653,6 +2728,8 @@
    "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
    "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
    "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+   "??0_Lockit@std@@QEAA@H@Z",
+   "??0_Lockit@std@@QEAA@XZ",
    "??1\" IOSN \"UEAA@XZ",
    "??1\" IOSTRN \"UEAA@XZ",
    "??1\" ISN \"UEAA@XZ",
@@ -2663,6 +2740,8 @@
    "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
    "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
    "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+   "??1_Lockit@std@@QEAA@XZ",
+   "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAF@Z",
    "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAG@Z",
    "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z",
    "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z",
@@ -2673,6 +2752,7 @@
    "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_J@Z",
    "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_K@Z",
    "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z",
+   "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z",
    "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z",
    "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z",
    "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z",
@@ -2687,15 +2767,36 @@
    "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z",
    "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z",
    "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z",
+   "??Bios_base@std@@QEBA_NXZ",
    "??_7?$basic_ios@DU?$char_traits@D@std@@@std@@6B@",
    "??_7ios_base@std@@6B@",
    "?_BADOFF@std@@3_JB",
+   "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",
+   "?_Fiopen@std@@YAPEAU_iobuf@@PEBGHH@Z",
+   "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z",
+   "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+   "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ",
+   "?_Gnavail@\" SBN \"IEBA_JXZ",
+   "?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ",
+   "?_Gndec@\" SBN \"IEAAPEADXZ",
+   "?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+   "?_Gninc@\" SBN \"IEAAPEADXZ",
+   "?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+   "?_Id_cnt@id@locale@std@@0HA",
+   "?_Init@\" SBN \"IEAAXPEAPEAD0PEAH001@Z",
+   "?_Init@\" SBN \"IEAAXXZ",
+   "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAPEAD0PEAH001@Z",
+   "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ",
    "?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z",
+   "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z",
    "?_Lock@\" SBN \"UEAAXXZ",
    "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
    "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ",
+   "?_Pnavail@\" SBN \"IEBA_JXZ",
+   "?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ",
    "?_Pninc@\" SBN \"IEAAPEADXZ",
    "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+   "?_Random_device@std@@YAIXZ",
    "?_Syserror_map@std@@YAPEBDH@Z",
    "?_Throw_C_error@std@@YAXH@Z",
    "?_Throw_Cpp_error@std@@YAXH@Z",
@@ -2706,8 +2807,10 @@
    "?_Xinvalid_argument@std@@YAXPEBD@Z",
    "?_Xlength_error@std@@YAXPEBD@Z",
    "?_Xout_of_range@std@@YAXPEBD@Z",
+   "?always_noconv@codecvt_base@std@@QEBA_NXZ",
    "?bad@ios_base@std@@QEBA_NXZ",
    "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
+   "?clear@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z",
    "?clear@ios_base@std@@QEAAXH_N@Z",
    "?eback@\" SBN \"IEBAPEADXZ",
    "?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
@@ -2730,20 +2833,26 @@
    "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z",
    "?gcount@\" ISN \"QEBA_JXZ",
    "?gcount@?$basic_istream@DU?$char_traits@D@std@@@std@@QEBA_JXZ",
+   "?gcount@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEBA_JXZ",
    "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@AEAD@Z",
    "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z",
    "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_JD@Z",
    "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+   "?getloc@\" SBN \"QEBA?AVlocale@2@XZ",
+   "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ",
    "?good@ios_base@std@@QEBA_NXZ",
    "?gptr@\" SBN \"IEBAPEADXZ",
    "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+   "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A",
    "?ignore@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z",
    "?imbue@\" SBN \"MEAAXAEBVlocale@2@@Z",
    "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z",
+   "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
    "?in_avail@\" SBN \"QEAA_JXZ",
    "?in_avail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JXZ",
    "?init@\" IOSN \"IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z",
    "?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z",
+   "?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
    "?overflow@\" SBN \"MEAAHH@Z",
    "?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z",
    "?pbackfail@\" SBN \"MEAAHH@Z",
@@ -2765,8 +2874,13 @@
    "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ",
    "?rdstate@ios_base@std@@QEBAHXZ",
    "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z",
+   "?read@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEA_W_J@Z",
    "?sbumpc@\" SBN \"QEAAHXZ",
    "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+   "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z",
+   "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z",
+   "?seekg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z",
+   "?seekg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@_JH@Z",
    "?seekoff@\" SBN \"MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z",
    "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z",
    "?seekpos@\" SBN \"MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z",
@@ -2797,15 +2911,21 @@
    "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z",
    "?sync@\" SBN \"MEAAHXZ",
    "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+   "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ",
+   "?tellg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ",
+   "?tie@\" IOSN \"QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@2@XZ",
+   "?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@2@XZ",
    "?uflow@\" SBN \"MEAAHXZ",
    "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
    "?uncaught_exception@std@@YA_NXZ",
    "?underflow@\" SBN \"MEAAHXZ",
    "?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
    "?unsetf@ios_base@std@@QEAAXH@Z",
+   "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z",
    "?width@ios_base@std@@QEAA_J_J@Z",
    "?width@ios_base@std@@QEBA_JXZ",
    "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z",
+   "?write@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEB_W_J@Z",
    "?xsgetn@\" SBN \"MEAA_JPEAD_J@Z",
    "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z",
    "?xsputn@\" SBN \"MEAA_JPEBD_J@Z",
@@ -2831,6 +2951,8 @@
    "_Mtx_timedlock",
    "_Mtx_trylock",
    "_Mtx_unlock",
+   "_Query_perf_counter",
+   "_Query_perf_frequency",
    "_Thrd_create",
    "_Thrd_current",
    "_Thrd_detach",
@@ -2840,7 +2962,9 @@
    "_Thrd_sleep",
    "_Thrd_sleep_for",
    "_Thrd_start",
-   "_Thrd_yield"
+   "_Thrd_yield",
+   "_Xtime_get_ticks",
+   "expname"
   ],
   "msvcrt": [
    "??0exception@@QEAA@AEBQEBDH@Z",
@@ -2849,8 +2973,10 @@
    "??1type_info@@UEAA@XZ",
    "??2@YAPEAX_K@Z",
    "??3@YAXPEAX@Z",
+   "??3@YAXPEAX_K@Z",
    "??_U@YAPEAX_K@Z",
    "??_V@YAXPEAX@Z",
+   "??_V@YAXPEAX_K@Z",
    "?terminate@@YAXXZ",
    "?what@exception@@UEBAPEBDXZ",
    "_Cbuild",
@@ -2878,6 +3004,9 @@
    "__CxxFrameHandler",
    "__CxxFrameHandler3",
    "__CxxFrameHandler4",
+   "__RTCastToVoid",
+   "__RTDynamicCast",
+   "__RTtypeid",
    "___lc_codepage_func",
    "___lc_collate_cp_func",
    "___lc_locale_name_func",
@@ -2991,6 +3120,7 @@
    "_dstbias",
    "_dup",
    "_dup2",
+   "_ecvt_s",
    "_endthread",
    "_endthreadex",
    "_errno",
@@ -3016,8 +3146,10 @@
    "_fstat64",
    "_fstat64i32",
    "_ftelli64",
+   "_ftime64",
    "_get_daylight",
    "_get_dstbias",
+   "_get_errno",
    "_get_fmode",
    "_get_initial_wide_environment",
    "_get_narrow_winmain_command_line",
@@ -3076,7 +3208,9 @@
    "_mbstrlen",
    "_memicmp",
    "_mkdir",
+   "_mkgmtime64",
    "_mktime64",
+   "_msize",
    "_nextafter",
    "_onexit",
    "_open",
@@ -3097,6 +3231,7 @@
    "_seh_filter_exe",
    "_set_abort_behavior",
    "_set_app_type",
+   "_set_errno",
    "_set_fmode",
    "_set_invalid_parameter_handler",
    "_set_new_handler",
@@ -3189,6 +3324,7 @@
    "_wspawnve",
    "_wsplitpath",
    "_wsplitpath_s",
+   "_wstat32i64",
    "_wstat64",
    "_wstat64i32",
    "_wsystem",
@@ -3222,6 +3358,7 @@
    "atof",
    "atoi",
    "atol",
+   "atoll",
    "bsearch",
    "btowc",
    "cabs",
@@ -3362,6 +3499,7 @@
    "fmodf",
    "fmodl",
    "fopen",
+   "fopen_s",
    "fprintf",
    "fputc",
    "fputs",
@@ -3458,6 +3596,7 @@
    "mbrtowc",
    "mbsinit",
    "mbstowcs",
+   "mbstowcs_s",
    "mbtowc",
    "memchr",
    "memcmp",
@@ -3508,6 +3647,7 @@
    "remquo",
    "remquof",
    "remquol",
+   "rename",
    "rewind",
    "rint",
    "rintf",
@@ -3628,6 +3768,7 @@
    "wcstold",
    "wcstoll",
    "wcstombs",
+   "wcstombs_s",
    "wcstoul",
    "wcstoull",
    "wcsxfrm",
@@ -3647,6 +3788,7 @@
    "RtlRestoreContext",
    "RtlUnwind",
    "RtlUnwindEx",
+   "RtlVerifyVersionInfo",
    "RtlVirtualUnwind",
    "__chkstk"
   ],
@@ -3666,10 +3808,20 @@
    "wglSwapBuffers",
    "wglSwapIntervalEXT"
   ],
+  "quserex": [
+   "QueueUserAPCEx",
+   "QueueUserAPCEx_Fini",
+   "QueueUserAPCEx_Init"
+  ],
   "setupapi": [
    "CM_Get_Device_IDA",
    "CM_Get_Parent",
    "CM_Locate_DevNodeA"
+  ],
+  "shcore": [
+   "GetDpiForMonitor",
+   "GetProcessDpiAwareness",
+   "SetProcessDpiAwareness"
   ],
   "shlwapi": [
    "PathCanonicalizeA.part.0",
@@ -3679,6 +3831,9 @@
    "EnumDisplayDevicesA.part.0",
    "TranslateMessage.part.0"
   ],
+  "userenv": [
+   "GetUserProfileDirectoryW.part.0"
+  ],
   "winmm": [
    "name"
   ],
@@ -3687,6 +3842,19 @@
    "InetPtonA",
    "htonll",
    "ntohll"
+  ],
+  "xinput1_3": [
+   "XInputEnable",
+   "XInputGetBatteryInformation",
+   "XInputGetCapabilities",
+   "XInputGetKeystroke",
+   "XInputGetState",
+   "XInputSetState"
+  ],
+  "xinput9_1_0": [
+   "XInputGetCapabilities",
+   "XInputGetState",
+   "XInputSetState"
   ]
  },
  "missing_imports": [

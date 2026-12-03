@@ -295,6 +295,19 @@ API(user32, UINT, MapVirtualKeyA, (UINT code, UINT type))
 
 API(user32, UINT, MapVirtualKeyW, (UINT code, UINT type)) { return __aw_user32_MapVirtualKeyA(code, type); }
 
+/* One keyboard layout (US): the Ex forms ignore the layout handle. */
+API(user32, UINT, MapVirtualKeyExA, (UINT code, UINT type, void *layout))
+{
+    (void)layout;
+    return __aw_user32_MapVirtualKeyA(code, type);
+}
+
+API(user32, UINT, MapVirtualKeyExW, (UINT code, UINT type, void *layout))
+{
+    (void)layout;
+    return __aw_user32_MapVirtualKeyA(code, type);
+}
+
 API(user32, SHORT, VkKeyScanA, (char ch))
 {
     for (UINT vk = 'A'; vk <= 'Z'; vk++) {

@@ -130,6 +130,9 @@ API(kernel32, BOOL, GetNumberOfConsoleInputEvents, (HANDLE h, DWORD *n))
     if (ioctl(aw_obj_fd(o), FIONREAD, &avail) != 0)
         avail = 0;
     *n = (DWORD)avail; /* one key event per pending byte */
+    extern DWORD aw_console_input_events(void);
+    DWORD synth = aw_console_input_events();
+    *n += synth;
     return TRUE;
 }
 

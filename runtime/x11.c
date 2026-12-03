@@ -51,6 +51,7 @@ enum { EV_KeyPress = 2, EV_KeyRelease, EV_ButtonPress, EV_ButtonRelease, EV_Moti
 #define MASK_SubstructureNotify 0x80000
 #define MASK_SubstructureRedirect 0x100000
 #define MASK_FocusChange 0x200000
+#define MASK_PropertyChange 0x400000
 
 #define CW_BackPixmap 0x1
 #define CW_BackPixel 0x2
@@ -69,7 +70,8 @@ enum {
     A_NET_WM_WINDOW_TYPE, A_NET_WM_WINDOW_TYPE_NORMAL, A_NET_WM_WINDOW_TYPE_DIALOG, A_NET_WM_STATE,
     A_NET_WM_STATE_MAXIMIZED_VERT, A_NET_WM_STATE_MAXIMIZED_HORZ, A_NET_ACTIVE_WINDOW, A_NET_WM_PID,
     A_NET_MOVERESIZE_WINDOW, A_NET_SUPPORTING_WM_CHECK, A_CLIPBOARD, A_TARGETS, A_STRING, A_ATOM,
-    A_CARDINAL, A_WINDOW, A_NET_SYSTEM_TRAY_OPCODE, A_XEMBED_INFO, A_ANYWIN_SEL, A_COUNT
+    A_CARDINAL, A_WINDOW, A_NET_SYSTEM_TRAY_OPCODE, A_XEMBED_INFO, A_ANYWIN_SEL, A_WM_STATE,
+    A_MOTIF_WM_HINTS, A_NET_WM_STATE_FULLSCREEN, A_COUNT
 };
 static const char *const atom_names[A_COUNT] = {
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "WM_CHANGE_STATE", "WM_NAME", "WM_CLASS", "WM_NORMAL_HINTS",
@@ -77,7 +79,8 @@ static const char *const atom_names[A_COUNT] = {
     "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_NORMAL", "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_STATE",
     "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_ACTIVE_WINDOW", "_NET_WM_PID",
     "_NET_MOVERESIZE_WINDOW", "_NET_SUPPORTING_WM_CHECK", "CLIPBOARD", "TARGETS", "STRING", "ATOM",
-    "CARDINAL", "WINDOW", "_NET_SYSTEM_TRAY_OPCODE", "_XEMBED_INFO", "ANYWIN_SELECTION"};
+    "CARDINAL", "WINDOW", "_NET_SYSTEM_TRAY_OPCODE", "_XEMBED_INFO", "ANYWIN_SELECTION", "WM_STATE",
+    "_MOTIF_WM_HINTS", "_NET_WM_STATE_FULLSCREEN"};
 #define A(x) X.atoms[(x)]
 
 #define MAX_TRAY 8
@@ -127,7 +130,11 @@ static uint8_t qxl[QCAP];
 static int qhead, qcount;
 
 /* window table (size / state needed by user32 calls) */
-struct xwin { uint32_t id; int kind, mapped, w, h, x, y, resizable; };
+struct xwin {
+    uint32_t id;
+    int kind, mapped, w, h, x, y, resizable;
+    int frame_set, decorated, fullscreen; /* last plat_window_set_frame state (frame_set: sent once) */
+};
 static struct xwin *wins;
 static int nwins, capwins;
 
@@ -767,7 +774,20 @@ static int q_pop(aw_plat_event *out) {
     int xl = qxl[qhead];
     qhead = (qhead + 1) % QCAP;
     qcount--;
-    if (xl) {
+    if (xl == 2) {
+        /* WM_STATE changed: read its state field (1 NormalState, 3 IconicState; 0 when deleted) */
+        rq_begin(OP_GetProperty, 0);
+        w32(out->win);
+        w32(A(A_WM_STATE));
+        w32(0); /* AnyPropertyType */
+        w32(0);
+        w32(1);
+        uint32_t seq = rq_end();
+        size_t len = 0;
+        uint8_t *r = xreply(seq, &len);
+        out->x = r && r[1] == 32 && u32(r + 16) >= 1 && len >= 36 ? (int)u32(r + 32) : 0;
+        free(r);
+    } else if (xl) {
         /* configure events from a reparenting WM carry parent-relative coordinates */
         rq_begin(OP_TranslateCoordinates, 0);
         w32(out->win);
@@ -924,7 +944,11 @@ static void dispatch(const uint8_t *p) {
         break;
     case EV_FocusIn:
     case EV_FocusOut:
-        if (p[8] != 0) break; /* NotifyNormal only */
+        /* NotifyNormal mode only (grabs, such as a window manager's Alt+Tab, are not focus changes).
+         * Detail NotifyInferior is the focus moving between the window and one of its own subwindows
+         * (the GL surface), and NotifyPointer / NotifyPointerRoot / NotifyDetailNone describe the
+         * pointer-root focus mode, not the window having the focus. */
+        if (p[8] != 0 || p[1] == 2 || p[1] >= 5) break;
         ev_push_simple((p[0] & 0x7f) == EV_FocusIn ? PEV_FOCUSIN : PEV_FOCUSOUT, u32(p + 4));
         break;
     case EV_Expose:
@@ -960,6 +984,14 @@ static void dispatch(const uint8_t *p) {
         q_push(&e, !synthetic);
         break;
     }
+    case EV_PropertyNotify:
+        if (u32(p + 8) == A(A_WM_STATE) && win_find(u32(p + 4))) {
+            memset(&e, 0, sizeof e);
+            e.type = PEV_WMSTATE;
+            e.win = u32(p + 4);
+            q_push(&e, 2);
+        }
+        break;
     case EV_SelectionClear:
         if (u32(p + 12) == A(A_CLIPBOARD)) {
             free(X.clip_text);
@@ -1398,6 +1430,7 @@ uint32_t plat_window_create(int x, int y, int w, int h, int kind, uint32_t owner
     uint32_t mask = MASK_Exposure | MASK_StructureNotify | MASK_KeyPress | MASK_KeyRelease |
                     MASK_ButtonPress | MASK_ButtonRelease | MASK_PointerMotion | MASK_EnterWindow |
                     MASK_LeaveWindow | MASK_FocusChange;
+    if (!popup) mask |= MASK_PropertyChange; /* WM_STATE: minimized / restored by the window manager */
     uint32_t vmask = CW_BackPixmap | CW_EventMask | (popup ? CW_OverrideRedirect : 0);
     rq_begin(OP_CreateWindow, 0);
     w32(id);
@@ -1567,6 +1600,50 @@ void plat_window_maximize(uint32_t win, int on) {
     if (X.state != 2 || !win || !X.have_wm) return;
     uint32_t d[5] = {on ? 1u : 0u, A(A_NET_WM_STATE_MAXIMIZED_VERT), A(A_NET_WM_STATE_MAXIMIZED_HORZ), 1, 0};
     send_cm(X.root, MASK_SubstructureRedirect | MASK_SubstructureNotify, win, A(A_NET_WM_STATE), d);
+}
+
+/* Frame of a managed window: decorated = the window manager draws its title bar and border
+ * (_MOTIF_WM_HINTS); fullscreen = _NET_WM_STATE_FULLSCREEN, for a frameless window over the whole
+ * screen (the window manager then stacks it above panels and does not constrain it to the work area).
+ * Only changes are sent. An unmapped window gets the property itself, a mapped one asks the WM. */
+void plat_window_set_frame(uint32_t win, int decorated, int fullscreen) {
+    X_GUARD();
+    if (X.state != 2 || !win) return;
+    struct xwin *r = win_find(win);
+    if (!r || r->kind == PLAT_WIN_POPUP) return;
+    decorated = decorated != 0;
+    fullscreen = fullscreen != 0;
+    int first = !r->frame_set;
+    if (first || r->decorated != decorated) {
+        if (decorated) {
+            if (!first) {
+                rq_begin(OP_DeleteProperty, 0);
+                w32(win);
+                w32(A(A_MOTIF_WM_HINTS));
+                rq_end();
+            }
+        } else {
+            uint32_t mh[5] = {2, 0, 0, 0, 0}; /* flags MWM_HINTS_DECORATIONS; decorations none */
+            prop_write(win, A(A_MOTIF_WM_HINTS), A(A_MOTIF_WM_HINTS), 32, mh, 5);
+        }
+    }
+    if (first ? fullscreen : r->fullscreen != fullscreen) {
+        if (r->mapped && X.have_wm) {
+            uint32_t d[5] = {fullscreen ? 1u : 0u, A(A_NET_WM_STATE_FULLSCREEN), 0, 1, 0};
+            send_cm(X.root, MASK_SubstructureRedirect | MASK_SubstructureNotify, win, A(A_NET_WM_STATE), d);
+        } else if (fullscreen) {
+            uint32_t st = A(A_NET_WM_STATE_FULLSCREEN);
+            prop_write(win, A(A_NET_WM_STATE), A(A_ATOM), 32, &st, 1);
+        } else {
+            rq_begin(OP_DeleteProperty, 0);
+            w32(win);
+            w32(A(A_NET_WM_STATE));
+            rq_end();
+        }
+    }
+    r->frame_set = 1;
+    r->decorated = decorated;
+    r->fullscreen = fullscreen;
 }
 
 void plat_window_get_pos(uint32_t win, int *x, int *y) {

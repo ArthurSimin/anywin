@@ -135,6 +135,18 @@ API(kernel32, DWORD, GetFinalPathNameByHandleW, (HANDLE h, WCHAR *buf, DWORD cch
 }
 
 /* ---- attributes, copy, links ---- */
+BOOL WINAPI __aw_kernel32_SetFileAttributesW(const WCHAR *path, DWORD attrs);
+
+API(kernel32, BOOL, SetFileAttributesA, (const char *path, DWORD attrs))
+{
+    WCHAR *w = path ? aw_u2w(path, -1) : NULL;
+    if (!w)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    BOOL r = __aw_kernel32_SetFileAttributesW(w, attrs);
+    free(w);
+    return r;
+}
+
 API(kernel32, BOOL, SetFileAttributesW, (const WCHAR *path, DWORD attrs))
 {
     if (!path || !*path)

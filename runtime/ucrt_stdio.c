@@ -485,6 +485,28 @@ API(msvcrt, aw_file *, _wfsopen, (const WCHAR *path, const WCHAR *mode, int shfl
     return __aw_msvcrt__wfopen(path, mode);
 }
 
+/* fopen_s: the secure form. EINVAL for a null output pointer / name / mode; otherwise the errno of
+ * the failed open, and *pf is left null. */
+API(msvcrt, int, fopen_s, (aw_file * *pf, const char *path, const char *mode))
+{
+    if (!pf) {
+        errno = EINVAL;
+        aw_invalid_parameter_soft();
+        return EINVAL;
+    }
+    *pf = NULL;
+    if (!path || !mode) {
+        errno = EINVAL;
+        aw_invalid_parameter_soft();
+        return EINVAL;
+    }
+    aw_file *f = __aw_msvcrt_fopen(path, mode);
+    if (!f)
+        return errno ? errno : EINVAL;
+    *pf = f;
+    return 0;
+}
+
 static aw_file *reopen(const char *winpath, const char *mode, aw_file *f)
 {
     FILE *g = gfile(f);

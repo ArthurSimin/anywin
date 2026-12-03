@@ -105,6 +105,8 @@ static const struct {
     {".?AVsystem_error@std@@", MX_RUNTIME_ERROR, 40},
     {".?AVfailure@ios_base@std@@", MX_SYSTEM_ERROR, 40},
     {".?AVinvalid_argument@std@@", MX_LOGIC_ERROR, 24},
+    {".?AVbad_cast@std@@", MX_EXCEPTION, 24},
+    {".?AVbad_typeid@std@@", MX_EXCEPTION, 24},
 };
 
 /* ---- the exception classes' functions ----------------------------------------------------------- */
@@ -156,10 +158,13 @@ COPYFN(MX_RUNTIME_ERROR, 24)
 COPYFN(MX_SYSTEM_ERROR, 40)
 COPYFN(MX_IOS_FAILURE, 40)
 COPYFN(MX_INVALID_ARGUMENT, 24)
+COPYFN(MX_BAD_CAST, 24)
+COPYFN(MX_BAD_TYPEID, 24)
 static void (*WINAPI const copyfn[MX_COUNT])(void *, const void *) = {
     exc_copy_MX_EXCEPTION,      exc_copy_MX_BAD_ALLOC,     exc_copy_MX_LOGIC_ERROR,
     exc_copy_MX_LENGTH_ERROR,   exc_copy_MX_OUT_OF_RANGE,  exc_copy_MX_BAD_FUNCTION_CALL,
-    exc_copy_MX_RUNTIME_ERROR,  exc_copy_MX_SYSTEM_ERROR,  exc_copy_MX_IOS_FAILURE,   exc_copy_MX_INVALID_ARGUMENT};
+    exc_copy_MX_RUNTIME_ERROR,  exc_copy_MX_SYSTEM_ERROR,  exc_copy_MX_IOS_FAILURE,   exc_copy_MX_INVALID_ARGUMENT,
+    exc_copy_MX_BAD_CAST,       exc_copy_MX_BAD_TYPEID};
 
 /* ---- error categories (what an error_code of a system_error points at) --------------------------- */
 static void *WINAPI cat_dtor(void *p, unsigned flags) { (void)flags; return p; }

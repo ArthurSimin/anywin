@@ -146,6 +146,7 @@ void aw_obj_set_manual_reset(aw_object *o, int manual) { o->manual_reset = manua
 
 extern void aw_file_close(aw_object *o);
 extern void aw_timer_close(aw_object *o); /* k32_timer.c: CloseHandle of a waitable timer */
+extern void aw_iocp_close(aw_object *o);  /* k32_iocp.c: CloseHandle of a completion port */
 
 API(kernel32, BOOL, CloseHandle, (HANDLE h))
 {
@@ -169,6 +170,12 @@ API(kernel32, BOOL, CloseHandle, (HANDLE h))
             aw_process_close(o);
         if (o->type == H_TIMER)
             aw_timer_close(o);
+        if (o->type == H_IOCP)
+            aw_iocp_close(o);
+        if (o->type == H_SNAP) { /* toolhelp process snapshot */
+            free(*aw_obj_ext(o));
+            *aw_obj_ext(o) = NULL;
+        }
         if (o->type == H_THREAD && o->finished)
             pthread_detach(o->thread);
         else if (o->type != H_THREAD) {
@@ -1361,6 +1368,11 @@ API(kernel32, void *, FlsGetValue, (DWORD i))
         return NULL;
     aw_set_last_error(0);
     return fls_vals[i];
+}
+/* FlsGetValue2 is the same lookup; the loader exports both names for different CRT versions. */
+API(kernel32, void *, FlsGetValue2, (DWORD i))
+{
+    return __aw_kernel32_FlsGetValue(i);
 }
 API(kernel32, BOOL, FlsSetValue, (DWORD i, void *v))
 {

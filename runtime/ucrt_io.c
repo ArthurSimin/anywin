@@ -652,6 +652,41 @@ API(msvcrt, int, _wstat64i32, (const WCHAR *path, struct win_stat64i32 *out))
     return 0;
 }
 
+/* struct _stat32i64: 32-bit dev/ino and times, 64-bit size (the x64 spelling of _stati64) */
+struct win_stat32i64 {
+    uint32_t st_dev;
+    uint16_t st_ino;
+    uint16_t st_mode;
+    int16_t st_nlink, st_uid, st_gid;
+    int16_t pad;
+    uint32_t st_rdev;
+    uint32_t pad2;
+    int64_t st_size;
+    int32_t w_atime, w_mtime, w_ctime;
+};
+_Static_assert(sizeof(struct win_stat32i64) == 48, "struct _stat32i64");
+_Static_assert(offsetof(struct win_stat32i64, st_size) == 24, "struct _stat32i64 size");
+
+API(msvcrt, int, _wstat32i64, (const WCHAR *path, struct win_stat32i64 *out))
+{
+    struct win_stat64 s;
+    if (!out || __aw_msvcrt__wstat64(path, &s))
+        return -1;
+    out->st_dev = s.st_dev;
+    out->st_ino = s.st_ino;
+    out->st_mode = s.st_mode;
+    out->st_nlink = s.st_nlink;
+    out->st_uid = s.st_uid;
+    out->st_gid = s.st_gid;
+    out->pad = out->pad2 = 0;
+    out->st_rdev = s.st_rdev;
+    out->st_size = s.st_size;
+    out->w_atime = (int32_t)s.w_atime;
+    out->w_mtime = (int32_t)s.w_mtime;
+    out->w_ctime = (int32_t)s.w_ctime;
+    return 0;
+}
+
 API(msvcrt, int, _fstat64i32, (int fd, struct win_stat64i32 *out))
 {
     struct win_stat64 s;

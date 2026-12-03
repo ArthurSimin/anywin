@@ -205,3 +205,66 @@ API(ws2_32, BOOL, WSAGetOverlappedResult, (SOCKET s, void *ov, DWORD *transferre
     *transferred = (DWORD) * (uint64_t *)((char *)ov + 8);
     return TRUE;
 }
+
+/* ---- WSAAddressToStringW ------------------------------------------------------------------ */
+API(ws2_32, int, WSAAddressToStringW, (void *addr, DWORD len, void *info, WCHAR *str, DWORD *strlenp))
+{
+    (void)info;
+    if (!addr || !strlenp) {
+        ws_set_error(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    char text[128];
+    const uint16_t fam = *(const uint16_t *)addr;
+    if (fam == WS2_AF_INET && len >= 16) {
+        const uint8_t *p = (const uint8_t *)addr;
+        char ip[INET_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET, p + 4, ip, sizeof ip))
+            goto bad;
+        uint16_t port;
+        memcpy(&port, p + 2, 2);
+        port = ntohs(port);
+        if (port)
+            snprintf(text, sizeof text, "%s:%u", ip, (unsigned)port);
+        else
+            snprintf(text, sizeof text, "%s", ip);
+    } else if (fam == WS2_AF_INET6 && len >= 28) {
+        const uint8_t *p = (const uint8_t *)addr;
+        char ip[INET6_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET6, p + 8, ip, sizeof ip))
+            goto bad;
+        uint16_t port;
+        memcpy(&port, p + 2, 2);
+        port = ntohs(port);
+        uint32_t scope;
+        memcpy(&scope, p + 24, 4);
+        if (scope)
+            snprintf(text, sizeof text, "[%s%%%u]:%u", ip, (unsigned)scope, (unsigned)port);
+        else if (port)
+            snprintf(text, sizeof text, "[%s]:%u", ip, (unsigned)port);
+        else
+            snprintf(text, sizeof text, "[%s]", ip);
+    } else {
+        ws_set_error(WSAEAFNOSUPPORT);
+        return SOCKET_ERROR;
+    }
+    WCHAR *w = aw_u2w(text, -1);
+    if (!w) {
+        ws_set_error(WSAENOBUFS);
+        return SOCKET_ERROR;
+    }
+    DWORD need = (DWORD)aw_wcslen(w);
+    if (*strlenp < need + 1) {
+        *strlenp = need + 1;
+        free(w);
+        ws_set_error(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
+    memcpy(str, w, ((size_t)need + 1) * sizeof(WCHAR));
+    free(w);
+    *strlenp = need;
+    return 0;
+bad:
+    ws_set_error(WSAEINVAL);
+    return SOCKET_ERROR;
+}

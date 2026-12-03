@@ -1048,8 +1048,10 @@ int aw_seh_signal(int sig, siginfo_t *si, void *uc_)
     (void)aw_msvcrt_fault_signal(winsig);
     fprintf(stderr, "[anywin] unhandled exception %#x\n", code);
     aw_crash_report(sig, si, uc_);
-    /* the process ends with the exception code as its exit status, as on Windows */
-    __aw_kernel32_ExitProcess(code);
+    /* the process ends with the exception code as its exit status, as on Windows; an unhandled
+     * exception terminates without DllMain(PROCESS_DETACH) (it runs only for ExitProcess) */
+    fflush(NULL);
+    _exit((int)code);
     return 0;
 }
 

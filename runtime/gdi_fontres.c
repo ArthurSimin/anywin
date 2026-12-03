@@ -7,6 +7,7 @@
 #include "aw.h"
 #include "k32.h"
 #include <errno.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -150,4 +151,140 @@ API(gdi32, BOOL, RemoveFontMemResourceEx, (HANDLE h))
     r->magic = 0;
     free(r);
     return TRUE;
+}
+
+/* ---- fonts installed from a file (AddFontResourceW / RemoveFontResourceW) --------------------
+ * The file is read once to learn the family and style, then indexed under its own path: the
+ * TrueType layer opens it when a font of that face is created. Add/Remove are reference counted by
+ * path, so two Add calls need two Remove calls, and removing an entry twice fails. */
+struct filefont {
+    struct filefont *next;
+    char *path; /* Unix path, the key */
+    int count;
+};
+
+static struct filefont *filefonts;
+static pthread_mutex_t filefont_lock = PTHREAD_MUTEX_INITIALIZER;
+
+API(gdi32, int, AddFontResourceW, (const WCHAR *name))
+{
+    if (!name || !*name) {
+        aw_set_last_error(87);
+        return 0;
+    }
+    char *u = aw_unix_pathW(name);
+    FILE *f = u ? fopen(u, "rb") : NULL;
+    if (!f) {
+        int e = errno;
+        free(u);
+        aw_set_last_error(aw_errno_to_win(e));
+        return 0;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > (64 << 20)) {
+        fclose(f);
+        free(u);
+        return 0;
+    }
+    uint8_t *data = malloc((size_t)sz);
+    int got = data && fread(data, 1, (size_t)sz, f) == (size_t)sz;
+    fclose(f);
+    if (!got) {
+        free(data);
+        free(u);
+        aw_set_last_error(8);
+        return 0;
+    }
+    char fam[128], sty[64];
+    int glyf = 0;
+    int ok = sfnt_names(data, (size_t)sz, fam, sizeof fam, sty, sizeof sty, &glyf);
+    free(data);
+    if (!ok || !glyf || !fam[0]) {
+        free(u);
+        aw_set_last_error(0); /* no font from this file, as Windows reports */
+        return 0;
+    }
+    norm_lower(fam);
+    norm_lower(sty);
+    if (!sty[0])
+        strcpy(sty, "regular");
+    pthread_mutex_lock(&filefont_lock);
+    struct filefont *ff;
+    for (ff = filefonts; ff; ff = ff->next)
+        if (!strcmp(ff->path, u))
+            break;
+    if (ff) {
+        ff->count++;
+    } else {
+        ff = calloc(1, sizeof *ff);
+        if (ff) {
+            ff->path = u;
+            ff->count = 1;
+            ff->next = filefonts;
+            filefonts = ff;
+            aw_font_register_file(u, fam, sty);
+        }
+    }
+    pthread_mutex_unlock(&filefont_lock);
+    if (!ff) {
+        free(u);
+        aw_set_last_error(8);
+        return 0;
+    }
+    aw_set_last_error(0);
+    return 1;
+}
+
+API(gdi32, int, AddFontResourceA, (const char *name))
+{
+    if (!name)
+        return 0;
+    WCHAR *w = aw_u2w(name, -1);
+    int r = __aw_gdi32_AddFontResourceW(w);
+    free(w);
+    return r;
+}
+
+API(gdi32, BOOL, RemoveFontResourceW, (const WCHAR *name))
+{
+    if (!name || !*name) {
+        aw_set_last_error(87);
+        return FALSE;
+    }
+    char *u = aw_unix_pathW(name);
+    if (!u) {
+        aw_set_last_error(8);
+        return FALSE;
+    }
+    BOOL ok = FALSE;
+    pthread_mutex_lock(&filefont_lock);
+    for (struct filefont **p = &filefonts; *p; p = &(*p)->next)
+        if (!strcmp((*p)->path, u)) {
+            struct filefont *ff = *p;
+            ok = TRUE;
+            if (--ff->count <= 0) {
+                aw_font_unregister_file(ff->path);
+                *p = ff->next;
+                free(ff->path);
+                free(ff);
+            }
+            break;
+        }
+    pthread_mutex_unlock(&filefont_lock);
+    free(u);
+    if (!ok)
+        aw_set_last_error(2); /* ERROR_FILE_NOT_FOUND: this file was not added */
+    return ok;
+}
+
+API(gdi32, BOOL, RemoveFontResourceA, (const char *name))
+{
+    if (!name)
+        return FALSE;
+    WCHAR *w = aw_u2w(name, -1);
+    BOOL r = __aw_gdi32_RemoveFontResourceW(w);
+    free(w);
+    return r;
 }

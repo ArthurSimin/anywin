@@ -43,6 +43,7 @@ Rules: only general Win32 mechanisms, never application-specific behavior
 | Program | What it is | State |
 |---|---|---|
 | **Fogo Cruzado** (Nuitka) | 2D RTS: Python 3.12 compiled with Nuitka, pygame 2.6 (SDL2, SDL_mixer, SDL_ttf), numpy 2 with OpenBLAS, 84 modules incl. 63 `.pyd` (`--bundle-all`) | menus and games run with sound; system fonts through the registry's Fonts key |
+| **Geometry Dash 2.2** | 2D rhythm platformer: cocos2d-x with GLFW, OpenGL, FMOD, Steam API, 17 DLLs, raw input | fully playable: menus and levels with mouse and keyboard, fullscreen on a real desktop; no sound yet |
 | **SuperTuxKart 1.5** | 3D racing game: SDL2, OpenGL 4.x renderer, OpenAL, curl, 21 DLLs, C++ exceptions | menus, kart selection and races play with keyboard and mouse on a real desktop |
 | **PuTTY** | SSH/Telnet client | config dialog (TreeView, combos, ListBox), SSH sessions over async Winsock |
 | `todo.exe` | MinGW Win32 GUI app | fully working: ListView, menus, dialogs, tray icon, persistence |
@@ -67,15 +68,15 @@ copy of the program with function names for the exe and DLLs, taken from their P
 
 ## Progress
 
-[![Windows APIs implemented](docs/img/badge-api-8c77ebcb36.svg)](docs/COVERAGE.md)
-[![sample imports](docs/img/badge-imports-8c77ebcb36.svg)](docs/COVERAGE.md)
-[![sample programs](docs/img/badge-programs-8c77ebcb36.svg)](docs/COVERAGE.md)
-[![runtime exports](docs/img/badge-apis-8c77ebcb36.svg)](docs/COVERAGE.md)
+[![Windows APIs implemented](docs/img/badge-api-092cb6665e.svg)](docs/COVERAGE.md)
+[![sample imports](docs/img/badge-imports-092cb6665e.svg)](docs/COVERAGE.md)
+[![sample programs](docs/img/badge-programs-092cb6665e.svg)](docs/COVERAGE.md)
+[![runtime exports](docs/img/badge-apis-092cb6665e.svg)](docs/COVERAGE.md)
 
-[![coverage map](docs/img/progress-8c77ebcb36.svg)](docs/COVERAGE.md)
+[![coverage map](docs/img/progress-092cb6665e.svg)](docs/COVERAGE.md)
 
 <!-- coverage-text:start -->
-**Windows APIs implemented: 1,591 / 18,319 (8.68%).** Started modules: 1,591 / 7,873 (20.21%). Sample-program imports: 1,446 / 1,447 (99.93%). Runtime exports: 2,635.
+**Windows APIs implemented: 1,767 / 18,319 (9.65%).** Started modules: 1,767 / 8,890 (19.88%). Sample-program imports: 1,766 / 1,767 (99.94%). Runtime exports: 2,899.
 <!-- coverage-text:end -->
 
 <sub>One square per API. The denominator is Microsoft's Win32 metadata
@@ -84,6 +85,29 @@ implemented, grey is known but not implemented. The second section zooms in on m
 has started; the third is the union of imports across the sample programs (SuperTuxKart counted
 with all its DLLs). C runtime names and COM methods are outside the Win32 denominator.
 Regenerate with `make coverage`; the per-module table is in [`docs/COVERAGE.md`](docs/COVERAGE.md).</sub>
+
+## Benchmark: Geometry Dash 2.2, anywin vs Wine 11.23 (Staging)
+
+One run each, 2026-12-02, commit `267e9fa` plus the uncommitted changes of that day: i5-11400H
+(12 threads), GeForce GTX 1650 through PRIME offload (`prime-run`, driver 620.73.04; the NVIDIA GL
+library was checked to be loaded in both), Cinnamon desktop at 1920x1080. Both started from the
+same state (throw-away `HOME`, fresh `WINEPREFIX`, no mono or gecko) and were measured on the same
+screen (the first-launch notice over the main menu), 20 s after launch. The same
+`GeometryDash.exe` and DLLs are used for both.
+
+| | anywin | Wine 11.23 |
+|---|---|---|
+| Memory, PSS (all processes) | **240 MB** | 443 MB |
+| Memory, RSS (all processes) | **300 MB** | 830 MB |
+| Processes | **1** | 10 |
+| Idle CPU at the menu (5 s) | **2.2 %** | 9.0 % |
+| On disk | **42.5 MB**, one ELF (exe and DLLs inside) | exe + DLLs (38.6 MB) + Wine (601 MB) + 382 MB prefix = 1,021 MB |
+
+Wine's memory is the game process (285 MB) plus `explorer.exe` (96 MB), `winedevice.exe`,
+`wineserver` and five more service processes. Not counted on either side: the game's `Resources`
+folder (307 MB) and the host libraries both need (glibc, libGL, libX11, libpulse). The anywin
+ELF is dynamically linked (the OpenGL exception in `AGENTS.md`). Caveats: a single run with a 5 s
+CPU window, so the CPU figures are rough; startup was not measured.
 
 ## Benchmark: anywin vs Wine 11.11 (Staging)
 
