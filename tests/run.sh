@@ -92,6 +92,7 @@ run ucrt_more      --tool x86_64-w64-mingw32-gcc -- "$root/tests/ucrt_more.sh" "
 run ucrt_extras    --tool x86_64-w64-mingw32-gcc -- "$root/tests/ucrt_extras.sh" "$build"
 run msvcrt_undname --tool x86_64-w64-mingw32-gcc -- "$root/tests/msvcrt_undname.sh" "$build"
 run ntdll_ldr      --tool x86_64-w64-mingw32-gcc -- "$root/tests/ntdll_ldr.sh" "$build"
+run mmdevapi       --tool x86_64-w64-mingw32-gcc -- "$root/tests/mmdevapi.sh" "$build"
 
 echo "---- pass=$pass fail=$fail skip=$skip"
 [ $fail -eq 0 ]

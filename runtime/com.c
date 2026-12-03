@@ -1,7 +1,8 @@
 /* anywin runtime - COM and OLE Automation basics (ole32, combase, oleaut32, comctl32).
- * No COM server is available, so object creation fails with REGDB_E_CLASSNOTREG and
- * initialization succeeds. BSTRs use the standard layout: a 32-bit byte count followed by the
- * UTF-16 characters and a terminator, so SysStringLen reads the length back. */
+ * The only registered class is Core Audio's MMDeviceEnumerator (mmdevapi.c); creating any other
+ * object fails with REGDB_E_CLASSNOTREG, and initialization succeeds. BSTRs use the standard
+ * layout: a 32-bit byte count followed by the UTF-16 characters and a terminator, so SysStringLen
+ * reads the length back. */
 #include "aw.h"
 #include <stdlib.h>
 
@@ -20,15 +21,11 @@ API(ole32, HRESULT, CoInitializeEx, (void *reserved, DWORD coinit))
 
 API(ole32, void, CoUninitialize, (void)) { }
 
+HRESULT aw_mmdevapi_create(const void *clsid, void *outer, DWORD ctx, const void *iid, void **out);
+
 API(ole32, HRESULT, CoCreateInstance, (const void *clsid, void *outer, DWORD ctx, const void *iid, void **out))
 {
-    (void)clsid;
-    (void)outer;
-    (void)ctx;
-    (void)iid;
-    if (out)
-        *out = NULL;
-    return REGDB_E_CLASSNOTREG;
+    return aw_mmdevapi_create(clsid, outer, ctx, iid, out); /* REGDB_E_CLASSNOTREG for other classes */
 }
 
 API(combase, void, CoTaskMemFree, (void *p)) { free(p); }

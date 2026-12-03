@@ -416,6 +416,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/k32_files_time_probe.exe` | 68 | 68 | 100.0% |
 | `build/k32_more_probe.exe` | 155 | 155 | 100.0% |
 | `build/k32_threadpool_probe.exe` | 56 | 56 | 100.0% |
+| `build/mmdevapi_probe.exe` | 58 | 58 | 100.0% |
 | `build/msvcp_basic/probe.exe` | 97 | 97 | 100.0% |
 | `build/msvcp_more/probe.exe` | 48 | 48 | 100.0% |
 | `build/msvcp_rtti/probe.exe` | 4 | 4 | 100.0% |

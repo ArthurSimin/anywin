@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-03T01:28:35Z",
+ "generated": "2026-12-03T01:46:54Z",
  "inventory": {
   "source": "Microsoft.Windows.SDK.Win32Metadata",
   "version": "71.0.45-preview",
@@ -30,7 +30,7 @@
   "total": 1843,
   "pct": 99.95
  },
- "sample_programs": 73,
+ "sample_programs": 74,
  "module_rows": [
   {
    "module": "kernel32",
@@ -2532,6 +2532,12 @@
    "program": "build/k32_threadpool_probe.exe",
    "imports": 56,
    "covered": 56,
+   "pct": 100.0
+  },
+  {
+   "program": "build/mmdevapi_probe.exe",
+   "imports": 58,
+   "covered": 58,
    "pct": 100.0
   },
   {

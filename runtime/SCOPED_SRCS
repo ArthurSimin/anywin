@@ -156,3 +156,6 @@ runtime/gdiplus_bmp.c
 runtime/gdiplus_jpeg.c
 runtime/gdiplus_gif.c
 runtime/gdiplus_ico.c
+
+# Core Audio (WASAPI) render path over the host sound server
+runtime/mmdevapi.c

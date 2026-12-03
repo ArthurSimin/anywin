@@ -33,7 +33,9 @@ build/anywin --bundle-all app.exe      # also every .dll/.pyd in the exe's folde
 4. Programs that use OpenGL are the exception: the GPU driver exists only as a shared library,
    so they are linked against the system libc and `dlopen` `libGL`, `libX11` and
    `libpulse-simple` at run time. Everything else is still relinked in at build time;
-   `--static` forces a static link (then OpenGL fails cleanly).
+   `--static` forces a static link (then OpenGL fails cleanly). Sound (winmm `waveOut` and Core
+   Audio/WASAPI) goes through that `libpulse-simple` and so exists only in a dynamically linked
+   program; a static one sees no audio device.
 
 Rules: only general Win32 mechanisms, never application-specific behavior
 (`tests/no_overfit.sh` checks this); each new capability gets a regression test.
@@ -43,7 +45,7 @@ Rules: only general Win32 mechanisms, never application-specific behavior
 | Program | What it is | State |
 |---|---|---|
 | **Fogo Cruzado** (Nuitka) | 2D RTS: Python 3.12 compiled with Nuitka, pygame 2.6 (SDL2, SDL_mixer, SDL_ttf), numpy 2 with OpenBLAS, 84 modules incl. 63 `.pyd` (`--bundle-all`) | menus and games run with sound; system fonts through the registry's Fonts key |
-| **Geometry Dash 2.2** | 2D rhythm platformer: cocos2d-x with GLFW, OpenGL, FMOD, Steam API, 17 DLLs, raw input | fully playable: menus and levels with mouse and keyboard, fullscreen on a real desktop; no sound yet |
+| **Geometry Dash 2.2** | 2D rhythm platformer: cocos2d-x with GLFW, OpenGL, FMOD, Steam API, 17 DLLs, raw input | fully playable: menus and levels with mouse and keyboard, fullscreen on a real desktop, and its FMOD sound through Core Audio (WASAPI) |
 | **SuperTuxKart 1.5** | 3D racing game: SDL2, OpenGL 4.x renderer, OpenAL, curl, 21 DLLs, C++ exceptions | menus, kart selection and races play with keyboard and mouse on a real desktop |
 | **PuTTY** | SSH/Telnet client | config dialog (TreeView, combos, ListBox), SSH sessions over async Winsock |
 | `todo.exe` | MinGW Win32 GUI app | fully working: ListView, menus, dialogs, tray icon, persistence |
@@ -68,12 +70,12 @@ copy of the program with function names for the exe and DLLs, taken from their P
 
 ## Progress
 
-[![Windows APIs implemented](docs/img/badge-api-02779fdb53.svg)](docs/COVERAGE.md)
-[![sample imports](docs/img/badge-imports-02779fdb53.svg)](docs/COVERAGE.md)
-[![sample programs](docs/img/badge-programs-02779fdb53.svg)](docs/COVERAGE.md)
-[![runtime exports](docs/img/badge-apis-02779fdb53.svg)](docs/COVERAGE.md)
+[![Windows APIs implemented](docs/img/badge-api-ba595557cb.svg)](docs/COVERAGE.md)
+[![sample imports](docs/img/badge-imports-ba595557cb.svg)](docs/COVERAGE.md)
+[![sample programs](docs/img/badge-programs-ba595557cb.svg)](docs/COVERAGE.md)
+[![runtime exports](docs/img/badge-apis-ba595557cb.svg)](docs/COVERAGE.md)
 
-[![coverage map](docs/img/progress-02779fdb53.svg)](docs/COVERAGE.md)
+[![coverage map](docs/img/progress-ba595557cb.svg)](docs/COVERAGE.md)
 
 <!-- coverage-text:start -->
 **Windows APIs implemented: 1,850 / 18,319 (10.10%).** Started modules: 1,850 / 8,890 (20.81%). Sample-program imports: 1,842 / 1,843 (99.95%). Runtime exports: 2,987.
