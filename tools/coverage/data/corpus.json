@@ -34762,11 +34762,19 @@
    ],
    [
     "msvcrt",
+    "strcmp"
+   ],
+   [
+    "msvcrt",
     "strlen"
    ],
    [
     "msvcrt",
     "strncmp"
+   ],
+   [
+    "msvcrt",
+    "strncpy"
    ],
    [
     "msvcrt",

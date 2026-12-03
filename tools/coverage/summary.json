@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-03T16:45:48Z",
+ "generated": "2026-12-03T22:01:58Z",
  "inventory": {
   "source": "Microsoft.Windows.SDK.Win32Metadata",
   "version": "71.0.45-preview",
@@ -2632,8 +2632,8 @@
   },
   {
    "program": "build/schannel/schannel_probe.exe",
-   "imports": 55,
-   "covered": 55,
+   "imports": 57,
+   "covered": 57,
    "pct": 100.0
   },
   {

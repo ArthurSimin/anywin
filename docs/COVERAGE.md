@@ -436,7 +436,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/perf_crt.exe` | 50 | 50 | 100.0% |
 | `build/perf_sync.exe` | 68 | 68 | 100.0% |
 | `build/putty.exe` | 348 | 348 | 100.0% |
-| `build/schannel/schannel_probe.exe` | 55 | 55 | 100.0% |
+| `build/schannel/schannel_probe.exe` | 57 | 57 | 100.0% |
 | `build/steam_api/steam_api_probe.exe` | 50 | 50 | 100.0% |
 | `build/stk_gl_sdl.d/probe.exe` | 380 | 380 | 100.0% |
 | `build/tuxkart/build-x86_64/bin/supertuxkart.exe` | 618 | 618 | 100.0% |
