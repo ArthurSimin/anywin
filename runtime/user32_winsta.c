@@ -104,7 +104,8 @@ APIV(user32, int, wsprintfW, (WCHAR *out, const WCHAR *fmt, ...))
     __builtin_ms_va_list ap;
     __builtin_ms_va_start(ap, fmt);
     WCHAR tmp[1024];
-    int n = __aw_msvcrt___stdio_common_vswprintf(2 /* STANDARD_SNPRINTF */, tmp, 1024, fmt, NULL, (char *)ap);
+    int n = __aw_msvcrt___stdio_common_vswprintf(2 | 4 /* STANDARD_SNPRINTF | LEGACY_WIDE: %s is wide */, tmp, 1024, fmt,
+                                                 NULL, (char *)ap);
     __builtin_ms_va_end(ap);
     if (n < 0)
         n = 0;

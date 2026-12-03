@@ -4,6 +4,7 @@
 #include "aw.h"
 #include "k32.h"
 #include <errno.h>
+#include <math.h>
 #include <sys/random.h>
 #include <unistd.h>
 
@@ -526,6 +527,7 @@ API(userenv, BOOL, GetUserProfileDirectoryW, (HANDLE token, WCHAR *path, DWORD *
 #define DISP_E_OVERFLOW ((HRESULT)0x8002000Au)
 
 extern WCHAR *WINAPI __aw_oleaut32_SysAllocStringLen(const WCHAR *s, UINT n);
+extern UINT WINAPI __aw_oleaut32_SysStringLen(WCHAR *bstr);
 
 static HRESULT vct_to_ld(const uint8_t *p, unsigned vt, long double *out)
 {
@@ -564,6 +566,8 @@ static HRESULT vct_to_ld(const uint8_t *p, unsigned vt, long double *out)
 
 static HRESULT vct_store_ld(uint8_t *p, unsigned vt, long double v)
 {
+    if (vt != VT_R4 && vt != VT_R8 && vt != VT_DATE && vt != VT_BOOL)
+        v = nearbyintl(v); /* integers: round half to even, as VarI4FromR8 and the others do */
     switch (vt) {
     case VT_I1:
         if (v < -128 || v > 127) return DISP_E_OVERFLOW;
@@ -638,14 +642,42 @@ API(oleaut32, HRESULT, VariantChangeType, (void *dest, const void *src, WORD fla
         return DISP_E_BADVARTYPE;
     uint8_t *d = dest;
     const uint8_t *s = src;
-    unsigned st = *(const uint16_t *)s & 0xFFF;
-    if (st & (VT_BYREF | VT_ARRAY | VT_VECTOR))
+    unsigned full = *(const uint16_t *)s, st = full & 0xFFF;
+    if ((full & (VT_ARRAY | VT_VECTOR)) || (vt & (VT_BYREF | VT_ARRAY | VT_VECTOR)))
         return DISP_E_TYPEMISMATCH;
+    uint8_t byref[24];
+    if (full & VT_BYREF) { /* the value the reference points to, as a by-value VARIANT */
+        static const unsigned char size[24] = {[VT_I2] = 2, [VT_I4] = 4, [VT_R4] = 4, [VT_R8] = 8, [VT_CY] = 8,
+                                               [VT_DATE] = 8, [VT_BSTR] = 8, [VT_ERROR] = 4, [VT_BOOL] = 2,
+                                               [VT_I1] = 1, [VT_UI1] = 1, [VT_UI2] = 2, [VT_UI4] = 4, [VT_I8] = 8,
+                                               [VT_UI8] = 8, [VT_INT] = 4, [VT_UINT] = 4};
+        const void *ref = *(const void *const *)(s + 8);
+        if (st >= sizeof size || !size[st] || !ref)
+            return DISP_E_TYPEMISMATCH;
+        memset(byref, 0, sizeof byref);
+        *(uint16_t *)byref = (uint16_t)st;
+        memcpy(byref + 8, ref, size[st]);
+        s = byref;
+    }
     uint8_t out[24];
     memset(out, 0, sizeof out);
     HRESULT hr = S_OK;
     if ((unsigned)vt == st) {
-        memcpy(out, s, sizeof out); /* a same-type change copies the value */
+        memcpy(out, s, sizeof out); /* a same-type change copies the value; owned members below */
+        if (st == VT_BSTR && *(const WCHAR *const *)(s + 8)) {
+            const WCHAR *b = *(const WCHAR *const *)(s + 8);
+            WCHAR *copy = __aw_oleaut32_SysAllocStringLen(b, __aw_oleaut32_SysStringLen((WCHAR *)b));
+            if (!copy)
+                return E_OUTOFMEMORY;
+            *(WCHAR **)(out + 8) = copy;
+        } else if ((st == VT_UNKNOWN || st == VT_DISPATCH) && *(void *const *)(s + 8)) {
+            void *unk = *(void *const *)(s + 8);
+            ((ULONG(WINAPI *)(void *))(*(void ***)unk)[1])(unk); /* IUnknown::AddRef */
+        } else if (st != VT_EMPTY && st != VT_NULL) {
+            long double tmp;
+            if (vct_to_ld(s, st, &tmp) != S_OK) /* scalar types only beyond this point */
+                return DISP_E_TYPEMISMATCH;
+        }
     } else if (vt == VT_EMPTY) {
         ; /* dropping the value leaves an empty VARIANT */
     } else if (st == VT_EMPTY) {
@@ -672,6 +704,7 @@ API(oleaut32, HRESULT, VariantChangeType, (void *dest, const void *src, WORD fla
     if (hr != S_OK)
         return hr;
     *(uint16_t *)out = (uint16_t)vt;
+    __aw_oleaut32_VariantClear(d); /* what dest held (it may be src: the value is in `out` by now) */
     memcpy(d, out, sizeof out);
     return S_OK;
 }

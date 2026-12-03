@@ -22,7 +22,7 @@ for t in x86_64-w64-mingw32-gcc xvfb-run; do
 done
 
 x86_64-w64-mingw32-gcc -O1 -Wall -o "$exe" "$root/tests/win32_remaining_probe.c" \
-    -lhid -lwinmm -lole32 -loleaut32 -luuid -lshlwapi -lcrypt32 -lwinhttp -lws2_32 \
+    -limm32 -lhid -lwinmm -lole32 -loleaut32 -luuid -lshlwapi -lcrypt32 -lwinhttp -lws2_32 \
     || { echo "win32_remaining: mingw compile failed"; exit 1; }
 "$bin" "$exe" -o "$out" -r "$rt" >"$out.relink.log" 2>&1 \
     || { cat "$out.relink.log"; echo "win32_remaining: relink failed"; exit 1; }

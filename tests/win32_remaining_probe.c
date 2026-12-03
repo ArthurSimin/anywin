@@ -6,7 +6,11 @@
  * of IMM/HID/waveIn.  Run under Xvfb with http_proxy set (the shell script does both); exit
  * status 0 means every check passed. */
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
+#include <winternl.h>
+#include <wincrypt.h>
+#include <hidusage.h>
 #include <hidpi.h>
 #include <mmsystem.h>
 #include <objbase.h>
@@ -39,9 +43,10 @@ static void test_paths(void)
     UINT idx = GetTempFileNameW(L".", L"prb", 0, name);
     check("GetTempFileNameW creates a file", idx != 0 && GetFileAttributesW(name) != INVALID_FILE_ATTRIBUTES);
 
-    /* the same explicit index again must fail: the name is taken */
+    /* an explicit index only builds the name (documented: the caller creates the file) */
     WCHAR again[MAX_PATH];
-    check("GetTempFileNameW rejects a taken name", GetTempFileNameW(L".", L"prb", idx, again) == 0);
+    check("GetTempFileNameW with an index only builds the name",
+          GetTempFileNameW(L".", L"prb", idx, again) == idx && !wcscmp(again, name));
     DeleteFileW(name);
 
     /* ReplaceFileW: the replacement takes the place of the replaced file */
@@ -75,6 +80,9 @@ static void test_heap_and_name(void)
     SIZE_T ret = sizeof compat;
     check("HeapQueryInformation", HeapQueryInformation(GetProcessHeap(), 0, &compat, sizeof compat, &ret) &&
                                      compat == 0 && ret == sizeof compat);
+    ret = 0xdeadbeef; /* an output: its value on entry does not matter */
+    check("HeapQueryInformation ignores what *ReturnLength held",
+          HeapQueryInformation(GetProcessHeap(), 0, &compat, sizeof compat, &ret) && ret == sizeof compat);
     check("HeapQueryInformation rejects unknown classes",
           HeapQueryInformation(GetProcessHeap(), 7, &compat, sizeof compat, &ret) == FALSE);
 
@@ -91,7 +99,7 @@ static void test_topology(void)
           ok == FALSE && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len > 0);
     BYTE *buf = malloc(len ? len : 1);
     DWORD got = len;
-    ok = GetLogicalProcessorInformationEx(RelationProcessorCore, buf, &got);
+    ok = GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &got);
     check("GetLogicalProcessorInformationEx fills the list", ok && got == len);
     int entries = 0, shapes_ok = 1;
     for (DWORD off = 0; ok && off < got; entries++) {
@@ -109,7 +117,34 @@ static void test_topology(void)
           ok == FALSE && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len > 0);
     buf = malloc(len ? len : 1);
     got = len;
-    check("GetLogicalProcessorInformationEx RelationAll fits", GetLogicalProcessorInformationEx(RelationAll, buf, &got) && got <= len);
+    memset(buf, 0xAA, len); /* reserved and group fields must not keep the caller's bytes */
+    check("GetLogicalProcessorInformationEx RelationAll fits", GetLogicalProcessorInformationEx(RelationAll, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &got) && got <= len);
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int groups = 0, group_ok = 0, caches = 0, cache_ok = 1, cores_ok = 1, logical = 0;
+    for (DWORD off = 0; off < got;) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e = (void *)(buf + off);
+        if (e->Size == 0)
+            break;
+        if (e->Relationship == RelationGroup) {
+            groups++;
+            group_ok = e->Size == 80 && e->Group.ActiveGroupCount == 1 &&
+                       e->Group.GroupInfo[0].ActiveProcessorCount == si.dwNumberOfProcessors;
+        } else if (e->Relationship == RelationCache) {
+            caches++;
+            cache_ok &= e->Cache.LineSize > 0 && e->Cache.CacheSize > 0 && e->Cache.GroupMask.Group == 0;
+        } else if (e->Relationship == RelationProcessorCore) {
+            cores_ok &= e->Processor.GroupCount == 1 && e->Processor.GroupMask[0].Group == 0 &&
+                        e->Processor.GroupMask[0].Mask != 0;
+            for (KAFFINITY m = e->Processor.GroupMask[0].Mask; m; m &= m - 1)
+                logical++;
+        }
+        off += e->Size;
+    }
+    check("RelationGroup: one 80-byte group with every processor", groups == 1 && group_ok);
+    check("RelationCache: line sizes and sizes, group 0", caches > 0 && cache_ok);
+    check("RelationProcessorCore: the cores cover every logical processor", cores_ok &&
+          logical == (int)si.dwNumberOfProcessors);
     free(buf);
 }
 
@@ -137,6 +172,25 @@ static void test_threads(void)
     te.dwSize = 0;
     check("Thread32First checks the entry size", Thread32First(snap, &te) == FALSE);
     CloseHandle(snap);
+
+    /* processes and threads in one snapshot, as TH32CS_SNAPALL callers take it */
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD, 0);
+    PROCESSENTRY32W pe;
+    memset(&pe, 0, sizeof pe);
+    pe.dwSize = sizeof pe;
+    int me_proc = 0, me_thread = 0;
+    if (snap != INVALID_HANDLE_VALUE && Process32FirstW(snap, &pe))
+        do
+            me_proc |= pe.th32ProcessID == self;
+        while (Process32NextW(snap, &pe));
+    te.dwSize = sizeof te;
+    if (snap != INVALID_HANDLE_VALUE && Thread32First(snap, &te))
+        do
+            me_thread |= te.th32ThreadID == GetCurrentThreadId() && te.th32OwnerProcessID == self;
+        while (Thread32Next(snap, &te));
+    check("a process + thread snapshot lists this process and this thread", me_proc && me_thread);
+    if (snap != INVALID_HANDLE_VALUE)
+        CloseHandle(snap);
 }
 
 /* ---------------------------------------------------------------- user32 */
@@ -163,6 +217,18 @@ static void test_user32(void)
     check("GetKeyboardLayoutNameW", GetKeyboardLayoutNameW(name) && wcscmp(name, L"00000409") == 0);
     check("GetKeyNameTextW names F1", GetKeyNameTextW(0x3B << 16, name, 64) == 2 && wcscmp(name, L"F1") == 0);
     check("GetKeyNameTextW names A", GetKeyNameTextW(0x1E << 16, name, 64) == 1 && name[0] == L'A');
+    static const struct { LONG lp; const WCHAR *name; } kn[] = {
+        {0x10 << 16, L"Q"}, {0x19 << 16, L"P"}, {0x0D << 16, L"="}, {0x0E << 16, L"Backspace"},
+        {0x33 << 16, L","}, {0x34 << 16, L"."}, {0x35 << 16, L"/"}, {0x35 << 16 | 1 << 24, L"Num /"},
+        {0x1D << 16, L"Ctrl"}, {0x1D << 16 | 1 << 24, L"Right Ctrl"}, {0x1D << 16 | 1 << 24 | 1 << 25, L"Ctrl"},
+        {0x48 << 16, L"Num 8"}, {0x48 << 16 | 1 << 24, L"Up"}, {0x45 << 16 | 1 << 24, L"Num Lock"}};
+    int kn_ok = 1;
+    for (int i = 0; i < (int)(sizeof kn / sizeof kn[0]); i++)
+        if (GetKeyNameTextW(kn[i].lp, name, 64) <= 0 || wcscmp(name, kn[i].name)) {
+            printf("     key 0x%08lx: \"%ls\", want \"%ls\"\n", (unsigned long)kn[i].lp, name, kn[i].name);
+            kn_ok = 0;
+        }
+    check("GetKeyNameTextW: letter row, punctuation, extended keys, the left/right bit", kn_ok);
 
     WCHAR fmt[64];
     check("wsprintfW", wsprintfW(fmt, L"%d-%s-%x", 5, L"x", 255) == 6 && !wcscmp(fmt, L"5-x-ff"));
@@ -219,6 +285,32 @@ static void test_ole(void)
     v.vt = VT_I1;
     v.cVal = -1;
     check("VariantChangeType reports overflow", VariantChangeType(&v, &v, 0, VT_UI1) == DISP_E_OVERFLOW);
+    VARIANT r8, i4;
+    VariantInit(&r8);
+    VariantInit(&i4);
+    r8.vt = VT_R8;
+    r8.dblVal = 2.5;
+    int rounded = VariantChangeType(&i4, &r8, 0, VT_I4) == S_OK && i4.vt == VT_I4 && i4.lVal == 2;
+    r8.dblVal = 3.5;
+    rounded &= VariantChangeType(&i4, &r8, 0, VT_I4) == S_OK && i4.lVal == 4;
+    r8.dblVal = -2.7;
+    rounded &= VariantChangeType(&i4, &r8, 0, VT_I4) == S_OK && i4.lVal == -3;
+    check("VariantChangeType R8 -> I4 rounds half to even", rounded);
+    LONG target = 77;
+    VARIANT ref, out;
+    VariantInit(&ref);
+    VariantInit(&out);
+    ref.vt = VT_I4 | VT_BYREF;
+    ref.plVal = &target;
+    check("VariantChangeType dereferences VT_BYREF",
+          VariantChangeType(&out, &ref, 0, VT_BSTR) == S_OK && out.vt == VT_BSTR && !wcscmp(out.bstrVal, L"77"));
+    VARIANT same;
+    VariantInit(&same);
+    check("VariantChangeType BSTR -> BSTR copies the string",
+          VariantChangeType(&same, &out, 0, VT_BSTR) == S_OK && same.bstrVal != out.bstrVal &&
+              !wcscmp(same.bstrVal, L"77"));
+    VariantClear(&same);
+    VariantClear(&out);
 
     PROPVARIANT pv;
     memset(&pv, 0, sizeof pv);
@@ -295,7 +387,8 @@ static void test_no_device(void)
     memset(&caps, 0, sizeof caps);
     UINT rc = waveOutGetDevCapsA(WAVE_MAPPER, &caps, sizeof caps);
     check("waveOutGetDevCapsA", rc == MMSYSERR_NOERROR || rc == MMSYSERR_NODRIVER);
-    check("waveInGetDevCapsA reports no device", waveInGetDevCapsA(0, &caps, sizeof caps) == MMSYSERR_BADDEVICEID);
+    WAVEINCAPSA icaps;
+    check("waveInGetDevCapsA reports no device", waveInGetDevCapsA(0, &icaps, sizeof icaps) == MMSYSERR_BADDEVICEID);
 }
 
 /* ---------------------------------------------------------------- ws2_32/winhttp */
@@ -307,18 +400,18 @@ static void test_net(void)
         return;
     }
     SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    sockaddr_in addr;
+    struct sockaddr_in addr;
     memset(&addr, 0, sizeof addr);
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
-    int bound = srv != INVALID_SOCKET && bind(srv, (sockaddr *)&addr, sizeof addr) == 0;
+    int bound = srv != INVALID_SOCKET && bind(srv, (struct sockaddr *)&addr, sizeof addr) == 0;
     check("loopback listener bound", bound && listen(srv, 1) == 0);
     if (bound) {
         int len = sizeof addr;
-        getsockname(srv, (sockaddr *)&addr, &len);
+        getsockname(srv, (struct sockaddr *)&addr, &len);
         SOCKET cli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (cli != INVALID_SOCKET && connect(cli, (sockaddr *)&addr, sizeof addr) == 0) {
+        if (cli != INVALID_SOCKET && connect(cli, (struct sockaddr *)&addr, sizeof addr) == 0) {
             SOCKET acc = accept(srv, NULL, NULL);
             check("connection accepted", acc != INVALID_SOCKET);
             WSABUF buf;
@@ -366,6 +459,7 @@ static void test_net(void)
 
 int main(void)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);
     test_paths();
     test_heap_and_name();
     test_topology();

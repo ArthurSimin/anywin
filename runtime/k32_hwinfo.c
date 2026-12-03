@@ -295,21 +295,26 @@ API(kernel32, BOOL, GetPhysicallyInstalledSystemMemory, (uint64_t * kb))
 }
 
 /* ---- GetLogicalProcessorInformationEx --------------------------------------------------- */
-/* PROCESSOR_RELATIONSHIP / NUMA_NODE_RELATIONSHIP / GROUP_RELATIONSHIP with one GROUP_AFFINITY are
- * 48 bytes each; CACHE_RELATIONSHIP is 56.  The runtime presents a single processor group, so
- * processors beyond the 64th are not described (as in the non-Ex call above). */
+/* SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX entries: an 8-byte header {Relationship, Size}, then
+ *   PROCESSOR_RELATIONSHIP  Flags@8 EfficiencyClass@9 GroupCount@30 GROUP_AFFINITY@32        48 bytes
+ *   NUMA_NODE_RELATIONSHIP  NodeNumber@8 GroupCount@30 GROUP_AFFINITY@32                     48 bytes
+ *   CACHE_RELATIONSHIP      Level@8 Associativity@9 LineSize@10 CacheSize@12 Type@16
+ *                           GroupCount@38 GROUP_AFFINITY@40                                 56 bytes
+ *   GROUP_RELATIONSHIP      MaximumGroupCount@8 ActiveGroupCount@10, then one
+ *                           PROCESSOR_GROUP_INFO@32 {MaximumProcessorCount, ActiveProcessorCount,
+ *                           Reserved[38], ActiveProcessorMask@+40}                          80 bytes
+ * (GROUP_AFFINITY = {Mask, Group, Reserved[3]}, 16 bytes.)  Every entry is zeroed first.  One
+ * processor group is presented, so processors past the 64th are not described, as in the non-Ex
+ * call above. */
 #define REL_CORE 0
 #define REL_NUMA 1
 #define REL_CACHE 2
 #define REL_PACKAGE 3
 #define REL_GROUP 4
 #define REL_ALL 0xffff
-#define REL_CORE_HDR 24 /* relationship header (8) + fields before GroupCount */
-#define REL_NUMA_HDR 24
-#define REL_GROUP_HDR 24
 #define REL_ENTRY 48
 #define CACHE_ENTRY 56
-#define GROUP_AFFINITY_BYTES 16
+#define GROUP_ENTRY 80
 
 static uint64_t cpus_mask(void)
 {
@@ -321,61 +326,67 @@ static uint64_t cpus_mask(void)
     return n >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << n) - 1);
 }
 
-static void put_hdr(uint8_t *p, DWORD rel, DWORD size)
+static uint8_t *entry(uint8_t *p, DWORD off, DWORD rel, DWORD size)
 {
-    *(DWORD *)(p + 0) = rel;
-    *(DWORD *)(p + 4) = size;
+    uint8_t *e = p + off;
+    memset(e, 0, size);
+    *(DWORD *)(e + 0) = rel;
+    *(DWORD *)(e + 4) = size;
+    return e;
 }
 
-/* GroupCount sits just before the 8-aligned GROUP_AFFINITY array */
-static void put_group_mask(uint8_t *p, DWORD entry, DWORD group_count_off, DWORD mask_off, uint64_t mask,
-                           DWORD group_count)
+static void affinity(uint8_t *e, DWORD count_off, uint64_t mask)
 {
-    *(WORD *)(p + entry + group_count_off) = (WORD)group_count;
-    *(uint64_t *)(p + entry + mask_off) = mask;
+    *(WORD *)(e + count_off) = 1;            /* GroupCount */
+    *(uint64_t *)(e + count_off + 2) = mask; /* GROUP_AFFINITY.Mask; Group 0 */
 }
 
-/* one entry per online logical processor: this runtime does not report SMT siblings, so each
- * "core" is one logical processor, exactly what Windows reports on a machine without SMT */
+/* the logical processors of cpu's physical core (its SMT siblings) */
+static uint64_t core_mask(int cpu)
+{
+    char path[96], list[256];
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+    uint64_t m = read_text(path, list, sizeof list) == 0 ? parse_cpulist(list) : 0;
+    return m ? m : 1ull << cpu;
+}
+
+/* one entry per physical core, LTP_PC_SMT when it runs more than one logical processor */
 static DWORD emit_cores(uint8_t *p, DWORD off)
 {
-    uint64_t all = cpus_mask();
+    uint64_t all = cpus_mask(), done = 0;
     for (int cpu = 0; cpu < 64; cpu++) {
-        if (!(all & (1ull << cpu)))
+        if (!(all & (1ull << cpu)) || (done & (1ull << cpu)))
             continue;
+        uint64_t m = core_mask(cpu) & all;
+        done |= m;
         if (p) {
-            put_hdr(p + off, REL_CORE, REL_ENTRY);
-            p[off + 8] = 0;  /* Flags: no SMT relationship claimed */
-            p[off + 9] = 0;  /* EfficiencyClass */
-            memset(p + off + 10, 0, 14); /* Reserved[20] */
-            put_group_mask(p, off, REL_CORE_HDR + 6, REL_CORE_HDR + 8, 1ull << cpu, 1);
+            uint8_t *e = entry(p, off, REL_CORE, REL_ENTRY);
+            e[8] = __builtin_popcountll(m) > 1; /* Flags: LTP_PC_SMT */
+            affinity(e, 30, m);
         }
         off += REL_ENTRY;
     }
     return off;
 }
 
-static DWORD emit_one_covering_all(uint8_t *p, DWORD off, DWORD rel)
+static DWORD emit_numa_or_package(uint8_t *p, DWORD off, DWORD rel)
+{
+    if (p)
+        affinity(entry(p, off, rel, REL_ENTRY), 30, cpus_mask()); /* node 0 / one package: every CPU */
+    return off + REL_ENTRY;
+}
+
+static DWORD emit_group(uint8_t *p, DWORD off)
 {
     if (p) {
-        put_hdr(p + off, rel, REL_ENTRY);
-        if (rel == REL_NUMA) {
-            *(DWORD *)(p + off + 8) = 0; /* NodeNumber */
-            memset(p + off + 12, 0, 18);
-            put_group_mask(p, off, 8 + 22, 8 + 24, cpus_mask(), 1);
-        } else if (rel == REL_GROUP) {
-            *(WORD *)(p + off + 8) = 1;  /* MaximumGroupCount */
-            *(WORD *)(p + off + 10) = 1; /* ActiveGroupCount */
-            memset(p + off + 12, 0, 20);
-            put_group_mask(p, off, 8 + 22, 8 + 24, cpus_mask(), 1);
-        } else { /* REL_PACKAGE */
-            p[off + 8] = 0;
-            p[off + 9] = 0;
-            memset(p + off + 10, 0, 14);
-            put_group_mask(p, off, 8 + 22, 8 + 24, cpus_mask(), 1);
-        }
+        uint8_t *e = entry(p, off, REL_GROUP, GROUP_ENTRY);
+        uint64_t m = cpus_mask();
+        *(WORD *)(e + 8) = 1;                                 /* MaximumGroupCount */
+        *(WORD *)(e + 10) = 1;                                /* ActiveGroupCount */
+        e[32] = e[33] = (uint8_t)__builtin_popcountll(m);    /* Maximum / ActiveProcessorCount */
+        *(uint64_t *)(e + 72) = m;                            /* ActiveProcessorMask */
     }
-    return off + REL_ENTRY;
+    return off + GROUP_ENTRY;
 }
 
 static int read_num(const char *path, long *v)
@@ -387,40 +398,50 @@ static int read_num(const char *path, long *v)
     return 1;
 }
 
-/* The caches of cpu0, straight out of /sys (level, type, size and the CPUs sharing it). */
+/* The caches, from /sys: each distinct (level, type, sharing set) once, walking every CPU's caches. */
 static DWORD emit_caches(uint8_t *p, DWORD off)
 {
-    for (int idx = 0; idx < 8; idx++) {
-        char path[96], type[32] = {0};
-        long level = 0;
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu0/cache/index%d/level", idx);
-        if (!read_num(path, &level))
+    struct { long level; int type; uint64_t mask; } seen[256];
+    int nseen = 0;
+    uint64_t all = cpus_mask();
+    for (int cpu = 0; cpu < 64; cpu++) {
+        if (!(all & (1ull << cpu)))
             continue;
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu0/cache/index%d/type", idx);
-        if (read_text(path, type, sizeof type) != 0)
-            continue;
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu0/cache/index%d/size", idx);
-        char sz[32] = {0};
-        if (read_text(path, sz, sizeof sz) != 0)
-            continue;
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu0/cache/index%d/shared_cpu_list", idx);
-        char shared[256] = {0};
-        if (read_text(path, shared, sizeof shared) != 0)
-            continue;
-        int cache_type = !strcmp(type, "Data") ? 2 : !strcmp(type, "Instruction") ? 1 : 0;
-        uint64_t mask = parse_cpulist(shared);
-        if (p) {
-            uint8_t *e = p + off;
-            put_hdr(e, REL_CACHE, CACHE_ENTRY);
-            e[8] = (uint8_t)level;                    /* Level */
-            e[9] = 0;                                 /* Associativity */
-            *(WORD *)(e + 10) = 0;                    /* LineSize */
-            *(DWORD *)(e + 12) = parse_size(sz);      /* CacheSize */
-            *(DWORD *)(e + 16) = (DWORD)cache_type;   /* Type */
-            memset(e + 20, 0, 18);                    /* Reserved[18] */
-            put_group_mask(e, 0, 8 + 30, 8 + 32, mask ? mask : 1ull, 1);
+        for (int idx = 0; idx < 8; idx++) {
+            char path[112], type[32] = {0}, sz[32] = {0}, shared[256] = {0};
+            long level = 0, line = 0, ways = 0;
+#define CACHE_FILE(name) (snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/" name, cpu, idx), path)
+            if (!read_num(CACHE_FILE("level"), &level) || read_text(CACHE_FILE("type"), type, sizeof type) ||
+                read_text(CACHE_FILE("size"), sz, sizeof sz) ||
+                read_text(CACHE_FILE("shared_cpu_list"), shared, sizeof shared))
+                continue;
+            read_num(CACHE_FILE("coherency_line_size"), &line);
+            read_num(CACHE_FILE("ways_of_associativity"), &ways);
+#undef CACHE_FILE
+            int ctype = !strcmp(type, "Data") ? 2 : !strcmp(type, "Instruction") ? 1 : 0; /* CacheData / Instruction / Unified */
+            uint64_t mask = parse_cpulist(shared) & all;
+            if (!mask)
+                mask = 1ull << cpu;
+            int dup = 0;
+            for (int k = 0; k < nseen && !dup; k++)
+                dup = seen[k].level == level && seen[k].type == ctype && seen[k].mask == mask;
+            if (dup || nseen == (int)(sizeof seen / sizeof *seen))
+                continue;
+            seen[nseen].level = level;
+            seen[nseen].type = ctype;
+            seen[nseen].mask = mask;
+            nseen++;
+            if (p) {
+                uint8_t *e = entry(p, off, REL_CACHE, CACHE_ENTRY);
+                e[8] = (uint8_t)level;
+                e[9] = ways > 0 && ways < 255 ? (uint8_t)ways : 0xFF; /* 0xFF: fully associative */
+                *(WORD *)(e + 10) = (WORD)(line > 0 ? line : 64);
+                *(DWORD *)(e + 12) = parse_size(sz);
+                *(DWORD *)(e + 16) = (DWORD)ctype;
+                affinity(e, 38, mask);
+            }
+            off += CACHE_ENTRY;
         }
-        off += CACHE_ENTRY;
     }
     return off;
 }
@@ -430,14 +451,14 @@ static DWORD emit_relations(DWORD rel, uint8_t *p, DWORD off)
 {
     if (rel == REL_ALL || rel == REL_CORE)
         off = emit_cores(p, off);
+    if (rel == REL_ALL || rel == REL_NUMA)
+        off = emit_numa_or_package(p, off, REL_NUMA);
     if (rel == REL_ALL || rel == REL_CACHE)
         off = emit_caches(p, off);
-    if (rel == REL_ALL || rel == REL_NUMA)
-        off = emit_one_covering_all(p, off, REL_NUMA);
     if (rel == REL_ALL || rel == REL_PACKAGE)
-        off = emit_one_covering_all(p, off, REL_PACKAGE);
+        off = emit_numa_or_package(p, off, REL_PACKAGE);
     if (rel == REL_ALL || rel == REL_GROUP)
-        off = emit_one_covering_all(p, off, REL_GROUP);
+        off = emit_group(p, off);
     return off;
 }
 

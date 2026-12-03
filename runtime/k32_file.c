@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 
 #define ERR_FILE_NOT_FOUND 2
 #define ERR_ACCESS_DENIED 5
@@ -397,69 +398,6 @@ API(kernel32, UINT, GetWindowsDirectoryW, (WCHAR *buf, UINT len))
     return need - 1;
 }
 
-/* GetTempFileNameW: "tmp" + a 4-digit hex number + ".tmp" in the given directory (or the
- * temporary directory).  The file is created, and an explicit `unique` value that is taken fails
- * as on Windows. */
-API(kernel32, UINT, GetTempFileNameW, (const WCHAR *path, const WCHAR *prefix, UINT unique, WCHAR *out))
-{
-    WCHAR dir[MAX_PATH];
-    if (!out || !prefix) {
-        aw_set_last_error(ERR_INVALID_PARAMETER);
-        return 0;
-    }
-    if (path && *path) {
-        if (aw_wcslen(path) >= MAX_PATH - 14) {
-            aw_set_last_error(123 /* ERROR_INVALID_NAME */);
-            return 0;
-        }
-        memcpy(dir, path, (aw_wcslen(path) + 1) * sizeof(WCHAR));
-    } else if (!__aw_kernel32_GetTempPathW(MAX_PATH, dir)) {
-        return 0;
-    }
-    size_t dl = aw_wcslen(dir);
-    int need_sep = dl && dir[dl - 1] != '\\' && dir[dl - 1] != '/';
-    char pfx[4] = {'t', 'm', 'p', 0};
-    for (int i = 0; i < 3 && prefix[i]; i++)
-        pfx[i] = (char)(prefix[i] < 128 ? prefix[i] : 'x');
-    for (UINT attempt = 0; attempt < 0x10000; attempt++) {
-        UINT n = unique ? unique : (UINT)((aw_tick_ms() + attempt) & 0xFFFF);
-        WCHAR cand[MAX_PATH];
-        int pos = 0;
-        for (size_t i = 0; i < dl && pos < MAX_PATH - 1; i++)
-            cand[pos++] = dir[i];
-        if (need_sep)
-            cand[pos++] = '\\';
-        for (int i = 0; i < 3 && pos < MAX_PATH - 1; i++)
-            cand[pos++] = (WCHAR)(unsigned char)pfx[i];
-        for (int i = 12; i >= 0 && pos < MAX_PATH - 1; i -= 4)
-            cand[pos++] = (WCHAR)((n >> i) & 0xF) < 10 ? (WCHAR)('0' + ((n >> i) & 0xF))
-                                                       : (WCHAR)('A' + ((n >> i) & 0xF) - 10);
-        cand[pos++] = '.';
-        cand[pos++] = 't';
-        cand[pos++] = 'm';
-        cand[pos++] = 'p';
-        cand[pos] = 0;
-        char *upath = aw_unix_pathW(cand);
-        if (!upath)
-            continue;
-        int fd = open(upath, O_CREAT | O_EXCL | O_WRONLY, 0600);
-        free(upath);
-        if (fd >= 0) {
-            close(fd);
-            memcpy(out, cand, (size_t)(pos + 1) * sizeof(WCHAR));
-            return n;
-        }
-        if (errno != EEXIST) {
-            aw_set_last_error(aw_errno_to_win(errno));
-            return 0;
-        }
-        if (unique)
-            break; /* an explicitly requested name must fail when it is taken */
-    }
-    aw_set_last_error(183 /* ERROR_ALREADY_EXISTS */);
-    return 0;
-}
-
 /* ReplaceFileW: the replacement takes the place of the replaced file; with a backup name the old
  * file is renamed to it first, and if the replacement cannot be moved the original is restored. */
 API(kernel32, BOOL, ReplaceFileW,
@@ -497,4 +435,83 @@ out:
     free(to);
     free(bak);
     return ok;
+}
+
+/* GetTempFileName: path\<up to 3 prefix chars><hex>.tmp.  unique == 0: a free number is chosen and the
+ * file is created (empty); otherwise only the name is built.  Returns the number used, 0 on failure. */
+HANDLE WINAPI __aw_kernel32_CreateFileW(const WCHAR *name, DWORD access, DWORD share, void *sa, DWORD disp,
+                                        DWORD flags, HANDLE tmpl);
+BOOL WINAPI __aw_kernel32_CloseHandle(HANDLE h);
+DWORD WINAPI __aw_kernel32_GetLastError(void);
+
+API(kernel32, UINT, GetTempFileNameW, (const WCHAR *path, const WCHAR *prefix, UINT unique, WCHAR *out))
+{
+    if (!path || !out) {
+        aw_set_last_error(87);
+        return 0;
+    }
+    size_t pl = 0;
+    while (path[pl])
+        pl++;
+    if (pl + 1 + 3 + 4 + 4 + 1 > MAX_PATH) {
+        aw_set_last_error(206); /* ERROR_FILENAME_EXCED_RANGE */
+        return 0;
+    }
+    WCHAR base[MAX_PATH];
+    memcpy(base, path, pl * sizeof(WCHAR));
+    if (pl && base[pl - 1] != '\\' && base[pl - 1] != '/')
+        base[pl++] = '\\';
+    for (int i = 0; prefix && i < 3 && prefix[i]; i++)
+        base[pl++] = prefix[i];
+    UINT start = unique ? unique & 0xffff : ((UINT)getpid() ^ (UINT)time(NULL)) & 0xffff;
+    if (!start)
+        start = 1;
+    UINT num = start;
+    for (;;) {
+        size_t k = pl;
+        char hex[8];
+        int hn = snprintf(hex, sizeof hex, "%X", num);
+        for (int i = 0; i < hn; i++)
+            base[k++] = (WCHAR)hex[i];
+        static const char ext[] = ".tmp";
+        for (int i = 0; i < 4; i++)
+            base[k++] = (WCHAR)ext[i];
+        base[k] = 0;
+        if (unique) {
+            memcpy(out, base, (k + 1) * sizeof(WCHAR));
+            return unique;
+        }
+        HANDLE h = __aw_kernel32_CreateFileW(base, 0x40000000 /* GENERIC_WRITE */, 0, NULL, 1 /* CREATE_NEW */,
+                                             0x80, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            __aw_kernel32_CloseHandle(h);
+            memcpy(out, base, (k + 1) * sizeof(WCHAR));
+            return num;
+        }
+        DWORD e = __aw_kernel32_GetLastError();
+        if (e != 80 && e != 183) /* ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS */
+            return 0;
+        num = (num + 1) & 0xffff;
+        if (!num)
+            num = 1;
+        if (num == start) {
+            aw_set_last_error(80);
+            return 0;
+        }
+    }
+}
+
+API(kernel32, UINT, GetTempFileNameA, (const char *path, const char *prefix, UINT unique, char *out))
+{
+    if (!path || !out) {
+        aw_set_last_error(87);
+        return 0;
+    }
+    WCHAR *wp = aw_u2w(path, -1), *wx = prefix ? aw_u2w(prefix, -1) : NULL, wout[MAX_PATH];
+    UINT r = wp ? __aw_kernel32_GetTempFileNameW(wp, wx, unique, wout) : 0;
+    if (r)
+        aw_w2u_buf(wout, -1, out, MAX_PATH);
+    free(wp);
+    free(wx);
+    return r;
 }

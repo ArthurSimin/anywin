@@ -149,7 +149,7 @@ static LONG delete_tree(HKEY root, const WCHAR *path, int depth)
     if (depth > 32)
         return ERR_ACCESS_DENIED;
     HKEY key = NULL;
-    LONG rc = __aw_advapi32_RegOpenKeyExW(root, path, 0, 0x20006 /* READ | WRITE */, &key);
+    LONG rc = __aw_advapi32_RegOpenKeyExW(root, path, 0, 0x2001F /* KEY_READ | KEY_WRITE */, &key);
     if (rc != ERR_SUCCESS)
         return rc;
     for (;;) {
@@ -189,7 +189,7 @@ API(shlwapi, LONG, SHDeleteKeyW, (HKEY root, const WCHAR *sub))
         return ERR_INVALID_PARAMETER;
     }
     HKEY key = NULL;
-    LONG rc = __aw_advapi32_RegOpenKeyExW(root, sub, 0, 0x20006, &key);
+    LONG rc = __aw_advapi32_RegOpenKeyExW(root, sub, 0, 0x2001F, &key);
     if (rc != ERR_SUCCESS)
         return rc;
     __aw_advapi32_RegCloseKey(key);

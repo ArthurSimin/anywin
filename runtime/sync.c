@@ -172,8 +172,9 @@ API(kernel32, BOOL, CloseHandle, (HANDLE h))
             aw_timer_close(o);
         if (o->type == H_IOCP)
             aw_iocp_close(o);
-        if (o->type == H_SNAP) { /* toolhelp process snapshot */
-            free(*aw_obj_ext(o));
+        if (o->type == H_SNAP) { /* toolhelp snapshot */
+            extern void aw_snapshot_free(void *s);
+            aw_snapshot_free(*aw_obj_ext(o));
             *aw_obj_ext(o) = NULL;
         }
         if (o->type == H_THREAD && o->finished)

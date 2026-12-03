@@ -374,7 +374,7 @@ int aw_vmem_protect(uintptr_t addr, size_t size, DWORD prot, DWORD *old)
 API(kernel32, BOOL, HeapQueryInformation, (HANDLE heap, int cls, void *info, SIZE_T len, SIZE_T *ret))
 {
     (void)heap;
-    if (!info || len < sizeof(ULONG) || (ret && *ret < sizeof(ULONG))) {
+    if (!info || len < sizeof(ULONG)) {
         aw_set_last_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }

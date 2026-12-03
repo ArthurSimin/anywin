@@ -907,8 +907,11 @@ API(user32, BOOL, AllowSetForegroundWindow, (DWORD pid))
     return TRUE; /* this process may always take the foreground here */
 }
 
-/* Blocks until the left button is released or the pointer leaves the drag rectangle, exactly as
- * DragDetect does; TRUE means the gesture became a drag. */
+/* DragDetect: a modal loop over the mouse messages (which also keeps the input state current) until
+ * the pointer leaves the SM_CXDRAG x SM_CYDRAG rectangle around pt (screen coordinates): TRUE, a drag;
+ * or the left button is released or Esc pressed: FALSE. */
+extern BOOL WINAPI __aw_user32_PeekMessageW(MSG *m, HWND h, UINT lo, UINT hi, UINT rm);
+
 API(user32, BOOL, DragDetect, (HWND hwnd, POINT pt))
 {
     (void)hwnd;
@@ -921,14 +924,23 @@ API(user32, BOOL, DragDetect, (HWND hwnd, POINT pt))
     if (cy <= 0)
         cy = 4;
     for (;;) {
+        MSG m;
+        while (__aw_user32_PeekMessageW(&m, NULL, 0x200 /* WM_MOUSEFIRST */, 0x20E /* WM_MOUSELAST */, 1 /* PM_REMOVE */))
+            if (m.message == 0x202 /* WM_LBUTTONUP */)
+                return FALSE;
+        if (__aw_user32_PeekMessageW(&m, NULL, 0x100 /* WM_KEYDOWN */, 0x100, 0 /* PM_NOREMOVE */) &&
+            m.wParam == 0x1B /* VK_ESCAPE */) {
+            __aw_user32_PeekMessageW(&m, NULL, 0x100, 0x100, 1);
+            return FALSE;
+        }
+        if (!(aw_key_live[VK_LBUTTON] & 0x80))
+            return FALSE;
         POINT now;
         if (!__aw_user32_GetCursorPos(&now))
             return FALSE;
         if (now.x < pt.x - cx || now.x > pt.x + cx || now.y < pt.y - cy || now.y > pt.y + cy)
             return TRUE;
-        if (!(aw_key_live[VK_LBUTTON] & 0x80))
-            return FALSE;
-        __aw_kernel32_Sleep(10);
+        __aw_kernel32_Sleep(5);
     }
 }
 
@@ -944,45 +956,35 @@ API(user32, BOOL, GetKeyboardLayoutNameW, (WCHAR *name))
     return TRUE;
 }
 
-/* PC set-1 scancodes with the virtual keys they produce.  `ext` marks the E0-prefixed keys that
- * share a scancode with an unextended one (Enter / Num Enter, Shift, Control, Alt, ...). */
+/* Key names of the en-US layout by PC set-1 scancode (bits 16-23 of the key message's lParam);
+ * `ext` is the E0 prefix (bit 24): the same scancode names another key with it. */
 typedef struct {
-    BYTE sc, ext, vk;
+    BYTE sc, ext;
     const char *name;
 } keyname;
 
 static const keyname key_names[] = {
-    {0x01, 0, 0x1B, "Esc"}, {0x0E, 0, 0x09, "Tab"}, {0x0F, 0, 0x51, "Q"}, {0x10, 0, 0x57, "W"},
-    {0x11, 0, 0x45, "E"}, {0x12, 0, 0x52, "R"}, {0x13, 0, 0x54, "T"}, {0x14, 0, 0x59, "Y"},
-    {0x15, 0, 0x55, "U"}, {0x16, 0, 0x49, "I"}, {0x17, 0, 0x4F, "O"}, {0x18, 0, 0x50, "P"},
-    {0x1E, 0, 0x41, "A"}, {0x1F, 0, 0x53, "S"}, {0x20, 0, 0x44, "D"}, {0x21, 0, 0x46, "F"},
-    {0x22, 0, 0x47, "G"}, {0x23, 0, 0x48, "H"}, {0x24, 0, 0x4A, "J"}, {0x25, 0, 0x4B, "K"},
-    {0x26, 0, 0x4C, "L"}, {0x2C, 0, 0x5A, "Z"}, {0x2D, 0, 0x58, "X"}, {0x2E, 0, 0x43, "C"},
-    {0x2F, 0, 0x56, "V"}, {0x30, 0, 0x42, "B"}, {0x31, 0, 0x4E, "N"}, {0x32, 0, 0x4D, "M"},
-    {0x02, 0, 0x31, "1"}, {0x03, 0, 0x32, "2"}, {0x04, 0, 0x33, "3"}, {0x05, 0, 0x34, "4"},
-    {0x06, 0, 0x35, "5"}, {0x07, 0, 0x36, "6"}, {0x08, 0, 0x37, "7"}, {0x09, 0, 0x38, "8"},
-    {0x0A, 0, 0x39, "9"}, {0x0B, 0, 0x30, "0"},
-    {0x0C, 0, 0xBD, "-"}, {0x0D, 0, 0x08, "Backspace"}, {0x1A, 0, 0xDB, "["}, {0x1B, 0, 0xDD, "]"},
-    {0x1C, 0, 0x0D, "Enter"}, {0x1C, 1, 0x0D, "Num Enter"}, {0x1D, 0, 0x11, "Left Ctrl"},
-    {0x1D, 1, 0x11, "Right Ctrl"}, {0x27, 0, 0xBA, ";"}, {0x28, 0, 0xDE, "'"}, {0x29, 0, 0xC0, "`"},
-    {0x2A, 0, 0x10, "Left Shift"}, {0x36, 0, 0x10, "Right Shift"}, {0x2B, 0, 0xDC, "\\"},
-    {0x33, 0, 0xBE, "."}, {0x34, 0, 0xBF, "/"}, {0x35, 0, 0x6F, "Num /"},
-    {0x37, 0, 0x6A, "Num *"}, {0x38, 0, 0x12, "Left Alt"}, {0x38, 1, 0x12, "Right Alt"},
-    {0x39, 0, 0x20, "Space"}, {0x3A, 0, 0x14, "Caps Lock"}, {0x3B, 0, 0x70, "F1"},
-    {0x3C, 0, 0x71, "F2"}, {0x3D, 0, 0x72, "F3"}, {0x3E, 0, 0x73, "F4"}, {0x3F, 0, 0x74, "F5"},
-    {0x40, 0, 0x75, "F6"}, {0x41, 0, 0x76, "F7"}, {0x42, 0, 0x77, "F8"}, {0x43, 0, 0x78, "F9"},
-    {0x44, 0, 0x79, "F10"}, {0x57, 0, 0x7A, "F11"}, {0x58, 0, 0x7B, "F12"},
-    {0x45, 0, 0x90, "Num Lock"}, {0x46, 0, 0x91, "Scroll Lock"},
-    {0x47, 0, 0x61, "Num 7"}, {0x48, 0, 0x62, "Num 8"}, {0x49, 0, 0x63, "Num 9"},
-    {0x4A, 0, 0x6D, "Num -"}, {0x4B, 0, 0x64, "Num 4"}, {0x4C, 0, 0x65, "Num 5"},
-    {0x4D, 0, 0x66, "Num 6"}, {0x4E, 0, 0x6B, "Num +"}, {0x4F, 0, 0x61, "Num 1"},
-    {0x50, 0, 0x62, "Num 2"}, {0x51, 0, 0x63, "Num 3"}, {0x52, 0, 0x60, "Num 0"},
-    {0x53, 0, 0x6E, "Num ."}, {0x56, 0, 0xE2, "OEM 102"},
-    {0x47, 1, 0x24, "Home"}, {0x48, 1, 0x26, "Up"}, {0x49, 1, 0x21, "Page Up"},
-    {0x4B, 1, 0x25, "Left"}, {0x4D, 1, 0x27, "Right"}, {0x4F, 1, 0x23, "End"},
-    {0x50, 1, 0x28, "Down"}, {0x51, 1, 0x22, "Page Down"}, {0x52, 1, 0x2D, "Insert"},
-    {0x53, 1, 0x2E, "Delete"}, {0x5B, 1, 0x5B, "Left Windows"}, {0x5C, 1, 0x5C, "Right Windows"},
-    {0x5D, 1, 0x5D, "Applications"},
+    {0x01, 0, "Esc"}, {0x02, 0, "1"}, {0x03, 0, "2"}, {0x04, 0, "3"}, {0x05, 0, "4"}, {0x06, 0, "5"},
+    {0x07, 0, "6"}, {0x08, 0, "7"}, {0x09, 0, "8"}, {0x0A, 0, "9"}, {0x0B, 0, "0"}, {0x0C, 0, "-"},
+    {0x0D, 0, "="}, {0x0E, 0, "Backspace"}, {0x0F, 0, "Tab"}, {0x10, 0, "Q"}, {0x11, 0, "W"}, {0x12, 0, "E"},
+    {0x13, 0, "R"}, {0x14, 0, "T"}, {0x15, 0, "Y"}, {0x16, 0, "U"}, {0x17, 0, "I"}, {0x18, 0, "O"},
+    {0x19, 0, "P"}, {0x1A, 0, "["}, {0x1B, 0, "]"}, {0x1C, 0, "Enter"}, {0x1C, 1, "Num Enter"},
+    {0x1D, 0, "Ctrl"}, {0x1D, 1, "Right Ctrl"}, {0x1E, 0, "A"}, {0x1F, 0, "S"}, {0x20, 0, "D"},
+    {0x21, 0, "F"}, {0x22, 0, "G"}, {0x23, 0, "H"}, {0x24, 0, "J"}, {0x25, 0, "K"}, {0x26, 0, "L"},
+    {0x27, 0, ";"}, {0x28, 0, "'"}, {0x29, 0, "`"}, {0x2A, 0, "Shift"}, {0x2B, 0, "\\"}, {0x2C, 0, "Z"},
+    {0x2D, 0, "X"}, {0x2E, 0, "C"}, {0x2F, 0, "V"}, {0x30, 0, "B"}, {0x31, 0, "N"}, {0x32, 0, "M"},
+    {0x33, 0, ","}, {0x34, 0, "."}, {0x35, 0, "/"}, {0x35, 1, "Num /"}, {0x36, 0, "Right Shift"},
+    {0x37, 0, "Num *"}, {0x37, 1, "Prnt Scrn"}, {0x38, 0, "Alt"}, {0x38, 1, "Right Alt"}, {0x39, 0, "Space"},
+    {0x3A, 0, "Caps Lock"}, {0x3B, 0, "F1"}, {0x3C, 0, "F2"}, {0x3D, 0, "F3"}, {0x3E, 0, "F4"},
+    {0x3F, 0, "F5"}, {0x40, 0, "F6"}, {0x41, 0, "F7"}, {0x42, 0, "F8"}, {0x43, 0, "F9"}, {0x44, 0, "F10"},
+    {0x45, 0, "Pause"}, {0x45, 1, "Num Lock"}, {0x46, 0, "Scroll Lock"}, {0x46, 1, "Break"},
+    {0x47, 0, "Num 7"}, {0x47, 1, "Home"}, {0x48, 0, "Num 8"}, {0x48, 1, "Up"}, {0x49, 0, "Num 9"},
+    {0x49, 1, "Page Up"}, {0x4A, 0, "Num -"}, {0x4B, 0, "Num 4"}, {0x4B, 1, "Left"}, {0x4C, 0, "Num 5"},
+    {0x4D, 0, "Num 6"}, {0x4D, 1, "Right"}, {0x4E, 0, "Num +"}, {0x4F, 0, "Num 1"}, {0x4F, 1, "End"},
+    {0x50, 0, "Num 2"}, {0x50, 1, "Down"}, {0x51, 0, "Num 3"}, {0x51, 1, "Page Down"}, {0x52, 0, "Num 0"},
+    {0x52, 1, "Insert"}, {0x53, 0, "Num Del"}, {0x53, 1, "Delete"}, {0x54, 0, "Sys Req"}, {0x56, 0, "\\"},
+    {0x57, 0, "F11"}, {0x58, 0, "F12"}, {0x5B, 1, "Left Windows"}, {0x5C, 1, "Right Windows"},
+    {0x5D, 1, "Application"},
 };
 
 API(user32, int, GetKeyNameTextW, (LONG lParam, WCHAR *buf, int cch))
@@ -1005,12 +1007,9 @@ API(user32, int, GetKeyNameTextW, (LONG lParam, WCHAR *buf, int cch))
         return 0;
     }
     const char *name = k->name;
-    if (lParam & (1 << 25)) { /* the "don't distinguish left from right" bit */
-        if (!strncmp(name, "Left ", 5))
-            name += 5;
-        else if (!strncmp(name, "Right ", 6))
-            name += 6;
-    }
+    if ((lParam & (1 << 25)) && !strncmp(name, "Right ", 6) && /* "don't care" bit: Ctrl, Shift, Alt */
+        (!strcmp(name + 6, "Ctrl") || !strcmp(name + 6, "Shift") || !strcmp(name + 6, "Alt")))
+        name += 6;
     int n = 0;
     for (; name[n] && n + 1 < cch; n++)
         buf[n] = (WCHAR)(unsigned char)name[n];
