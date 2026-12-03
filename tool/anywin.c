@@ -54,6 +54,7 @@ static int verbose;
 static int link_dynamic = -1;
 static int needs_dynamic;
 static const char *needs_dynamic_why;
+static int opt_steam;
 
 static void die(const char *fmt, ...)
 {
@@ -675,6 +676,14 @@ static int want_dll(int from, const char *dll, int why)
             needs_dynamic = 1;
             needs_dynamic_why = strdup(dll);
         }
+    /* Steam is opt-in: steamclient.so exists only as a host shared library, so reaching the
+     * running client needs a dynamic ELF, but an import of steam_api64 must not force that by
+     * itself. Without --steam the bridge reports that Steam is unavailable and the rest of the
+     * program keeps working in a static ELF. */
+    if (opt_steam && (!strcmp(ns, "steam_api64") || !strcmp(ns, "steam_api")) && !needs_dynamic) {
+        needs_dynamic = 1;
+        needs_dynamic_why = strdup("--steam");
+    }
     char *path;
     int i = lookup_dep(from, dll, &path);
     if (i >= 0)
@@ -1418,6 +1427,8 @@ static void usage(void)
             "  --dynamic       always link a dynamic ELF (libc.so); by default only programs that use\n"
             "                  a DLL backed by a system library (opengl32 -> libGL, vulkan-1 -> libvulkan)\n"
             "                  are linked dynamically\n"
+            "  --steam         link dynamically to use the running Steam client (steamclient.so); an\n"
+            "                  import of steam_api64 alone stays static and Steam reports unavailable\n"
             "  -v              verbose\n");
     exit(2);
 }
@@ -1443,6 +1454,8 @@ int main(int argc, char **argv)
             link_dynamic = 0;
         else if (!strcmp(argv[i], "--dynamic"))
             link_dynamic = 1;
+        else if (!strcmp(argv[i], "--steam"))
+            opt_steam = 1;
         else if (!strcmp(argv[i], "--bundle-all"))
             opt_bundle_all = 1;
         else if (!strcmp(argv[i], "--count-calls"))
@@ -1713,6 +1726,9 @@ int main(int argc, char **argv)
     char *extra = getenv("ANYWIN_LDFLAGS") ? strdup(getenv("ANYWIN_LDFLAGS")) : NULL;
     for (char *t = extra ? strtok(extra, " ") : NULL; t && n < 40 + nsectopts; t = strtok(NULL, " "))
         ld[n++] = t;
+    /* The runtime only reaches the Steam client when the relink opted in; see steam_api.c. */
+    if (opt_steam)
+        ld[n++] = "-Wl,--defsym=__anywin_steam=1";
     ld[n] = NULL;
     if (run(ld))
         die("linking failed (work dir %s)", wd);

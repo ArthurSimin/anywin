@@ -101,7 +101,7 @@ Rules: only general Win32 mechanisms, never application-specific behavior
 | Program | What it is | State |
 |---|---|---|
 | **Fogo Cruzado** (Nuitka) | 2D RTS: Python 3.12 compiled with Nuitka, pygame 2.6 (SDL2, SDL_mixer, SDL_ttf), numpy 2 with OpenBLAS, 84 modules incl. 63 `.pyd` (`--bundle-all`) | menus and games run with sound; system fonts through the registry's Fonts key |
-| **Geometry Dash 2.2** | 2D rhythm platformer: cocos2d-x with GLFW, OpenGL, FMOD, Steam API, 17 DLLs, raw input | fully playable: menus and levels with mouse and keyboard, fullscreen on a real desktop, and its FMOD sound through Core Audio (WASAPI) |
+| **Geometry Dash 2.2** | 2D rhythm platformer: cocos2d-x with GLFW, OpenGL, FMOD, Steam API, 17 DLLs, raw input | fully playable: menus and levels with mouse and keyboard, fullscreen on a real desktop, its FMOD sound through Core Audio (WASAPI), online levels and the daily/weekly screens over HTTPS, and real Steam authentication through the running client when relinked with `--steam` |
 | **Far Cry 5** | 3D open-world shooter: Dunia engine (MSVC x64), Direct3D 11 through bundled **DXVK 2.4.1**, Wwise audio, DirectInput 8, Easy Anti-Cheat DLL bundled, ~2,000 imports | fully playable: menus, cutscenes and gameplay with voices and sound effects through Core Audio (WASAPI), keyboard and mouse look; fullscreen on a real desktop (reverse-PRIME NVIDIA + Intel) |
 | **SuperTuxKart 1.5** | 3D racing game: SDL2, OpenGL 4.x renderer, OpenAL, curl, 21 DLLs, C++ exceptions | menus, kart selection and races play with keyboard and mouse on a real desktop |
 | **PuTTY** | SSH/Telnet client | config dialog (TreeView, combos, ListBox), SSH sessions over async Winsock |
@@ -109,6 +109,14 @@ Rules: only general Win32 mechanisms, never application-specific behavior
 | `StartupSentinel.exe` | Rust GUI app | runs: registry, services backed by systemd, shell folders, COM basics |
 | `Calculator.exe`, `hello_*`, `nethello`, `winsocktest` | console and small GUI samples | run |
 | D3D11 probe (`tests/d3d11_dxvk_probe.c`) with **DXVK 3.2** | D3D11 device, flip-model DXGI swap chain, shaders, vertex/constant buffers, `ResizeBuffers` | renders and presents into its window on the host GPU (NVIDIA, Intel) and on lavapipe: `tests/d3d11_dxvk.sh` |
+
+Steam is opt-in at relink time: `build/anywin --steam game.exe`. The runtime forwards every
+`ISteam*` interface method to the running native Steam client (`steamclient.so`); it does not
+synthesize ownership, identity, language or country. Without `--steam` an import of
+`steam_api64` does not make the program dynamic, and a program already dynamic for OpenGL still
+refuses Steam, so `SteamAPI_Init` fails cleanly with a message naming `--steam`.
+`tests/steam_api.sh` checks the forwarding against a fake client that is logged off and owns
+nothing (a hard-coded `true` cannot pass) and, when a client is running, against the real one.
 
 Not there yet: COM beyond the basics, game controllers (DirectInput has only the system keyboard
 and mouse) and haptics, XAudio2, IME, overlapped I/O, Direct3D
@@ -131,15 +139,15 @@ copy of the program with function names for the exe and DLLs, taken from their P
 
 ## Progress
 
-[![Windows APIs implemented](docs/img/badge-api-ebc9e41cdd.svg)](docs/COVERAGE.md)
-[![sample imports](docs/img/badge-imports-ebc9e41cdd.svg)](docs/COVERAGE.md)
-[![sample programs](docs/img/badge-programs-ebc9e41cdd.svg)](docs/COVERAGE.md)
-[![runtime exports](docs/img/badge-apis-ebc9e41cdd.svg)](docs/COVERAGE.md)
+[![Windows APIs implemented](docs/img/badge-api-6b31e5bde3.svg)](docs/COVERAGE.md)
+[![sample imports](docs/img/badge-imports-6b31e5bde3.svg)](docs/COVERAGE.md)
+[![sample programs](docs/img/badge-programs-6b31e5bde3.svg)](docs/COVERAGE.md)
+[![runtime exports](docs/img/badge-apis-6b31e5bde3.svg)](docs/COVERAGE.md)
 
-[![coverage map](docs/img/progress-ebc9e41cdd.svg)](docs/COVERAGE.md)
+[![coverage map](docs/img/progress-6b31e5bde3.svg)](docs/COVERAGE.md)
 
 <!-- coverage-text:start -->
-**Windows APIs implemented: 1,949 / 18,319 (10.64%).** Started modules: 1,949 / 8,977 (21.71%). Sample-program imports: 1,906 / 1,906 (100.00%). Runtime exports: 3,410.
+**Windows APIs implemented: 1,962 / 18,319 (10.71%).** Started modules: 1,962 / 8,977 (21.86%). Sample-program imports: 1,936 / 1,936 (100.00%). Runtime exports: 3,433.
 <!-- coverage-text:end -->
 
 <sub>One square per API. The denominator is Microsoft's Win32 metadata
@@ -202,7 +210,9 @@ Wine's memory is the game process (285 MB) plus `explorer.exe` (96 MB), `winedev
 `wineserver` and five more service processes. Not counted on either side: the game's `Resources`
 folder (307 MB) and the host libraries both need (glibc, libGL, libX11, libpulse). The anywin
 ELF is dynamically linked (the OpenGL exception in `AGENTS.md`). Caveats: a single run with a 5 s
-CPU window, so the CPU figures are rough; startup was not measured.
+CPU window, so the CPU figures are rough; startup was not measured. The Steam bridge is a
+separate, opt-in exception (`--steam`) and was not enabled for this benchmark; `AGENTS.md`
+records its measured cost.
 
 ## Benchmark: anywin vs Wine 11.11 (Staging)
 

@@ -1,0 +1,364 @@
+/* A stand-in for the OpenSSL DLLs a program ships (libssl-3-x64.dll / libcrypto-3-x64.dll), used
+ * only by tests/schannel.sh to regression-test the Schannel buffer contract in runtime/secur32.c.
+ *
+ * This is NOT crypto: the "TLS record" is a 5-byte header, the plaintext, and a 17-byte tag, so the
+ * record length and the header/data/trailer split are observable. Both DLLs are built from this one
+ * source, so either one answers every lookup the runtime makes.
+ */
+#include <windows.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define EXPORT __declspec(dllexport)
+
+typedef struct {
+    unsigned char *p;
+    size_t len, cap, pos;
+} bio_t;
+
+typedef struct {
+    bio_t *r, *w;
+    unsigned char hold[65536];
+    size_t hold_len;
+    int hs, err;
+} ssl_t;
+
+typedef struct {
+    int unused;
+} ctx_t;
+
+static int bio_reserve(bio_t *b, size_t n)
+{
+    if (b->len + n <= b->cap)
+        return 1;
+    size_t cap = b->cap ? b->cap : 256;
+    while (cap < b->len + n)
+        cap *= 2;
+    unsigned char *p = realloc(b->p, cap);
+    if (!p)
+        return 0;
+    b->p = p;
+    b->cap = cap;
+    return 1;
+}
+
+static bio_t *bio_new(void)
+{
+    return calloc(1, sizeof(bio_t));
+}
+
+static int bio_append(bio_t *b, const void *src, size_t n)
+{
+    if (!b || !bio_reserve(b, n))
+        return 0;
+    memcpy(b->p + b->len, src, n);
+    b->len += n;
+    return 1;
+}
+
+static size_t bio_pending(bio_t *b)
+{
+    return b ? b->len - b->pos : 0;
+}
+
+/* ---- BIO_* (libcrypto in a real OpenSSL) ------------------------------ */
+EXPORT bio_t *WINAPI BIO_new(const void *type)
+{
+    (void)type;
+    return bio_new();
+}
+
+EXPORT const void *WINAPI BIO_s_mem(void)
+{
+    static const int marker = 1;
+    return &marker;
+}
+
+EXPORT bio_t *WINAPI BIO_new_mem_buf(const void *buf, int n)
+{
+    bio_t *b = bio_new();
+    if (!b)
+        return NULL;
+    if (n < 0)
+        n = (int)strlen((const char *)buf);
+    if (!bio_append(b, buf, (size_t)n)) {
+        free(b);
+        return NULL;
+    }
+    b->pos = 0;
+    return b;
+}
+
+EXPORT int WINAPI BIO_read(bio_t *b, void *out, int n)
+{
+    size_t have = bio_pending(b);
+    if (!have)
+        return -1;
+    if ((size_t)n > have)
+        n = (int)have;
+    memcpy(out, b->p + b->pos, (size_t)n);
+    b->pos += (size_t)n;
+    return n;
+}
+
+EXPORT int WINAPI BIO_write(bio_t *b, const void *in, int n)
+{
+    return bio_append(b, in, (size_t)n) ? n : -1;
+}
+
+EXPORT long WINAPI BIO_ctrl(bio_t *b, int cmd, long num, void *ptr)
+{
+    (void)num;
+    (void)ptr;
+    if (cmd == 10 /* BIO_CTRL_PENDING */)
+        return (long)bio_pending(b);
+    return 0;
+}
+
+EXPORT int WINAPI BIO_free(bio_t *b)
+{
+    if (b) {
+        free(b->p);
+        free(b);
+    }
+    return 1;
+}
+
+/* ---- SSL_CTX_* / SSL_* (libssl in a real OpenSSL) --------------------- */
+EXPORT void *WINAPI TLS_client_method(void)
+{
+    static const int marker = 1;
+    return (void *)&marker;
+}
+
+EXPORT ctx_t *WINAPI SSL_CTX_new(void *method)
+{
+    (void)method;
+    return calloc(1, sizeof(ctx_t));
+}
+
+EXPORT void WINAPI SSL_CTX_free(ctx_t *c)
+{
+    free(c);
+}
+
+EXPORT int WINAPI SSL_CTX_set_verify(ctx_t *c, int mode, void *cb)
+{
+    (void)c;
+    (void)mode;
+    (void)cb;
+    return 1;
+}
+
+EXPORT int WINAPI SSL_CTX_load_verify_locations(ctx_t *c, const char *file, const char *dir)
+{
+    (void)c;
+    (void)file;
+    (void)dir;
+    return 1;
+}
+
+EXPORT int WINAPI SSL_CTX_set_default_verify_paths(ctx_t *c)
+{
+    (void)c;
+    return 1;
+}
+
+EXPORT int WINAPI SSL_CTX_set_cipher_list(ctx_t *c, const char *list)
+{
+    (void)c;
+    (void)list;
+    return 1;
+}
+
+EXPORT int WINAPI SSL_CTX_set_ciphersuites(ctx_t *c, const char *list)
+{
+    (void)c;
+    (void)list;
+    return 1;
+}
+
+EXPORT long WINAPI SSL_CTX_ctrl(ctx_t *c, int cmd, long num, void *ptr)
+{
+    (void)c;
+    (void)cmd;
+    (void)num;
+    (void)ptr;
+    return 1;
+}
+
+EXPORT ssl_t *WINAPI SSL_new(ctx_t *c)
+{
+    (void)c;
+    return calloc(1, sizeof(ssl_t));
+}
+
+EXPORT void WINAPI SSL_free(ssl_t *s)
+{
+    if (s) {
+        BIO_free(s->r);
+        BIO_free(s->w);
+        free(s);
+    }
+}
+
+EXPORT void WINAPI SSL_set_connect_state(ssl_t *s)
+{
+    (void)s;
+}
+
+EXPORT void WINAPI SSL_set0_rbio(ssl_t *s, bio_t *b)
+{
+    if (s) {
+        BIO_free(s->r);
+        s->r = b;
+    }
+}
+
+EXPORT void WINAPI SSL_set0_wbio(ssl_t *s, bio_t *b)
+{
+    if (s) {
+        BIO_free(s->w);
+        s->w = b;
+    }
+}
+
+EXPORT int WINAPI SSL_do_handshake(ssl_t *s)
+{
+    static const char hello[] = "CLIENT-HELLO";
+    if (!s)
+        return -1;
+    if (s->hs == 0) {
+        bio_append(s->w, hello, sizeof hello - 1);
+        s->hs = 1;
+        s->err = 2; /* SSL_ERROR_WANT_READ */
+        return -1;
+    }
+    if (s->hs == 1) {
+        if (bio_pending(s->r) >= 4) {
+            s->r->pos += 4; /* "SRVH" */
+            s->hs = 2;
+            return 1;
+        }
+        s->err = 2;
+        return -1;
+    }
+    return 1;
+}
+
+EXPORT int WINAPI SSL_get_error(ssl_t *s, int ret)
+{
+    (void)s;
+    if (ret > 0)
+        return 0;
+    return s ? s->err : 1;
+}
+
+EXPORT int WINAPI SSL_write(ssl_t *s, const void *buf, int n)
+{
+    unsigned char hdr[5] = {0x17, 0x03, 0x03, 0, 0};
+    unsigned char tag[17] = {0};
+    unsigned int rec = (unsigned int)n + sizeof tag;
+    if (!s)
+        return -1;
+    hdr[3] = (unsigned char)(rec >> 8);
+    hdr[4] = (unsigned char)rec;
+    if (!bio_append(s->w, hdr, sizeof hdr) || !bio_append(s->w, buf, (size_t)n) ||
+        !bio_append(s->w, tag, sizeof tag))
+        return -1;
+    return n;
+}
+
+EXPORT int WINAPI SSL_read(ssl_t *s, void *buf, int n)
+{
+    size_t avail, rec;
+    if (!s)
+        return -1;
+    /* OpenSSL buffers whole records internally: drain whatever the caller fed, even when it is not
+     * a complete record yet. */
+    if (s->r && bio_pending(s->r)) {
+        size_t add = bio_pending(s->r);
+        if (s->hold_len + add > sizeof s->hold) {
+            s->err = 1;
+            return -1;
+        }
+        memcpy(s->hold + s->hold_len, s->r->p + s->r->pos, add);
+        s->hold_len += add;
+        s->r->pos += add;
+    }
+    avail = s->hold_len;
+    if (avail < 5) {
+        s->err = 2;
+        return -1;
+    }
+    rec = 5u + (((size_t)s->hold[3] << 8) | s->hold[4]);
+    if (rec < 5 + 17) {
+        s->err = 1;
+        return -1;
+    }
+    if (avail < rec) {
+        s->err = 2;
+        return -1;
+    }
+    size_t plain = rec - 5 - 17;
+    if ((size_t)n < plain)
+        plain = (size_t)n;
+    memcpy(buf, s->hold + 5, plain);
+    memmove(s->hold, s->hold + rec, avail - rec);
+    s->hold_len = avail - rec;
+    return (int)plain;
+}
+
+EXPORT int WINAPI SSL_shutdown(ssl_t *s)
+{
+    (void)s;
+    return 0;
+}
+
+EXPORT long WINAPI SSL_ctrl(ssl_t *s, int cmd, long num, void *ptr)
+{
+    (void)s;
+    (void)cmd;
+    (void)num;
+    (void)ptr;
+    return 1;
+}
+
+EXPORT int WINAPI SSL_set1_host(ssl_t *s, const char *host)
+{
+    (void)s;
+    (void)host;
+    return 1;
+}
+
+EXPORT long WINAPI SSL_get_verify_result(ssl_t *s)
+{
+    (void)s;
+    return 0; /* X509_V_OK */
+}
+
+EXPORT int WINAPI SSL_set_alpn_protos(ssl_t *s, const unsigned char *protos, unsigned int len)
+{
+    (void)s;
+    (void)protos;
+    (void)len;
+    return 0;
+}
+
+EXPORT int WINAPI SSL_get0_alpn_selected(ssl_t *s, const unsigned char **proto, unsigned int *len)
+{
+    static const unsigned char h11[] = "http/1.1";
+    (void)s;
+    if (proto)
+        *proto = h11;
+    if (len)
+        *len = sizeof h11 - 1;
+    return 1;
+}
+
+EXPORT int WINAPI OPENSSL_init_ssl(unsigned long long opts, const void *settings)
+{
+    (void)opts;
+    (void)settings;
+    return 1;
+}

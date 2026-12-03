@@ -52,6 +52,7 @@ alternative was tried and is unsuitable for performance.
 |---|---|---|---|
 | OpenGL programs | libc (glibc), libGL, libX11, libpulse-simple via `dlopen` at run time | The GPU driver exists only as a host shared library. `--static` makes GL fail cleanly. | Open. See below. |
 | Vulkan programs, incl. Direct3D through DXVK's DLLs (any module that refers to `vulkan-1.dll`) | libc (glibc), `libvulkan.so.1` and `libxcb.so.1` via `dlopen` at run time; the host loader then loads the host's Vulkan drivers | The GPU driver exists only as a host shared library (a Vulkan ICD behind the host loader). The static alternative was tried: a `--static` relink has no Vulkan at all (`VK_ERROR_INITIALIZATION_FAILED`, D3D11 device creation fails, 0 frames; checked by `tests/vulkan_1.sh`). Measured cost of the dynamic part (glibc, ld.so, libm, libvulkan, libxcb + libXau/libXdmcp): 3.4 MB RSS, 0.8 MB PSS; `tests/bench_d3d11.py` shows the whole program still below Wine on memory, CPU, size and startup. | Open. See below. |
+| Steam API programs (relinked with `--steam`) | libc (glibc) if the program is not already dynamic, and `steamclient.so` via `dlopen` at run time | The Steam client exists only as the host `steamclient.so`; the Windows `steam_api64.dll` cannot reach a Steam client on Linux. The runtime forwards every interface vtable slot to the real client, so authentication and every ownership, identity and language answer are the client's. The bridge is opt-in: without `--steam` an import of `steam_api64` does not make the program dynamic, and init fails cleanly naming `--steam`; a program already dynamic for OpenGL still refuses Steam. The static alternative was tried: a static ELF cannot load the client at all, and the fake-client test shows the game is refused when it owns nothing, so synthesizing ownership is not an option. | Open. Measured on GD 2.2 + Geode, 5 runs on branch `steam-bridge-fix` (base `fa271db`), AMD Radeon (radeonsi) under Xvfb: the `--steam` ELF is 33,737,832 bytes, identical to the default (GD is already dynamic for OpenGL); the real `steamclient.so` adds 27,488 kB RSS / 15,782 kB PSS; startup to the window is median 140 ms; the bridge init adds 26-35 ms over no client (3-4 ms without). A non-GL program built with `--steam` is 3,518,240 bytes because it uses host glibc, against 5,036,088 for the `--static` build; counting what each needs at run time the static ELF is still smaller, since it needs no host libc. The game's render thread uses one core at the menu; all Steam client threads are idle. Not measured: other GPUs/drivers and a Wine comparison of the `--steam` path. |
 
 Known work to keep the exception minimal:
 - Find out whether GL programs can be linked against a static libc without a second libc in the
@@ -65,6 +66,9 @@ Known work to keep the exception minimal:
 - Vulkan: the same libc question as for GL (the host's Vulkan drivers link against the host libc).
   `libxcb` is only the connection the driver presents through; it could go if the drivers accepted the
   runtime's own X11 wire client, which they do not.
+- Steam: `steamclient.so` is mandatory, Valve ships only a host shared object. The libc dynamic
+  link is shared with the OpenGL exception (GD) and is required to `dlopen` the client. A
+  static-libc + `dlopen` experiment remains; the client `dlopen` itself has no static alternative.
 
 ## Build, test and measure
 

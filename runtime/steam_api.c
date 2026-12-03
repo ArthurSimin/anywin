@@ -1,0 +1,687 @@
+/* steam_api64: the Steamworks client API over the running native Linux Steam client.
+ *
+ * The bundled Windows steam_api64.dll reaches Steam through Valve's Windows IPC, which has no
+ * counterpart outside Wine. This module implements the exported entry points a game uses and
+ * forwards them to the native steamclient.so (the same library every Linux Steam game loads), so
+ * authentication and every licence query are answered by the running client. Nothing here
+ * synthesizes an ownership, identity or language value: if the client says the user does not own
+ * the app or a DLC, that is the answer the game gets.
+ *
+ * The ISteam* interfaces are native C++ objects with the SysV calling convention; the game calls
+ * them through the Windows convention. FindOrCreateUserInterface returns a shim whose vtable is a
+ * set of generated thunks: each thunk loads the native object, picks the same slot in its vtable,
+ * moves the Windows argument registers into the SysV ones and jumps. Every method of every
+ * interface therefore reaches the client, including the ones this runtime has never been taught
+ * about. The thunks assume the Steamworks interface ABI: scalar/pointer arguments and returns, no
+ * floating point and no by-value class returns (the SDK uses none in ISteam*).
+ *
+ * Dynamic exception: steamclient.so is a proprietary host shared library with no static archive
+ * and no other way to reach the client, so it is dlopen'ed. Relinking a program that imports
+ * steam_api64 with --steam is what makes that program dynamic; without --steam the entry points
+ * fail cleanly and the program stays static. See AGENTS.md. */
+#include "aw.h"
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sys/mman.h>
+
+#pragma weak dlopen
+#pragma weak dlsym
+#pragma weak _DYNAMIC
+extern char _DYNAMIC[] __attribute__((weak));
+
+/* tool/anywin.c defines this (--defsym) only for a relink with --steam. A program that is dynamic
+ * for another reason (OpenGL, Vulkan) must still not reach the Steam client unless the user asked
+ * for it, so the flag is checked before anything is loaded. */
+extern char __anywin_steam[] __attribute__((weak));
+
+#define STEAM_MS __attribute__((ms_abi))
+
+typedef unsigned int HSteamPipe;
+typedef unsigned int HSteamUser;
+
+typedef void *(*CreateInterfaceFn)(const char *, int *);
+typedef unsigned int (*CreatePipeFn)(void *);
+typedef int (*ReleasePipeFn)(void *, unsigned int);
+typedef unsigned int (*ConnectFn)(void *, unsigned int);
+typedef void (*ReleaseUserFn)(void *, unsigned int, unsigned int);
+typedef void *(*GenericFn)(void *, unsigned int, unsigned int, const char *);
+typedef void (*RunFrameFn)(void *);
+typedef unsigned int (*AppIdFn)(void *);
+
+typedef struct {
+    HSteamUser m_hSteamUser;
+    int m_iCallback;
+    unsigned char *m_pubParam;
+    int m_cubParam;
+} CallbackMsg_t;
+
+typedef int (*BGetCallbackFn)(unsigned int, CallbackMsg_t *, int *);
+typedef int (*FreeLastCallbackFn)(unsigned int);
+
+/* ESteamAPIInitResult, steam_api.h */
+enum {
+    INIT_OK = 0,
+    INIT_FAILED = 1,
+    INIT_NO_CLIENT = 2,
+    INIT_VERSION_MISMATCH = 3,
+};
+
+static void *g_lib;
+static void *g_client;
+static void **g_client_vt;
+static HSteamPipe g_pipe;
+static HSteamUser g_user;
+static int g_inited;
+static unsigned long long g_steamid;
+static BGetCallbackFn p_BGetCallback;
+static FreeLastCallbackFn p_FreeLastCallback;
+static pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* SteamInternal_ContextInit keeps a generation counter so accessors re-run after Shutdown. */
+static unsigned long g_ctx_generation = 1;
+
+/* ---- ms_abi -> SysV forwarding thunks --------------------------------- */
+#define FWD_SLOTS 192
+
+static void **g_fwd_vt;
+static void *g_thunk_mem;
+static size_t g_thunk_bytes;
+
+static unsigned char *put_bytes(unsigned char *p, const void *b, size_t n)
+{
+    memcpy(p, b, n);
+    return p + n;
+}
+#define EMIT(...)                                                                                          \
+    do {                                                                                                   \
+        static const unsigned char bytes_[] = {__VA_ARGS__};                                               \
+        p = put_bytes(p, bytes_, sizeof bytes_);                                                           \
+    } while (0)
+
+/* Windows x64: this=rcx, arg1=rdx, arg2=r8, arg3=r9, arg4=[rsp+0x28], arg5=[rsp+0x30], ...
+ * SysV x64:     this=rdi, arg1=rsi, arg2=rdx, arg3=rcx, arg4=r8, arg5=r9, arg6=[rsp+8], ...
+ *
+ * The stack arguments are not rewritten in place: [rsp+0x28] belongs to the caller when the
+ * method takes fewer than four stack arguments. The thunk builds a private SysV frame below the
+ * return address, copies the eight possible stack arguments there, saves the registers Windows
+ * makes callee-saved (rdi, rsi, xmm6-xmm15) and returns through a shared restore stub that puts
+ * rsp and those registers back. The caller's frame is never touched. */
+static unsigned char *emit_xmm_mem(unsigned char *p, int store, int reg, uint32_t disp)
+{
+    unsigned char op[4];
+    int n = 0;
+    op[n++] = 0xf3;
+    if (reg >= 8)
+        op[n++] = 0x44; /* REX.R */
+    op[n++] = 0x0f;
+    op[n++] = store ? 0x7f : 0x6f; /* movdqu m128,xmm / movdqu xmm,m128 */
+    p = put_bytes(p, op, (size_t)n);
+    unsigned char modrm = (unsigned char)(0x84 | ((reg & 7) << 3)); /* [rsp+disp32] */
+    p = put_bytes(p, &modrm, 1);
+    unsigned char sib = 0x24;
+    p = put_bytes(p, &sib, 1);
+    p = put_bytes(p, &disp, sizeof disp);
+    return p;
+}
+
+static unsigned char *emit_thunk(unsigned char *p, unsigned slot, void *restore)
+{
+    uint32_t off = slot * 8;
+    uint64_t restore_addr = (uint64_t)(uintptr_t)restore;
+
+    EMIT(0x48, 0x81, 0xec, 0x20, 0x01, 0x00, 0x00); /* sub rsp,0x120 */
+    for (int j = 0; j < 8; j++) {
+        /* mov rax,[rsp+0x158+8j]  (caller's stack arguments, above our frame) */
+        EMIT(0x48, 0x8b, 0x84, 0x24);
+        uint32_t src = 0x158 + 8 * j;
+        p = put_bytes(p, &src, sizeof src);
+        /* mov [rsp+0x08+8j],rax  (SysV stack arguments) */
+        EMIT(0x48, 0x89, 0x84, 0x24);
+        uint32_t dst = 0x08 + 8 * j;
+        p = put_bytes(p, &dst, sizeof dst);
+    }
+    EMIT(0x48, 0x8d, 0x84, 0x24, 0x20, 0x01, 0x00, 0x00); /* lea rax,[rsp+0x120] */
+    EMIT(0x48, 0x89, 0x44, 0x24, 0x48);                   /* mov [rsp+0x48],rax (entry rsp) */
+    EMIT(0x48, 0x89, 0x7c, 0x24, 0x50);                   /* mov [rsp+0x50],rdi */
+    EMIT(0x48, 0x89, 0x74, 0x24, 0x58);                   /* mov [rsp+0x58],rsi */
+    for (int r = 6; r < 16; r++)
+        p = emit_xmm_mem(p, 1, r, 0x60 + 16 * (uint32_t)(r - 6)); /* movdqu [rsp+..],xmm */
+    EMIT(0x48, 0xb8); /* movabs rax,restore */
+    p = put_bytes(p, &restore_addr, sizeof restore_addr);
+    EMIT(0x48, 0x89, 0x04, 0x24); /* mov [rsp],rax */
+
+    /* The shim (rcx) holds the native object at +8. Load the method while keeping the object
+     * for `this`: the frame setup above clobbered rax, so the object is read now. */
+    EMIT(0x4c, 0x8b, 0x59, 0x08); /* mov r11,[rcx+8]  native object */
+    EMIT(0x4c, 0x89, 0xd8);       /* mov rax,r11 */
+    EMIT(0x4d, 0x8b, 0x1b);       /* mov r11,[r11]    native vtable */
+    EMIT(0x4d, 0x8b, 0x9b);       /* mov r11,[r11+off] */
+    p = put_bytes(p, &off, sizeof off);
+
+    EMIT(0x48, 0x89, 0xc7);             /* mov rdi,rax (this = native object) */
+    EMIT(0x48, 0x89, 0xd6);             /* mov rsi,rdx (arg1) */
+    EMIT(0x4c, 0x89, 0xc2);             /* mov rdx,r8  (arg2) */
+    EMIT(0x4c, 0x89, 0xc9);             /* mov rcx,r9  (arg3) */
+    /* The frame is 0x120 below the entry rsp, so the caller's stack arguments are at +0x148/+0x150. */
+    EMIT(0x4c, 0x8b, 0x84, 0x24, 0x48, 0x01, 0x00, 0x00); /* mov r8,[rsp+0x148] (arg4) */
+    EMIT(0x4c, 0x8b, 0x8c, 0x24, 0x50, 0x01, 0x00, 0x00); /* mov r9,[rsp+0x150] (arg5) */
+    EMIT(0x41, 0xff, 0xe3);             /* jmp r11 */
+    return p;
+}
+
+static int build_forwarders(void)
+{
+    if (g_fwd_vt)
+        return 1;
+    /* One thunk is ~320 bytes (it saves 10 XMM registers and the SysV frame); a generous slot
+     * keeps the code generator from writing past the mapping if emit_thunk grows again. The
+     * used length is checked below, so under-allocating is a clean failure, not memory damage. */
+    const size_t per_slot = 512;
+    size_t bytes = FWD_SLOTS * per_slot + 512;
+    void *mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED)
+        return 0;
+    void **vt = malloc(FWD_SLOTS * sizeof *vt);
+    if (!vt) {
+        munmap(mem, bytes);
+        return 0;
+    }
+
+    /* Shared return path. On entry rsp points at the first SysV stack argument (the native
+     * function's ret popped the stub address); everything saved by the thunk is 8 bytes lower. */
+    unsigned char *p = mem;
+    for (int r = 6; r < 16; r++)
+        p = emit_xmm_mem(p, 0, r, 0x58 + 16 * (uint32_t)(r - 6)); /* movdqu xmm,[rsp+..] */
+    EMIT(0x48, 0x8b, 0x7c, 0x24, 0x48); /* mov rdi,[rsp+0x48] */
+    EMIT(0x48, 0x8b, 0x74, 0x24, 0x50); /* mov rsi,[rsp+0x50] */
+    EMIT(0x48, 0x8b, 0x64, 0x24, 0x40); /* mov rsp,[rsp+0x40] */
+    EMIT(0xc3);                         /* ret */
+    for (int i = 0; i < FWD_SLOTS; i++) {
+        if ((size_t)(p - (unsigned char *)mem) + per_slot > bytes) {
+            munmap(mem, bytes);
+            free(vt);
+            return 0;
+        }
+        vt[i] = p;
+        p = emit_thunk(p, (unsigned)i, mem);
+    }
+    size_t used = (size_t)(p - (unsigned char *)mem);
+    size_t page = 4096;
+    size_t mapped = (used + page - 1) & ~(page - 1);
+    if (mprotect(mem, mapped, PROT_READ | PROT_EXEC) != 0) {
+        munmap(mem, bytes);
+        free(vt);
+        return 0;
+    }
+    __builtin___clear_cache((char *)mem, (char *)p);
+    g_fwd_vt = vt;
+    g_thunk_mem = mem;
+    g_thunk_bytes = mapped;
+    return 1;
+}
+
+/* The shim is what the game sees. Its first member is the vptr the game reads; the thunks get the
+ * native object from the second member. */
+typedef struct {
+    void **vtable;
+    void *native;
+    char *version;
+} steam_iface;
+
+#define MAX_IFACE 64
+static struct { char *version; steam_iface *shim; } g_ifaces[MAX_IFACE];
+static int g_niface;
+
+static steam_iface *wrap_interface(void *native, const char *version)
+{
+    steam_iface *s = calloc(1, sizeof *s);
+    if (!s)
+        return NULL;
+    s->version = strdup(version);
+    if (!s->version) {
+        free(s);
+        return NULL;
+    }
+    s->native = native;
+    s->vtable = g_fwd_vt;
+    return s;
+}
+
+/* ---- loading the native client --------------------------------------- */
+static int load_client(void)
+{
+    if (g_client)
+        return 1;
+    if (!_DYNAMIC || !dlopen || !dlsym) {
+        TRACE("steam: not a dynamic ELF; relink with --steam");
+        return 0;
+    }
+
+    char p1[4096], p2[4096], p3[4096];
+    const char *home = getenv("HOME");
+    const char *over = getenv("ANYWIN_STEAMCLIENT");
+    const char *c[8];
+    int n = 0;
+    if (over && *over)
+        c[n++] = over;
+    if (home) {
+        snprintf(p1, sizeof p1, "%s/.local/share/Steam/linux64/steamclient.so", home);
+        c[n++] = p1;
+        snprintf(p2, sizeof p2, "%s/.local/share/Steam/steamrt64/steamclient.so", home);
+        c[n++] = p2;
+        snprintf(p3, sizeof p3, "%s/.steam/steam/linux64/steamclient.so", home);
+        c[n++] = p3;
+    }
+    c[n++] = "steamclient.so";
+    c[n] = NULL;
+    for (int i = 0; c[i] && !g_lib; i++) {
+        g_lib = dlopen(c[i], RTLD_NOW | RTLD_LOCAL);
+        if (!g_lib)
+            TRACE("steam: dlopen %s failed: %s", c[i], dlerror());
+    }
+    if (!g_lib)
+        return 0;
+    TRACE("steam: loaded %s", c[0] ? c[0] : "steamclient.so");
+
+    CreateInterfaceFn ci = (CreateInterfaceFn)dlsym(g_lib, "CreateInterface");
+    if (!ci)
+        return 0;
+
+    static const char *vers[] = {"SteamClient021", "SteamClient020", "SteamClient022",
+                                 "SteamClient023", "SteamClient019", NULL};
+    for (int i = 0; vers[i] && !g_client; i++) {
+        int rc = -1;
+        void *p = ci(vers[i], &rc);
+        if (p && rc == 0)
+            g_client = p;
+    }
+    if (!g_client)
+        return 0;
+
+    g_client_vt = *(void ***)g_client;
+    p_BGetCallback = (BGetCallbackFn)dlsym(g_lib, "Steam_BGetCallback");
+    p_FreeLastCallback = (FreeLastCallbackFn)dlsym(g_lib, "Steam_FreeLastCallback");
+    TRACE("steam: connected client %p", g_client);
+    return 1;
+}
+
+/* The Windows DLL reads the app id from SteamAppId (set by the Steam client when it launches a
+ * game) or steam_appid.txt next to the executable. There is deliberately no built-in default. */
+static unsigned int read_appid(char *err, size_t errlen)
+{
+    const char *e = getenv("SteamAppId");
+    if (e && *e) {
+        unsigned int v = (unsigned int)strtoul(e, NULL, 10);
+        if (v)
+            return v;
+    }
+    FILE *f = fopen("steam_appid.txt", "r");
+    if (f) {
+        char buf[64] = {0};
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        (void)n;
+        fclose(f);
+        unsigned int v = (unsigned int)strtoul(buf, NULL, 10);
+        if (v)
+            return v;
+        snprintf(err, errlen, "steam_appid.txt does not contain an app id");
+        return 0;
+    }
+    snprintf(err, errlen, "steam_appid.txt is missing and SteamAppId is not set");
+    return 0;
+}
+
+static void release_pipe(HSteamPipe pipe, HSteamUser user)
+{
+    if (!g_client_vt || !g_client)
+        return;
+    if (user)
+        ((ReleaseUserFn)g_client_vt[4])(g_client, pipe, user);
+    if (pipe)
+        ((ReleasePipeFn)g_client_vt[1])(g_client, pipe);
+}
+
+/* ---- exported steam_api64 entry points ------------------------------- */
+API(steam_api64, int, SteamInternal_SteamAPI_Init, (const char *versions, char *errmsg))
+{
+    if (errmsg)
+        errmsg[0] = 0;
+    pthread_mutex_lock(&g_state_lock);
+    if (g_inited) {
+        pthread_mutex_unlock(&g_state_lock);
+        return INIT_OK;
+    }
+    if (!__anywin_steam) {
+        TRACE("steam: not linked in; relink with --steam");
+        if (errmsg)
+            snprintf(errmsg, 1024, "Steam support was not linked in; relink with --steam");
+        pthread_mutex_unlock(&g_state_lock);
+        return INIT_NO_CLIENT;
+    }
+
+    unsigned int appid = read_appid(errmsg, 1024);
+    if (!appid) {
+        pthread_mutex_unlock(&g_state_lock);
+        return INIT_FAILED;
+    }
+    if (!build_forwarders()) {
+        if (errmsg)
+            snprintf(errmsg, 1024, "could not build the interface forwarders");
+        pthread_mutex_unlock(&g_state_lock);
+        return INIT_FAILED;
+    }
+    if (!load_client()) {
+        if (errmsg)
+            snprintf(errmsg, 1024,
+                     "Steam is not running (steamclient.so not found); Steam support needs a dynamic "
+                     "link, relink with --steam");
+        pthread_mutex_unlock(&g_state_lock);
+        return INIT_NO_CLIENT;
+    }
+
+    HSteamPipe pipe = ((CreatePipeFn)g_client_vt[0])(g_client);
+    if (!pipe) {
+        if (errmsg)
+            snprintf(errmsg, 1024, "could not create a Steam pipe");
+        pthread_mutex_unlock(&g_state_lock);
+        return INIT_NO_CLIENT;
+    }
+    HSteamUser user = ((ConnectFn)g_client_vt[2])(g_client, pipe);
+    if (!user) {
+        release_pipe(pipe, 0);
+        if (errmsg)
+            snprintf(errmsg, 1024, "Steam is running but no user is logged on");
+        pthread_mutex_unlock(&g_state_lock);
+        return INIT_NO_CLIENT;
+    }
+
+    /* The SDK passes the NUL-separated list of interface versions it was compiled against. Ask the
+     * client for every one of them: a missing interface is exactly the version mismatch the real
+     * DLL reports, and it is also how the SteamUtils version is discovered. */
+    void *utils = NULL;
+    if (versions && *versions) {
+        for (const char *v = versions; *v; v += strlen(v) + 1) {
+            void *iface = ((GenericFn)g_client_vt[12])(g_client, user, pipe, v);
+            if (!iface) {
+                release_pipe(pipe, user);
+                if (errmsg)
+                    snprintf(errmsg, 1024, "Steam client does not provide %s", v);
+                pthread_mutex_unlock(&g_state_lock);
+                return INIT_VERSION_MISMATCH;
+            }
+            if (!utils && !strncmp(v, "SteamUtils", 10))
+                utils = iface;
+        }
+    }
+    if (!utils)
+        utils = ((GenericFn)g_client_vt[12])(g_client, user, pipe, "SteamUtils011");
+    if (!utils) {
+        release_pipe(pipe, user);
+        if (errmsg)
+            snprintf(errmsg, 1024, "Steam client does not provide SteamUtils");
+        pthread_mutex_unlock(&g_state_lock);
+        return INIT_VERSION_MISMATCH;
+    }
+
+    /* ISteamUtils::GetAppID is slot 8 (after the two "seconds since" calls, universe, server
+     * time, country, image size, image data and battery power). */
+    unsigned int client_appid = ((AppIdFn)(*(void ***)utils)[8])(utils);
+    if (client_appid != appid) {
+        release_pipe(pipe, user);
+        if (errmsg)
+            snprintf(errmsg, 1024, "app id mismatch: game has %u, Steam client has %u", appid,
+                     client_appid);
+        pthread_mutex_unlock(&g_state_lock);
+        return INIT_FAILED;
+    }
+
+    void *u = ((GenericFn)g_client_vt[12])(g_client, user, pipe, "SteamUser023");
+    if (u)
+        g_steamid = ((unsigned long long (*)(void *))(*(void ***)u)[2])(u);
+
+    g_pipe = pipe;
+    g_user = user;
+    g_inited = 1;
+    TRACE("steam: init ok appid=%u user=%u steamid=%llu", appid, user, g_steamid);
+    pthread_mutex_unlock(&g_state_lock);
+    return INIT_OK;
+}
+
+API(steam_api64, void *, SteamInternal_ContextInit, (void *data))
+{
+    if (!data)
+        return NULL;
+    void **d = data;
+    /* Layout: { void (*fn)(void *ctx); uintptr_t generation; void *ctx; } */
+    if (d[1] != (void *)g_ctx_generation || !d[2]) {
+        if (d[0])
+            ((void(STEAM_MS *)(void *))d[0])((char *)data + 0x10);
+        d[1] = (void *)g_ctx_generation;
+    }
+    return (char *)data + 0x10;
+}
+
+API(steam_api64, void *, SteamInternal_FindOrCreateUserInterface, (HSteamUser user, const char *version))
+{
+    if (!version)
+        return NULL;
+    pthread_mutex_lock(&g_state_lock);
+    if (!g_inited || !g_client) {
+        pthread_mutex_unlock(&g_state_lock);
+        return NULL;
+    }
+    for (int i = 0; i < g_niface; i++)
+        if (!strcmp(g_ifaces[i].version, version)) {
+            void *p = g_ifaces[i].shim;
+            pthread_mutex_unlock(&g_state_lock);
+            return p;
+        }
+
+    void *native = ((GenericFn)g_client_vt[12])(g_client, user, g_pipe, version);
+    if (!native) {
+        TRACE("steam: no native interface for %s", version);
+        pthread_mutex_unlock(&g_state_lock);
+        return NULL;
+    }
+    steam_iface *s = wrap_interface(native, version);
+    if (!s) {
+        pthread_mutex_unlock(&g_state_lock);
+        return NULL;
+    }
+    if (g_niface < MAX_IFACE) {
+        g_ifaces[g_niface].version = s->version;
+        g_ifaces[g_niface].shim = s;
+        g_niface++;
+    } else {
+        /* The cache is full; do not return a shim the next lookup cannot find. */
+        free(s->version);
+        free(s);
+        pthread_mutex_unlock(&g_state_lock);
+        return NULL;
+    }
+    TRACE("steam: interface %s -> %p", version, native);
+    pthread_mutex_unlock(&g_state_lock);
+    return s;
+}
+
+API(steam_api64, unsigned int, SteamAPI_GetHSteamUser, (void)) { return g_user; }
+
+API(steam_api64, unsigned int, SteamAPI_GetHSteamPipe, (void)) { return g_pipe; }
+
+/* ---- callbacks -------------------------------------------------------- */
+/* CCallbackBase layout on x64: vptr, uint8 m_nCallbackFlags, 3 bytes padding, int m_iCallback.
+ * The real DLL sets k_ECallbackFlagsRegistered so a destroyed callback unregisters itself. */
+typedef struct {
+    void **vtable;
+    unsigned char flags;
+    unsigned char pad[3];
+    int callback_id;
+} ccallback_base;
+
+typedef struct cb_entry {
+    void *cb;
+    int id;
+    int busy;
+    int removed;
+    int waiters;
+    pthread_t owner;
+    struct cb_entry *next;
+} cb_entry;
+
+static cb_entry *g_cbs;
+static pthread_mutex_t g_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cb_cond = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t g_run_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void cb_unlink_locked(cb_entry *e)
+{
+    cb_entry **pp = &g_cbs;
+    while (*pp && *pp != e)
+        pp = &(*pp)->next;
+    if (*pp)
+        *pp = e->next;
+    free(e);
+}
+
+API(steam_api64, void, SteamAPI_RegisterCallback, (void *cb, int id))
+{
+    if (!cb)
+        return;
+    ccallback_base *base = cb;
+    pthread_mutex_lock(&g_cb_lock);
+    cb_entry *e = g_cbs;
+    for (; e; e = e->next)
+        if (e->cb == cb) {
+            e->id = id;
+            e->removed = 0;
+            break;
+        }
+    if (!e) {
+        e = calloc(1, sizeof *e);
+        if (e) {
+            e->cb = cb;
+            e->id = id;
+            e->next = g_cbs;
+            g_cbs = e;
+        }
+    }
+    if (e)
+        base->flags |= 0x01; /* k_ECallbackFlagsRegistered */
+    pthread_mutex_unlock(&g_cb_lock);
+}
+
+API(steam_api64, void, SteamAPI_UnregisterCallback, (void *cb))
+{
+    if (!cb)
+        return;
+    ccallback_base *base = cb;
+    pthread_mutex_lock(&g_cb_lock);
+    for (cb_entry *e = g_cbs; e; e = e->next)
+        if (e->cb == cb) {
+            e->removed = 1;
+            e->waiters++;
+            /* Wait until a dispatch that already holds this callback is done; the game frees the
+             * object as soon as this returns. A callback unregistering itself must not wait. */
+            while (e->busy && !pthread_equal(e->owner, pthread_self()))
+                pthread_cond_wait(&g_cb_cond, &g_cb_lock);
+            e->waiters--;
+            if (!e->busy)
+                cb_unlink_locked(e);
+            break;
+        }
+    base->flags &= (unsigned char)~0x01;
+    pthread_mutex_unlock(&g_cb_lock);
+}
+
+static void dispatch_callback(CallbackMsg_t *msg)
+{
+    cb_entry *hits[32];
+    int nh = 0;
+    pthread_t self = pthread_self();
+
+    pthread_mutex_lock(&g_cb_lock);
+    for (cb_entry *e = g_cbs; e && nh < 32; e = e->next)
+        if (!e->removed && e->id == msg->m_iCallback) {
+            e->busy++;
+            e->owner = self;
+            hits[nh++] = e;
+        }
+    pthread_mutex_unlock(&g_cb_lock);
+
+    for (int i = 0; i < nh; i++) {
+        cb_entry *e = hits[i];
+        pthread_mutex_lock(&g_cb_lock);
+        int removed = e->removed;
+        pthread_mutex_unlock(&g_cb_lock);
+        if (!removed) {
+            ccallback_base *base = e->cb;
+            if (base->vtable && base->vtable[0])
+                ((void(STEAM_MS *)(void *, void *))base->vtable[0])(e->cb, msg->m_pubParam);
+        }
+        pthread_mutex_lock(&g_cb_lock);
+        e->busy--;
+        e->owner = (pthread_t)0;
+        /* A remover waiting in UnregisterCallback frees the entry after it wakes; freeing it here
+         * would leave that thread reading freed memory. Only the self-unregister case has no
+         * waiter and is freed by the dispatch tail. */
+        if (!e->busy && e->removed && e->waiters == 0)
+            cb_unlink_locked(e);
+        pthread_cond_broadcast(&g_cb_cond);
+        pthread_mutex_unlock(&g_cb_lock);
+    }
+}
+
+API(steam_api64, void, SteamAPI_RunCallbacks, (void))
+{
+    pthread_mutex_lock(&g_run_lock);
+    if (!g_inited || !g_client_vt) {
+        pthread_mutex_unlock(&g_run_lock);
+        return;
+    }
+    if (g_client_vt[19])
+        ((RunFrameFn)g_client_vt[19])(g_client);
+    if (!p_BGetCallback) {
+        pthread_mutex_unlock(&g_run_lock);
+        return;
+    }
+
+    CallbackMsg_t msg;
+    int call;
+    while (p_BGetCallback(g_pipe, &msg, &call)) {
+        dispatch_callback(&msg);
+        if (p_FreeLastCallback)
+            p_FreeLastCallback(g_pipe);
+    }
+    pthread_mutex_unlock(&g_run_lock);
+}
+
+API(steam_api64, void, SteamAPI_Shutdown, (void))
+{
+    pthread_mutex_lock(&g_state_lock);
+    if (!g_inited || !g_client_vt) {
+        pthread_mutex_unlock(&g_state_lock);
+        return;
+    }
+    release_pipe(g_pipe, g_user);
+    g_inited = 0;
+    g_pipe = 0;
+    g_user = 0;
+    g_steamid = 0;
+    /* The cached shims point at interfaces tied to the released pipe/user. Keep the allocations
+     * (the game may still hold the pointers) but stop serving them: a re-init fetches fresh ones. */
+    g_niface = 0;
+    g_ctx_generation++;
+    pthread_mutex_unlock(&g_state_lock);
+    /* Stop dispatching before freeing the callback list: RunCallbacks holds g_run_lock while it
+     * dereferences an entry, so taking it here makes the free exclusive. Lock order is run -> cb,
+     * the same order dispatch_callback uses. */
+    pthread_mutex_lock(&g_run_lock);
+    pthread_mutex_lock(&g_cb_lock);
+    while (g_cbs) {
+        cb_entry *e = g_cbs;
+        g_cbs = e->next;
+        free(e);
+    }
+    pthread_mutex_unlock(&g_cb_lock);
+    pthread_mutex_unlock(&g_run_lock);
+}
