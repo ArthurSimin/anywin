@@ -202,3 +202,180 @@ API(ole32, HRESULT, CoGetInterfaceAndReleaseStream, (void *stream, const GUID_M 
     ms_release(stream);
     return hr;
 }
+
+/* ======================================================================== */
+/* PROPVARIANT and the free-threaded marshaler                              */
+/* ======================================================================== */
+#define E_POINTER ((HRESULT)0x80004003)
+#define E_NOTIMPL ((HRESULT)0x80004001)
+#define DISP_E_BADVARTYPE ((HRESULT)0x80020008)
+
+enum { PVT_EMPTY = 0, PVT_NULL = 1, PVT_I2 = 2, PVT_I4 = 3, PVT_R4 = 4, PVT_R8 = 5, PVT_CY = 6, PVT_DATE = 7,
+       PVT_BSTR = 8, PVT_DISPATCH = 9, PVT_ERROR = 10, PVT_BOOL = 11, PVT_VARIANT = 12, PVT_UNKNOWN = 13,
+       PVT_DECIMAL = 14, PVT_I1 = 16, PVT_UI1 = 17, PVT_UI2 = 18, PVT_UI4 = 19, PVT_I8 = 20, PVT_UI8 = 21,
+       PVT_INT = 22, PVT_UINT = 23, PVT_LPSTR = 30, PVT_LPWSTR = 31, PVT_BLOB = 65, PVT_BLOB_OBJECT = 70,
+       PVT_CLSID = 72 };
+
+extern WCHAR *WINAPI __aw_oleaut32_SysAllocStringLen(const WCHAR *s, UINT n);
+
+/* PROPVARIANT has the VARIANT layout: vt, reserved words, then a 16-byte union.  Owning members
+ * are copied; scalar members are bit copies. */
+API(ole32, HRESULT, PropVariantCopy, (void *dest, const void *src))
+{
+    if (!dest || !src)
+        return E_INVALIDARG;
+    uint8_t *d = dest;
+    const uint8_t *s = src;
+    uint16_t vt = *(const uint16_t *)s;
+    memcpy(d, s, 8);
+    memset(d + 8, 0, 16);
+    const void *const *sp = (const void *const *)(s + 8);
+    void **dp = (void **)(d + 8);
+    switch (vt) {
+    case PVT_EMPTY:
+    case PVT_NULL:
+    case PVT_I1: case PVT_UI1: case PVT_I2: case PVT_UI2: case PVT_I4: case PVT_UI4:
+    case PVT_I8: case PVT_UI8: case PVT_INT: case PVT_UINT: case PVT_R4: case PVT_R8:
+    case PVT_BOOL: case PVT_DATE: case PVT_CY: case PVT_ERROR: case PVT_DECIMAL:
+        memcpy(d + 8, s + 8, 16);
+        return S_OK;
+    case PVT_BSTR: {
+        const WCHAR *str = *sp;
+        WCHAR *copy = str ? __aw_oleaut32_SysAllocStringLen(str, (UINT)aw_wcslen(str)) : NULL;
+        if (str && !copy)
+            return E_OUTOFMEMORY;
+        *dp = copy;
+        return S_OK;
+    }
+    case PVT_LPWSTR: {
+        const WCHAR *str = *sp;
+        if (!str)
+            return S_OK;
+        size_t n = (aw_wcslen(str) + 1) * sizeof(WCHAR);
+        WCHAR *copy = malloc(n);
+        if (!copy)
+            return E_OUTOFMEMORY;
+        memcpy(copy, str, n);
+        *dp = copy;
+        return S_OK;
+    }
+    case PVT_LPSTR: {
+        const char *str = *sp;
+        if (!str)
+            return S_OK;
+        char *copy = strdup(str);
+        if (!copy)
+            return E_OUTOFMEMORY;
+        *dp = copy;
+        return S_OK;
+    }
+    case PVT_CLSID: {
+        const GUID_M *g = *sp;
+        if (!g)
+            return S_OK;
+        GUID_M *copy = malloc(sizeof *copy);
+        if (!copy)
+            return E_OUTOFMEMORY;
+        *copy = *g;
+        *dp = copy;
+        return S_OK;
+    }
+    case PVT_BLOB:
+    case PVT_BLOB_OBJECT: { /* {ULONG cb; BYTE *pBlobData} */
+        uint32_t cb = *(const uint32_t *)(s + 8);
+        uint8_t *data = NULL;
+        if (cb) {
+            data = malloc(cb);
+            if (!data)
+                return E_OUTOFMEMORY;
+            const uint8_t *from = *(const uint8_t *const *)(s + 16);
+            if (from)
+                memcpy(data, from, cb);
+            else
+                memset(data, 0, cb);
+        }
+        *(uint32_t *)(d + 8) = cb;
+        *(uint8_t **)(d + 16) = data;
+        return S_OK;
+    }
+    case PVT_UNKNOWN:
+    case PVT_DISPATCH: {
+        uintptr_t unk = (uintptr_t)*sp;
+        if (unk) {
+            void **vtbl = *(void ***)unk;
+            ((ULONG(WINAPI *)(void *))vtbl[1])((void *)unk); /* IUnknown::AddRef */
+        }
+        *(void **)(d + 8) = (void *)unk;
+        return S_OK;
+    }
+    default:
+        return DISP_E_BADVARTYPE;
+    }
+}
+
+/* One apartment exists here, so no interface ever needs marshalling.  The object still has to
+ * behave like the one callers aggregate with: IUnknown and IMarshal, with the marshal methods
+ * reporting that no marshalling is available instead of pretending to have sent anything. */
+typedef struct {
+    const void **vtbl;
+    LONG refs;
+} ftm;
+
+#define IID_UNKNOWN {0, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}}
+#define IID_IMARSHAL {0x3, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}}
+
+static HRESULT WINAPI ftm_qi(void *self, const GUID_M *iid, void **out)
+{
+    static const GUID_M iid_unknown = IID_UNKNOWN;
+    static const GUID_M iid_marshal = IID_IMARSHAL;
+    if (!out)
+        return E_POINTER;
+    if (iid && (!memcmp(iid, &iid_unknown, sizeof *iid) || !memcmp(iid, &iid_marshal, sizeof *iid))) {
+        *out = self;
+        ((ftm *)self)->refs++;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI ftm_addref(void *self) { return (ULONG)++((ftm *)self)->refs; }
+
+static ULONG WINAPI ftm_release(void *self)
+{
+    LONG n = --((ftm *)self)->refs;
+    if (!n)
+        free(self);
+    return (ULONG)n;
+}
+
+static HRESULT WINAPI ftm_unavailable(void) { return E_NOTIMPL; }
+
+static const void *ftm_vtbl[] = {
+    (const void *)ftm_qi,
+    (const void *)ftm_addref,
+    (const void *)ftm_release,
+    (const void *)ftm_unavailable, /* IMarshal::GetUnmarshalClass */
+    (const void *)ftm_unavailable, /* GetMarshalSizeMax */
+    (const void *)ftm_unavailable, /* MarshalInterface */
+    (const void *)ftm_unavailable, /* UnmarshalInterface */
+    (const void *)ftm_unavailable, /* ReleaseMarshalData */
+    (const void *)ftm_unavailable, /* DisconnectObject */
+};
+
+API(ole32, HRESULT, CoCreateFreeThreadedMarshaler, (void *outer, void **out))
+{
+    if (!out)
+        return E_POINTER;
+    if (outer) { /* the documented answer for an aggregating caller */
+        *out = NULL;
+        return E_INVALIDARG;
+    }
+    ftm *m = calloc(1, sizeof *m);
+    if (!m)
+        return E_OUTOFMEMORY;
+    m->vtbl = ftm_vtbl;
+    m->refs = 1;
+    *out = m;
+    return S_OK;
+}

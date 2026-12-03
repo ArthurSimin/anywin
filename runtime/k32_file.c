@@ -386,6 +386,57 @@ API(kernel32, DWORD, GetTempPathA, (DWORD len, char *buf))
     return r;
 }
 
+/* ---- windows directory (wide) and temporary names --------------------------------------- */
+API(kernel32, UINT, GetWindowsDirectoryW, (WCHAR *buf, UINT len))
+{
+    static const char dir[] = "C:\\Windows";
+    UINT need = (UINT)sizeof dir; /* with the terminating NUL */
+    if (!buf || len < need)
+        return need;
+    for (UINT i = 0; i < need; i++)
+        buf[i] = (WCHAR)(unsigned char)dir[i];
+    return need - 1;
+}
+
+/* ReplaceFileW: the replacement takes the place of the replaced file; with a backup name the old
+ * file is renamed to it first, and if the replacement cannot be moved the original is restored. */
+API(kernel32, BOOL, ReplaceFileW,
+    (const WCHAR *replaced, const WCHAR *replacement, const WCHAR *backup, DWORD flags, void *exclude,
+     void *reserved))
+{
+    (void)flags;
+    (void)exclude;
+    (void)reserved;
+    if (!replaced || !replacement) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    char *from = aw_unix_pathW(replaced), *to = aw_unix_pathW(replacement);
+    char *bak = backup ? aw_unix_pathW(backup) : NULL;
+    BOOL ok = FALSE;
+    if (!from || !to) {
+        aw_set_last_error(8);
+        goto out;
+    }
+    if (bak && rename(from, bak) != 0 && errno != ENOENT) {
+        aw_set_last_error(aw_errno_to_win(errno));
+        goto out;
+    }
+    if (rename(to, from) != 0) {
+        int e = errno;
+        if (bak)
+            rename(bak, from); /* the replace did not happen: put the original back */
+        aw_set_last_error(aw_errno_to_win(e));
+        goto out;
+    }
+    ok = TRUE;
+out:
+    free(from);
+    free(to);
+    free(bak);
+    return ok;
+}
+
 /* GetTempFileName: path\<up to 3 prefix chars><hex>.tmp.  unique == 0: a free number is chosen and the
  * file is created (empty); otherwise only the name is built.  Returns the number used, 0 on failure. */
 HANDLE WINAPI __aw_kernel32_CreateFileW(const WCHAR *name, DWORD access, DWORD share, void *sa, DWORD disp,

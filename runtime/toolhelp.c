@@ -10,6 +10,7 @@
 
 #define TH32CS_SNAPPROCESS 0x00000002u
 #define TH32CS_SNAPMODULE 0x00000008u
+#define TH32CS_SNAPTHREAD 0x00000004u
 #define ERR_INVALID_HANDLE 6
 #define ERR_NO_MORE_FILES 18
 #define ERR_INSUFFICIENT_BUFFER 122
@@ -31,9 +32,15 @@ struct procinfo {
     char name[260];
 };
 
+/* one snapshot: the processes (TH32CS_SNAPPROCESS) and / or the threads (TH32CS_SNAPTHREAD) */
+struct thentry {
+    DWORD tid, pid;
+};
 struct procsnap {
     DWORD n, pos;
     struct procinfo *v;
+    DWORD tn, tpos;
+    struct thentry *tv;
 };
 
 static int numeric(const char *s)
@@ -83,6 +90,55 @@ static void read_name(struct procinfo *pi)
     fclose(f);
 }
 
+/* ---- thread snapshots: the threads the kernel has for each process ---------------------- */
+static void thread_snapshot(struct procsnap *s)
+{
+    DIR *d = opendir("/proc");
+    if (!d)
+        return;
+    DWORD cap = 0;
+    struct dirent *pe;
+    while ((pe = readdir(d))) {
+        if (!numeric(pe->d_name))
+            continue;
+        char path[300];
+        snprintf(path, sizeof path, "/proc/%s/task", pe->d_name);
+        DIR *td = opendir(path);
+        if (!td)
+            continue;
+        DWORD pid = (DWORD)strtoul(pe->d_name, NULL, 10);
+        struct dirent *te;
+        while ((te = readdir(td))) {
+            if (!numeric(te->d_name))
+                continue;
+            if (s->tn == cap) {
+                DWORD nc = cap ? cap * 2 : 256;
+                struct thentry *nv = realloc(s->tv, nc * sizeof *nv);
+                if (!nv)
+                    break;
+                s->tv = nv;
+                cap = nc;
+            }
+            s->tv[s->tn].tid = (DWORD)strtoul(te->d_name, NULL, 10);
+            s->tv[s->tn].pid = pid;
+            s->tn++;
+        }
+        closedir(td);
+    }
+    closedir(d);
+}
+
+/* CloseHandle of an H_SNAP object (sync.c) */
+void aw_snapshot_free(void *p)
+{
+    struct procsnap *s = p;
+    if (!s)
+        return;
+    free(s->v);
+    free(s->tv);
+    free(s);
+}
+
 static struct procsnap *process_snapshot(void)
 {
     struct procsnap *s = calloc(1, sizeof *s);
@@ -114,18 +170,19 @@ static struct procsnap *process_snapshot(void)
 API(kernel32, HANDLE, CreateToolhelp32Snapshot, (DWORD flags, DWORD pid))
 {
     (void)pid;
-    if (flags & TH32CS_SNAPPROCESS) {
-        struct procsnap *s = process_snapshot();
+    if (flags & (TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD)) {
+        struct procsnap *s = (flags & TH32CS_SNAPPROCESS) ? process_snapshot() : calloc(1, sizeof *s);
         if (!s) {
             aw_set_last_error(8);
             return INVALID_HANDLE_VALUE;
         }
+        if (flags & TH32CS_SNAPTHREAD)
+            thread_snapshot(s);
         aw_object *o = aw_object_new(H_SNAP);
         *aw_obj_ext(o) = s;
         HANDLE h = aw_handle_alloc(H_SNAP, o);
         if (!h) {
-            free(s->v);
-            free(s);
+            aw_snapshot_free(s);
             free(o);
             return INVALID_HANDLE_VALUE;
         }
@@ -297,4 +354,55 @@ API(kernel32, BOOL, Process32FirstW, (HANDLE snap, PROCESSENTRY32W_L2 *e))
 API(kernel32, BOOL, Process32NextW, (HANDLE snap, PROCESSENTRY32W_L2 *e))
 {
     return proc_next(snap, e ? e->dwSize : 0, sizeof(PROCESSENTRY32W_L2), e, e ? e->szExeFile : NULL, NULL);
+}
+
+/* ---- THREADENTRY32 --------------------------------------------------------------------- */
+typedef struct {
+    DWORD dwSize, cntUsage, th32ThreadID, th32OwnerProcessID;
+    LONG tpBasePri, tpDeltaPri, dwFlags;
+} THREADENTRY32_L;
+_Static_assert(sizeof(THREADENTRY32_L) == 28, "THREADENTRY32 layout");
+
+/* Both calls walk the snapshot's thread list; `tpos` is the cursor. */
+static BOOL thread_next(struct procsnap *s, DWORD size, THREADENTRY32_L *e)
+{
+    if (!e || size < sizeof *e) {
+        aw_set_last_error(ERR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (s->tpos >= s->tn) {
+        aw_set_last_error(ERR_NO_MORE_FILES);
+        return FALSE;
+    }
+    DWORD tid = s->tv[s->tpos].tid, pid = s->tv[s->tpos].pid;
+    s->tpos++;
+    DWORD keep = e->dwSize;
+    memset(e, 0, sizeof *e);
+    e->dwSize = keep;
+    e->cntUsage = 1;
+    e->th32ThreadID = tid;
+    e->th32OwnerProcessID = pid;
+    e->tpBasePri = 8; /* NORMAL_PRIORITY_CLASS base priority, as the process entries report */
+    return TRUE;
+}
+
+API(kernel32, BOOL, Thread32First, (HANDLE snap, THREADENTRY32_L *e))
+{
+    struct procsnap *s = snap_get(snap);
+    if (!s) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return FALSE;
+    }
+    s->tpos = 0;
+    return thread_next(s, e ? e->dwSize : 0, e);
+}
+
+API(kernel32, BOOL, Thread32Next, (HANDLE snap, THREADENTRY32_L *e))
+{
+    struct procsnap *s = snap_get(snap);
+    if (!s) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return FALSE;
+    }
+    return thread_next(s, e ? e->dwSize : 0, e);
 }

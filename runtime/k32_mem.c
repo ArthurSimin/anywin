@@ -367,3 +367,23 @@ int aw_vmem_protect(uintptr_t addr, size_t size, DWORD prot, DWORD *old)
     pthread_mutex_unlock(&vlock);
     return res;
 }
+
+/* ---- HeapQueryInformation ---------------------------------------------------------------- */
+/* Heaps here are the malloc arena (GetProcessHeap) or NT heaps, and neither is a low-fragmentation
+ * heap, so HeapCompatibilityInformation answers 0.  A NULL heap means the process heap. */
+API(kernel32, BOOL, HeapQueryInformation, (HANDLE heap, int cls, void *info, SIZE_T len, SIZE_T *ret))
+{
+    (void)heap;
+    if (!info || len < sizeof(ULONG)) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (cls == 0 /* HeapCompatibilityInformation */) {
+        *(ULONG *)info = 0;
+        if (ret)
+            *ret = sizeof(ULONG);
+        return TRUE;
+    }
+    aw_set_last_error(ERR_INVALID_PARAMETER);
+    return FALSE;
+}

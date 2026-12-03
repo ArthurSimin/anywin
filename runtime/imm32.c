@@ -40,3 +40,28 @@ API(imm32, BOOL, ImmSetCompositionWindow, (HANDLE himc, void *cf))
     (void)cf;
     return FALSE;
 }
+
+/* There is no input method to associate with the window, so the association state is already the
+ * one the caller asks for; the call still validates the window like Windows does. */
+API(imm32, BOOL, ImmAssociateContextEx, (HWND hwnd, HANDLE himc, DWORD flags))
+{
+    (void)himc;
+    (void)flags;
+    if (!aw_hwnd_valid(hwnd)) {
+        aw_set_last_error(1400); /* ERROR_INVALID_WINDOW_HANDLE */
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* No input context exists (ImmGetContext returns NULL), so there is no conversion status. */
+API(imm32, BOOL, ImmGetConversionStatus, (HANDLE himc, DWORD *conversion, DWORD *sentence))
+{
+    (void)himc;
+    if (conversion)
+        *conversion = 0;
+    if (sentence)
+        *sentence = 0;
+    aw_set_last_error(6); /* ERROR_INVALID_HANDLE */
+    return FALSE;
+}

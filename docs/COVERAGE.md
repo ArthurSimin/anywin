@@ -6,10 +6,10 @@ Inventory: **Microsoft.Windows.SDK.Win32Metadata 71.0.45-preview** ([release](ht
 
 | Metric | Implemented | Total | Coverage |
 |---|---:|---:|---:|
-| Windows APIs | 1,856 | 18,319 | 10.13% |
-| Windows APIs in started modules | 1,856 | 8,890 | 20.88% |
-| Sample-program imports | 1,873 | 1,874 | 99.95% |
-| Runtime exports (including C runtime) | 3,296 | 3,296 | 100.00% |
+| Windows APIs | 1,888 | 18,319 | 10.31% |
+| Windows APIs in started modules | 1,888 | 8,949 | 21.10% |
+| Sample-program imports | 1,874 | 1,874 | 100.00% |
+| Runtime exports (including C runtime) | 3,328 | 3,328 | 100.00% |
 
 The first map section is the full Win32 inventory. The second zooms in on the modules where anywin has started. Green means an implementation exists in the runtime; grey means the function is known but not implemented. The third section is the union of imports across the sample programs, so it answers a different question: whether those particular programs can resolve everything they import.
 
@@ -17,34 +17,35 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 
 | Module | Windows APIs | Implemented | Coverage |
 |---|---:|---:|---:|
-| `kernel32` | 1585 | 511 | 32.2% |
-| `user32` | 780 | 361 | 46.3% |
+| `kernel32` | 1585 | 518 | 32.7% |
+| `user32` | 780 | 369 | 47.3% |
 | `opengl32` | 355 | 355 | 100.0% |
 | `gdi32` | 431 | 98 | 22.7% |
 | `advapi32` | 624 | 94 | 15.1% |
 | `gdiplus` | 629 | 91 | 14.5% |
-| `ws2_32` | 160 | 72 | 45.0% |
-| `winmm` | 176 | 62 | 35.2% |
-| `crypt32` | 229 | 28 | 12.2% |
-| `hid` | 45 | 20 | 44.4% |
-| `ole32` | 319 | 18 | 5.6% |
+| `ws2_32` | 160 | 73 | 45.6% |
+| `winmm` | 176 | 64 | 36.4% |
+| `crypt32` | 229 | 30 | 13.1% |
+| `hid` | 45 | 22 | 48.9% |
+| `ole32` | 319 | 20 | 6.3% |
 | `shell32` | 257 | 18 | 7.0% |
 | `winspool` | 172 | 13 | 7.6% |
 | `secur32` | 89 | 13 | 14.6% |
+| `imm32` | 82 | 13 | 15.8% |
 | `setupapi` | 334 | 12 | 3.6% |
-| `imm32` | 82 | 11 | 13.4% |
 | `dbghelp` | 217 | 10 | 4.6% |
 | `rpcrt4` | 447 | 8 | 1.8% |
-| `oleaut32` | 405 | 7 | 1.7% |
+| `oleaut32` | 405 | 8 | 2.0% |
 | `iphlpapi` | 207 | 7 | 3.4% |
 | `dwmapi` | 31 | 7 | 22.6% |
 | `comdlg32` | 21 | 7 | 33.3% |
 | `version` | 14 | 6 | 42.9% |
 | `xinput1_4` | 7 | 6 | 85.7% |
 | `comctl32` | 115 | 5 | 4.3% |
+| `winhttp` | 59 | 4 | 6.8% |
 | `usp10` | 40 | 4 | 10.0% |
+| `shlwapi` | 360 | 3 | 0.8% |
 | `cfgmgr32` | 239 | 3 | 1.3% |
-| `shlwapi` | 360 | 2 | 0.6% |
 | `dnsapi` | 65 | 2 | 3.1% |
 | `propsys` | 218 | 1 | 0.5% |
 | `ntdll` | 72 | 1 | 1.4% |
@@ -93,7 +94,6 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `wlanapi` | 60 | 0 | 0.0% |
 | `clfsw32` | 59 | 0 | 0.0% |
 | `computecore` | 59 | 0 | 0.0% |
-| `winhttp` | 59 | 0 | 0.0% |
 | `winfax` | 56 | 0 | 0.0% |
 | `winbio` | 55 | 0 | 0.0% |
 | `glu32` | 52 | 0 | 0.0% |
@@ -375,7 +375,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/advapi32_crypt_probe.exe` | 63 | 63 | 100.0% |
 | `build/bench_cpu.exe` | 48 | 48 | 100.0% |
 | `build/core_clip_probe.exe` | 78 | 78 | 100.0% |
-| `build/core_combo.exe` | 73 | 72 | 98.6% |
+| `build/core_combo.exe` | 73 | 73 | 100.0% |
 | `build/core_console_io_probe.exe` | 58 | 58 | 100.0% |
 | `build/core_dialog.exe` | 67 | 67 | 100.0% |
 | `build/core_env.exe` | 20 | 20 | 100.0% |
@@ -447,10 +447,6 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `fogocruzado/main.exe` | 611 | 611 | 100.0% |
 | `todo.exe` | 108 | 108 | 100.0% |
 
-## Missing sample imports
-
-| Module | Function |
-|---|---|
-| `user32` | `wsprintfW` |
+No sample-program import is missing from the runtime.
 
 Regenerate with `make coverage` (after `make` and, for the full sample set, `make test`). The inventory snapshot is [`tools/coverage/data/win32api.json`](../tools/coverage/data/win32api.json); the sample-program import snapshot is [`tools/coverage/data/corpus.json`](../tools/coverage/data/corpus.json).

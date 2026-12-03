@@ -104,3 +104,22 @@ API(ws2_32, uintptr_t, WSASocketA, (int af, int type, int protocol, void *info, 
 {
     return __aw_ws2_32_WSASocketW(af, type, protocol, info, group, flags);
 }
+
+/* {ULONG len; char *buf} */
+typedef struct {
+    DWORD len;
+    char *buf;
+} WSABUF_L;
+
+extern int WINAPI __aw_ws2_32_send(uintptr_t s, const char *buf, int len, int flags);
+extern int WINAPI __aw_ws2_32_shutdown(uintptr_t s, int how);
+
+/* Sends the optional buffer, then shuts the sending direction down (SD_SEND). */
+API(ws2_32, int, WSASendDisconnect, (uintptr_t s, const WSABUF_L *buffer))
+{
+    if (buffer && buffer->len && buffer->buf) {
+        if (__aw_ws2_32_send(s, buffer->buf, (int)buffer->len, 0) < 0)
+            return -1;
+    }
+    return __aw_ws2_32_shutdown(s, 1 /* SD_SEND */);
+}

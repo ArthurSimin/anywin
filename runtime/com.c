@@ -43,7 +43,7 @@ API(ole32, HRESULT, CoCreateGuid, (void *out))
         fclose(f);
     if (n != sizeof b)
         return ((HRESULT)0x80004005u); /* E_FAIL */
-    b[6] = (uint8_t)((b[6] & 0x0F) | 0x40);
+    b[7] = (uint8_t)((b[7] & 0x0F) | 0x40); /* Data3 is little-endian: its version nibble is in byte 7 */
     b[8] = (uint8_t)((b[8] & 0x3F) | 0x80);
     memcpy(out, b, sizeof b);
     return S_OK;

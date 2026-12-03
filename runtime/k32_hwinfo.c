@@ -293,3 +293,187 @@ API(kernel32, BOOL, GetPhysicallyInstalledSystemMemory, (uint64_t * kb))
     *kb = (v + 1023) / 1024 * 1024;
     return TRUE;
 }
+
+/* ---- GetLogicalProcessorInformationEx --------------------------------------------------- */
+/* SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX entries: an 8-byte header {Relationship, Size}, then
+ *   PROCESSOR_RELATIONSHIP  Flags@8 EfficiencyClass@9 GroupCount@30 GROUP_AFFINITY@32        48 bytes
+ *   NUMA_NODE_RELATIONSHIP  NodeNumber@8 GroupCount@30 GROUP_AFFINITY@32                     48 bytes
+ *   CACHE_RELATIONSHIP      Level@8 Associativity@9 LineSize@10 CacheSize@12 Type@16
+ *                           GroupCount@38 GROUP_AFFINITY@40                                 56 bytes
+ *   GROUP_RELATIONSHIP      MaximumGroupCount@8 ActiveGroupCount@10, then one
+ *                           PROCESSOR_GROUP_INFO@32 {MaximumProcessorCount, ActiveProcessorCount,
+ *                           Reserved[38], ActiveProcessorMask@+40}                          80 bytes
+ * (GROUP_AFFINITY = {Mask, Group, Reserved[3]}, 16 bytes.)  Every entry is zeroed first.  One
+ * processor group is presented, so processors past the 64th are not described, as in the non-Ex
+ * call above. */
+#define REL_CORE 0
+#define REL_NUMA 1
+#define REL_CACHE 2
+#define REL_PACKAGE 3
+#define REL_GROUP 4
+#define REL_ALL 0xffff
+#define REL_ENTRY 48
+#define CACHE_ENTRY 56
+#define GROUP_ENTRY 80
+
+static uint64_t cpus_mask(void)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1)
+        n = 1;
+    if (n > 64)
+        n = 64;
+    return n >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << n) - 1);
+}
+
+static uint8_t *entry(uint8_t *p, DWORD off, DWORD rel, DWORD size)
+{
+    uint8_t *e = p + off;
+    memset(e, 0, size);
+    *(DWORD *)(e + 0) = rel;
+    *(DWORD *)(e + 4) = size;
+    return e;
+}
+
+static void affinity(uint8_t *e, DWORD count_off, uint64_t mask)
+{
+    *(WORD *)(e + count_off) = 1;            /* GroupCount */
+    *(uint64_t *)(e + count_off + 2) = mask; /* GROUP_AFFINITY.Mask; Group 0 */
+}
+
+/* the logical processors of cpu's physical core (its SMT siblings) */
+static uint64_t core_mask(int cpu)
+{
+    char path[96], list[256];
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+    uint64_t m = read_text(path, list, sizeof list) == 0 ? parse_cpulist(list) : 0;
+    return m ? m : 1ull << cpu;
+}
+
+/* one entry per physical core, LTP_PC_SMT when it runs more than one logical processor */
+static DWORD emit_cores(uint8_t *p, DWORD off)
+{
+    uint64_t all = cpus_mask(), done = 0;
+    for (int cpu = 0; cpu < 64; cpu++) {
+        if (!(all & (1ull << cpu)) || (done & (1ull << cpu)))
+            continue;
+        uint64_t m = core_mask(cpu) & all;
+        done |= m;
+        if (p) {
+            uint8_t *e = entry(p, off, REL_CORE, REL_ENTRY);
+            e[8] = __builtin_popcountll(m) > 1; /* Flags: LTP_PC_SMT */
+            affinity(e, 30, m);
+        }
+        off += REL_ENTRY;
+    }
+    return off;
+}
+
+static DWORD emit_numa_or_package(uint8_t *p, DWORD off, DWORD rel)
+{
+    if (p)
+        affinity(entry(p, off, rel, REL_ENTRY), 30, cpus_mask()); /* node 0 / one package: every CPU */
+    return off + REL_ENTRY;
+}
+
+static DWORD emit_group(uint8_t *p, DWORD off)
+{
+    if (p) {
+        uint8_t *e = entry(p, off, REL_GROUP, GROUP_ENTRY);
+        uint64_t m = cpus_mask();
+        *(WORD *)(e + 8) = 1;                                 /* MaximumGroupCount */
+        *(WORD *)(e + 10) = 1;                                /* ActiveGroupCount */
+        e[32] = e[33] = (uint8_t)__builtin_popcountll(m);    /* Maximum / ActiveProcessorCount */
+        *(uint64_t *)(e + 72) = m;                            /* ActiveProcessorMask */
+    }
+    return off + GROUP_ENTRY;
+}
+
+static int read_num(const char *path, long *v)
+{
+    char b[64];
+    if (read_text(path, b, sizeof b) != 0)
+        return 0;
+    *v = strtol(b, NULL, 10);
+    return 1;
+}
+
+/* The caches, from /sys: each distinct (level, type, sharing set) once, walking every CPU's caches. */
+static DWORD emit_caches(uint8_t *p, DWORD off)
+{
+    struct { long level; int type; uint64_t mask; } seen[256];
+    int nseen = 0;
+    uint64_t all = cpus_mask();
+    for (int cpu = 0; cpu < 64; cpu++) {
+        if (!(all & (1ull << cpu)))
+            continue;
+        for (int idx = 0; idx < 8; idx++) {
+            char path[112], type[32] = {0}, sz[32] = {0}, shared[256] = {0};
+            long level = 0, line = 0, ways = 0;
+#define CACHE_FILE(name) (snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/" name, cpu, idx), path)
+            if (!read_num(CACHE_FILE("level"), &level) || read_text(CACHE_FILE("type"), type, sizeof type) ||
+                read_text(CACHE_FILE("size"), sz, sizeof sz) ||
+                read_text(CACHE_FILE("shared_cpu_list"), shared, sizeof shared))
+                continue;
+            read_num(CACHE_FILE("coherency_line_size"), &line);
+            read_num(CACHE_FILE("ways_of_associativity"), &ways);
+#undef CACHE_FILE
+            int ctype = !strcmp(type, "Data") ? 2 : !strcmp(type, "Instruction") ? 1 : 0; /* CacheData / Instruction / Unified */
+            uint64_t mask = parse_cpulist(shared) & all;
+            if (!mask)
+                mask = 1ull << cpu;
+            int dup = 0;
+            for (int k = 0; k < nseen && !dup; k++)
+                dup = seen[k].level == level && seen[k].type == ctype && seen[k].mask == mask;
+            if (dup || nseen == (int)(sizeof seen / sizeof *seen))
+                continue;
+            seen[nseen].level = level;
+            seen[nseen].type = ctype;
+            seen[nseen].mask = mask;
+            nseen++;
+            if (p) {
+                uint8_t *e = entry(p, off, REL_CACHE, CACHE_ENTRY);
+                e[8] = (uint8_t)level;
+                e[9] = ways > 0 && ways < 255 ? (uint8_t)ways : 0xFF; /* 0xFF: fully associative */
+                *(WORD *)(e + 10) = (WORD)(line > 0 ? line : 64);
+                *(DWORD *)(e + 12) = parse_size(sz);
+                *(DWORD *)(e + 16) = (DWORD)ctype;
+                affinity(e, 38, mask);
+            }
+            off += CACHE_ENTRY;
+        }
+    }
+    return off;
+}
+
+/* Emits every relationship in `rel`; with p == NULL only the size is accumulated. */
+static DWORD emit_relations(DWORD rel, uint8_t *p, DWORD off)
+{
+    if (rel == REL_ALL || rel == REL_CORE)
+        off = emit_cores(p, off);
+    if (rel == REL_ALL || rel == REL_NUMA)
+        off = emit_numa_or_package(p, off, REL_NUMA);
+    if (rel == REL_ALL || rel == REL_CACHE)
+        off = emit_caches(p, off);
+    if (rel == REL_ALL || rel == REL_PACKAGE)
+        off = emit_numa_or_package(p, off, REL_PACKAGE);
+    if (rel == REL_ALL || rel == REL_GROUP)
+        off = emit_group(p, off);
+    return off;
+}
+
+API(kernel32, BOOL, GetLogicalProcessorInformationEx, (DWORD rel, void *buf, DWORD *len))
+{
+    if (!len || (rel != REL_ALL && rel > REL_GROUP)) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD need = emit_relations(rel, NULL, 0);
+    if (!buf || *len < need) {
+        *len = need;
+        aw_set_last_error(ERR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    *len = emit_relations(rel, buf, 0);
+    return TRUE;
+}

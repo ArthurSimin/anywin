@@ -893,3 +893,126 @@ API(user32, UINT, SendInput, (UINT count, const INPUT_L *inputs, int size))
     }
     return count;
 }
+
+/* ====================================================================== */
+/* foreground permission, drag detection and key names                    */
+/* ====================================================================== */
+#define ERR_INVALID_PARAMETER 87
+extern DWORD WINAPI __aw_kernel32_Sleep(DWORD ms);
+extern int WINAPI __aw_user32_GetSystemMetrics(int idx);
+
+API(user32, BOOL, AllowSetForegroundWindow, (DWORD pid))
+{
+    (void)pid;
+    return TRUE; /* this process may always take the foreground here */
+}
+
+/* DragDetect: a modal loop over the mouse messages (which also keeps the input state current) until
+ * the pointer leaves the SM_CXDRAG x SM_CYDRAG rectangle around pt (screen coordinates): TRUE, a drag;
+ * or the left button is released or Esc pressed: FALSE. */
+extern BOOL WINAPI __aw_user32_PeekMessageW(MSG *m, HWND h, UINT lo, UINT hi, UINT rm);
+
+API(user32, BOOL, DragDetect, (HWND hwnd, POINT pt))
+{
+    (void)hwnd;
+    if (!(aw_key_live[VK_LBUTTON] & 0x80))
+        return FALSE;
+    int cx = __aw_user32_GetSystemMetrics(68 /* SM_CXDRAG */);
+    int cy = __aw_user32_GetSystemMetrics(69 /* SM_CYDRAG */);
+    if (cx <= 0)
+        cx = 4;
+    if (cy <= 0)
+        cy = 4;
+    for (;;) {
+        MSG m;
+        while (__aw_user32_PeekMessageW(&m, NULL, 0x200 /* WM_MOUSEFIRST */, 0x20E /* WM_MOUSELAST */, 1 /* PM_REMOVE */))
+            if (m.message == 0x202 /* WM_LBUTTONUP */)
+                return FALSE;
+        if (__aw_user32_PeekMessageW(&m, NULL, 0x100 /* WM_KEYDOWN */, 0x100, 0 /* PM_NOREMOVE */) &&
+            m.wParam == 0x1B /* VK_ESCAPE */) {
+            __aw_user32_PeekMessageW(&m, NULL, 0x100, 0x100, 1);
+            return FALSE;
+        }
+        if (!(aw_key_live[VK_LBUTTON] & 0x80))
+            return FALSE;
+        POINT now;
+        if (!__aw_user32_GetCursorPos(&now))
+            return FALSE;
+        if (now.x < pt.x - cx || now.x > pt.x + cx || now.y < pt.y - cy || now.y > pt.y + cy)
+            return TRUE;
+        __aw_kernel32_Sleep(5);
+    }
+}
+
+API(user32, BOOL, GetKeyboardLayoutNameW, (WCHAR *name))
+{
+    static const char klid[] = "00000409"; /* en-US */
+    if (!name) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    for (int i = 0; i < (int)sizeof klid; i++)
+        name[i] = (WCHAR)(unsigned char)klid[i];
+    return TRUE;
+}
+
+/* Key names of the en-US layout by PC set-1 scancode (bits 16-23 of the key message's lParam);
+ * `ext` is the E0 prefix (bit 24): the same scancode names another key with it. */
+typedef struct {
+    BYTE sc, ext;
+    const char *name;
+} keyname;
+
+static const keyname key_names[] = {
+    {0x01, 0, "Esc"}, {0x02, 0, "1"}, {0x03, 0, "2"}, {0x04, 0, "3"}, {0x05, 0, "4"}, {0x06, 0, "5"},
+    {0x07, 0, "6"}, {0x08, 0, "7"}, {0x09, 0, "8"}, {0x0A, 0, "9"}, {0x0B, 0, "0"}, {0x0C, 0, "-"},
+    {0x0D, 0, "="}, {0x0E, 0, "Backspace"}, {0x0F, 0, "Tab"}, {0x10, 0, "Q"}, {0x11, 0, "W"}, {0x12, 0, "E"},
+    {0x13, 0, "R"}, {0x14, 0, "T"}, {0x15, 0, "Y"}, {0x16, 0, "U"}, {0x17, 0, "I"}, {0x18, 0, "O"},
+    {0x19, 0, "P"}, {0x1A, 0, "["}, {0x1B, 0, "]"}, {0x1C, 0, "Enter"}, {0x1C, 1, "Num Enter"},
+    {0x1D, 0, "Ctrl"}, {0x1D, 1, "Right Ctrl"}, {0x1E, 0, "A"}, {0x1F, 0, "S"}, {0x20, 0, "D"},
+    {0x21, 0, "F"}, {0x22, 0, "G"}, {0x23, 0, "H"}, {0x24, 0, "J"}, {0x25, 0, "K"}, {0x26, 0, "L"},
+    {0x27, 0, ";"}, {0x28, 0, "'"}, {0x29, 0, "`"}, {0x2A, 0, "Shift"}, {0x2B, 0, "\\"}, {0x2C, 0, "Z"},
+    {0x2D, 0, "X"}, {0x2E, 0, "C"}, {0x2F, 0, "V"}, {0x30, 0, "B"}, {0x31, 0, "N"}, {0x32, 0, "M"},
+    {0x33, 0, ","}, {0x34, 0, "."}, {0x35, 0, "/"}, {0x35, 1, "Num /"}, {0x36, 0, "Right Shift"},
+    {0x37, 0, "Num *"}, {0x37, 1, "Prnt Scrn"}, {0x38, 0, "Alt"}, {0x38, 1, "Right Alt"}, {0x39, 0, "Space"},
+    {0x3A, 0, "Caps Lock"}, {0x3B, 0, "F1"}, {0x3C, 0, "F2"}, {0x3D, 0, "F3"}, {0x3E, 0, "F4"},
+    {0x3F, 0, "F5"}, {0x40, 0, "F6"}, {0x41, 0, "F7"}, {0x42, 0, "F8"}, {0x43, 0, "F9"}, {0x44, 0, "F10"},
+    {0x45, 0, "Pause"}, {0x45, 1, "Num Lock"}, {0x46, 0, "Scroll Lock"}, {0x46, 1, "Break"},
+    {0x47, 0, "Num 7"}, {0x47, 1, "Home"}, {0x48, 0, "Num 8"}, {0x48, 1, "Up"}, {0x49, 0, "Num 9"},
+    {0x49, 1, "Page Up"}, {0x4A, 0, "Num -"}, {0x4B, 0, "Num 4"}, {0x4B, 1, "Left"}, {0x4C, 0, "Num 5"},
+    {0x4D, 0, "Num 6"}, {0x4D, 1, "Right"}, {0x4E, 0, "Num +"}, {0x4F, 0, "Num 1"}, {0x4F, 1, "End"},
+    {0x50, 0, "Num 2"}, {0x50, 1, "Down"}, {0x51, 0, "Num 3"}, {0x51, 1, "Page Down"}, {0x52, 0, "Num 0"},
+    {0x52, 1, "Insert"}, {0x53, 0, "Num Del"}, {0x53, 1, "Delete"}, {0x54, 0, "Sys Req"}, {0x56, 0, "\\"},
+    {0x57, 0, "F11"}, {0x58, 0, "F12"}, {0x5B, 1, "Left Windows"}, {0x5C, 1, "Right Windows"},
+    {0x5D, 1, "Application"},
+};
+
+API(user32, int, GetKeyNameTextW, (LONG lParam, WCHAR *buf, int cch))
+{
+    if (!buf || cch <= 0) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return 0;
+    }
+    BYTE sc = (BYTE)(lParam >> 16);
+    int ext = (lParam >> 24) & 1;
+    const keyname *k = NULL;
+    for (size_t i = 0; i < sizeof key_names / sizeof *key_names && !k; i++)
+        if (key_names[i].sc == sc && key_names[i].ext == ext)
+            k = &key_names[i];
+    for (size_t i = 0; i < sizeof key_names / sizeof *key_names && !k; i++)
+        if (key_names[i].sc == sc && !key_names[i].ext)
+            k = &key_names[i];
+    if (!k) {
+        buf[0] = 0;
+        return 0;
+    }
+    const char *name = k->name;
+    if ((lParam & (1 << 25)) && !strncmp(name, "Right ", 6) && /* "don't care" bit: Ctrl, Shift, Alt */
+        (!strcmp(name + 6, "Ctrl") || !strcmp(name + 6, "Shift") || !strcmp(name + 6, "Alt")))
+        name += 6;
+    int n = 0;
+    for (; name[n] && n + 1 < cch; n++)
+        buf[n] = (WCHAR)(unsigned char)name[n];
+    buf[n] = 0;
+    return n;
+}

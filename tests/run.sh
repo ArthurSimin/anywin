@@ -77,6 +77,7 @@ run win32_misc_more --tool x86_64-w64-mingw32-gcc -- "$root/tests/win32_misc_mor
 run win32_gaps2    --tool x86_64-w64-mingw32-gcc -- "$root/tests/win32_gaps2.sh" "$build"
 run core_iocp      --tool x86_64-w64-mingw32-gcc -- "$root/tests/core_iocp.sh" "$build"
 run win32_dll_gaps --tool x86_64-w64-mingw32-gcc -- "$root/tests/win32_dll_gaps.sh" "$build"
+run win32_remaining --tool Xvfb -- "$root/tests/win32_remaining.sh" "$build"
 run core_console_io --tool x86_64-w64-mingw32-gcc -- "$root/tests/core_console_io.sh" "$build"
 run winmm_volume_unit -- "$root/tests/winmm_volume_unit.sh" "$build"
 run user32_hook    --tool Xvfb -- "$root/tests/user32_hook.sh" "$build"

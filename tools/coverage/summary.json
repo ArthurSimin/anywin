@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-03T02:46:58Z",
+ "generated": "2026-12-03T03:14:03Z",
  "inventory": {
   "source": "Microsoft.Windows.SDK.Win32Metadata",
   "version": "71.0.45-preview",
@@ -10,40 +10,40 @@
   "functions": 18319
  },
  "win32_coverage": {
-  "implemented": 1856,
+  "implemented": 1888,
   "total": 18319,
-  "pct": 10.13
+  "pct": 10.31
  },
  "started_modules": {
-  "implemented": 1856,
-  "total": 8890,
-  "pct": 20.88
+  "implemented": 1888,
+  "total": 8949,
+  "pct": 21.1
  },
  "runtime": {
-  "exports": 3296,
-  "modules": 42,
-  "matched": 1856,
+  "exports": 3328,
+  "modules": 43,
+  "matched": 1888,
   "outside_inventory": 1440
  },
  "sample_imports": {
-  "covered": 1873,
+  "covered": 1874,
   "total": 1874,
-  "pct": 99.95
+  "pct": 100.0
  },
  "sample_programs": 77,
  "module_rows": [
   {
    "module": "kernel32",
    "apis": 1585,
-   "implemented": 511,
-   "pct": 32.24,
+   "implemented": 518,
+   "pct": 32.68,
    "started": true
   },
   {
    "module": "user32",
    "apis": 780,
-   "implemented": 361,
-   "pct": 46.28,
+   "implemented": 369,
+   "pct": 47.31,
    "started": true
   },
   {
@@ -77,36 +77,36 @@
   {
    "module": "ws2_32",
    "apis": 160,
-   "implemented": 72,
-   "pct": 45.0,
+   "implemented": 73,
+   "pct": 45.62,
    "started": true
   },
   {
    "module": "winmm",
    "apis": 176,
-   "implemented": 62,
-   "pct": 35.23,
+   "implemented": 64,
+   "pct": 36.36,
    "started": true
   },
   {
    "module": "crypt32",
    "apis": 229,
-   "implemented": 28,
-   "pct": 12.23,
+   "implemented": 30,
+   "pct": 13.1,
    "started": true
   },
   {
    "module": "hid",
    "apis": 45,
-   "implemented": 20,
-   "pct": 44.44,
+   "implemented": 22,
+   "pct": 48.89,
    "started": true
   },
   {
    "module": "ole32",
    "apis": 319,
-   "implemented": 18,
-   "pct": 5.64,
+   "implemented": 20,
+   "pct": 6.27,
    "started": true
   },
   {
@@ -131,17 +131,17 @@
    "started": true
   },
   {
+   "module": "imm32",
+   "apis": 82,
+   "implemented": 13,
+   "pct": 15.85,
+   "started": true
+  },
+  {
    "module": "setupapi",
    "apis": 334,
    "implemented": 12,
    "pct": 3.59,
-   "started": true
-  },
-  {
-   "module": "imm32",
-   "apis": 82,
-   "implemented": 11,
-   "pct": 13.41,
    "started": true
   },
   {
@@ -161,8 +161,8 @@
   {
    "module": "oleaut32",
    "apis": 405,
-   "implemented": 7,
-   "pct": 1.73,
+   "implemented": 8,
+   "pct": 1.98,
    "started": true
   },
   {
@@ -208,6 +208,13 @@
    "started": true
   },
   {
+   "module": "winhttp",
+   "apis": 59,
+   "implemented": 4,
+   "pct": 6.78,
+   "started": true
+  },
+  {
    "module": "usp10",
    "apis": 40,
    "implemented": 4,
@@ -215,17 +222,17 @@
    "started": true
   },
   {
+   "module": "shlwapi",
+   "apis": 360,
+   "implemented": 3,
+   "pct": 0.83,
+   "started": true
+  },
+  {
    "module": "cfgmgr32",
    "apis": 239,
    "implemented": 3,
    "pct": 1.26,
-   "started": true
-  },
-  {
-   "module": "shlwapi",
-   "apis": 360,
-   "implemented": 2,
-   "pct": 0.56,
    "started": true
   },
   {
@@ -559,13 +566,6 @@
   },
   {
    "module": "computecore",
-   "apis": 59,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
-   "module": "winhttp",
    "apis": 59,
    "implemented": 0,
    "pct": 0.0,
@@ -2285,8 +2285,8 @@
   {
    "program": "build/core_combo.exe",
    "imports": 73,
-   "covered": 72,
-   "pct": 98.63
+   "covered": 73,
+   "pct": 100.0
   },
   {
    "program": "build/core_console_io_probe.exe",
@@ -4199,10 +4199,5 @@
    "XInputSetState"
   ]
  },
- "missing_imports": [
-  {
-   "module": "user32",
-   "function": "wsprintfW"
-  }
- ]
+ "missing_imports": []
 }

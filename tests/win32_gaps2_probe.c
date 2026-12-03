@@ -105,7 +105,7 @@ static void test_random_guid(void)
 
     GUID g1, g2;
     check(CoCreateGuid(&g1) == S_OK && CoCreateGuid(&g2) == S_OK, "CoCreateGuid");
-    check(((BYTE *)&g1)[6] >> 4 == 4 && (((BYTE *)&g1)[8] & 0xC0) == 0x80, "CoCreateGuid version and variant");
+    check(g1.Data3 >> 12 == 4 && (g1.Data4[0] & 0xC0) == 0x80, "CoCreateGuid version and variant"); /* {xxxxxxxx-xxxx-4xxx-[89ab]xxx-...} */
     check(memcmp(&g1, &g2, sizeof g1) != 0, "CoCreateGuid two calls differ");
 }
 
