@@ -535,6 +535,15 @@ static int opt_to_linux(int level, int opt)
 
 typedef struct { unsigned short l_onoff, l_linger; } win_linger;
 
+/* F_GETFD succeeds for files, pipes and terminals too, so it cannot tell a socket from another
+ * descriptor. SO_TYPE is answered only by sockets. */
+static int fd_is_socket(SOCKET s)
+{
+    int type = 0;
+    socklen_t sl = sizeof type;
+    return getsockopt((int)s, SOL_SOCKET, SO_TYPE, &type, &sl) == 0;
+}
+
 API(ws2_32, int, setsockopt, (SOCKET s, int level, int optname, const char *optval, int optlen))
 {
     int lvl = level == WS2_SOL_SOCKET ? SOL_SOCKET : level;
@@ -549,7 +558,7 @@ API(ws2_32, int, setsockopt, (SOCKET s, int level, int optname, const char *optv
             return SOCKET_ERROR;
         }
         memcpy(&on, optval, sizeof on);
-        if (fcntl((int)s, F_GETFD) < 0) {
+        if (!fd_is_socket(s)) {
             set_wsa(WSAENOTSOCK);
             return SOCKET_ERROR;
         }
@@ -575,23 +584,30 @@ API(ws2_32, int, setsockopt, (SOCKET s, int level, int optname, const char *optv
     }
     if (level == WS2_SOL_SOCKET && (uint32_t)optname == (uint32_t)WS2_SO_REUSEADDR) {
         /* The reverse order: an exclusive socket cannot start allowing reuse, and Windows reports
-         * WSAEINVAL without changing either setting. */
+         * WSAEINVAL without changing either setting. The tracked flag is committed only after the
+         * kernel accepts the option, so a failed setsockopt leaves no stale metadata for a
+         * descriptor a later socket() reuses. */
         int on = 0, excl = 0;
         if (!optval || optlen < (int)sizeof on) {
             set_wsa(WSAEFAULT);
             return SOCKET_ERROR;
         }
         memcpy(&on, optval, sizeof on);
-        if (flags_update(s, 0, on, &excl, NULL) < 0) {
-            set_wsa(WSAENOBUFS);
-            return SOCKET_ERROR;
-        }
+        flags_get(s, &excl, NULL);
         if (on && excl) {
-            flags_update(s, 0, 0, NULL, NULL);
             set_wsa(WSAEINVAL);
             return SOCKET_ERROR;
         }
-        /* falls through to the ordinary SO_REUSEADDR handling below */
+        int linux_on = on ? 1 : 0;
+        if (setsockopt((int)s, SOL_SOCKET, SO_REUSEADDR, &linux_on, sizeof linux_on) < 0) {
+            set_wsa(errno_to_wsa(errno));
+            return SOCKET_ERROR;
+        }
+        if (flags_update(s, 0, on, NULL, NULL) < 0) {
+            set_wsa(WSAENOBUFS);
+            return SOCKET_ERROR;
+        }
+        return 0;
     }
     if (opt < 0 || !optval) {
         set_wsa(WSAENOPROTOOPT);
@@ -644,7 +660,7 @@ API(ws2_32, int, getsockopt, (SOCKET s, int level, int optname, char *optval, in
             set_wsa(WSAEFAULT);
             return SOCKET_ERROR;
         }
-        if (fcntl((int)s, F_GETFD) < 0) {
+        if (!fd_is_socket(s)) {
             set_wsa(WSAENOTSOCK);
             return SOCKET_ERROR;
         }

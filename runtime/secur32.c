@@ -73,6 +73,14 @@ typedef SecHandle CredHandle, CtxtHandle;
 #define SCH_CREDENTIALS_VERSION 5
 #define SCHANNEL_CRED_FLAGS_OFF 72
 #define SCH_CREDENTIALS_FLAGS_OFF 52
+/* SCH_CREDENTIALS (version 5) puts its protocol restrictions in a TLS_PARAMETERS array: x64 offsets
+ * dwFlags 52, cTlsParameters 56, pTlsParameters 64, consistent with the SDK/wine schannel.h layout
+ * the flags offset above comes from. TLS_PARAMETERS: grbitDisabledProtocols 16, size 40. */
+#define SCH_CREDENTIALS_TLSPARAMS_OFF 56
+#define SCH_CREDENTIALS_PTLSPARAMS_OFF 64
+#define TLS_PARAMETERS_DISABLED_OFF 16
+#define TLS_PARAMETERS_SIZE 40
+#define SCH_CRED_MAX_TLS_PARAMETERS 16
 #define SCH_CRED_NO_SERVERNAME_CHECK 0x00000004
 #define SCH_CRED_MANUAL_CRED_VALIDATION 0x00000008
 #define SCHANNEL_CRED_PROTOCOLS_OFF 56
@@ -102,6 +110,8 @@ typedef struct bio_st BIO;
 #define TLS1_2_VERSION 0x0303
 #define TLS1_3_VERSION 0x0304
 #define BIO_CTRL_PENDING 10
+/* BIO_set_mem_eof_return: value a memory BIO's read returns once its buffer is exhausted. */
+#define BIO_C_SET_BUF_MEM_EOF_RETURN 130
 #define SSL_CTRL_SET_TLSEXT_HOSTNAME 55
 #define TLSEXT_NAMETYPE_host_name 0
 #define SSL_CTRL_SET_READ_AHEAD 41
@@ -142,6 +152,8 @@ static struct {
     long (OSSL *BIO_ctrl)(BIO *, int, long, void *);
     int (OSSL *BIO_free)(BIO *);
     int (OSSL *OPENSSL_init_ssl)(uint64_t, const void *);
+    unsigned long (OSSL *ERR_get_error)(void);
+    char *(OSSL *ERR_error_string_n)(unsigned long, char *, size_t);
 } g_ossl;
 
 static int g_ossl_ok;
@@ -209,6 +221,8 @@ static void ossl_once(void)
     REQ(crypto_lib, BIO_ctrl);
     REQ(crypto_lib, BIO_free);
     OPT(crypto_lib, OPENSSL_init_ssl);
+    OPT(crypto_lib, ERR_get_error);
+    OPT(crypto_lib, ERR_error_string_n);
 #undef REQ
 #undef OPT
 
@@ -224,11 +238,29 @@ static int load_ossl(void)
     return g_ossl_ok;
 }
 
+/* A memory BIO reports EOF once its buffer is exhausted, and OpenSSL 3 treats EOF in the middle of
+ * a handshake as a fatal error ("unexpected eof while reading"). Here an exhausted buffer always
+ * means "the caller has not handed us the rest yet", never end of stream: a TLS 1.2 handshake needs
+ * a round trip after the client's flight, and a record may arrive split across reads. Making the BIO
+ * retry turns exhaustion into SSL_ERROR_WANT_READ, which the callers already report as "need more
+ * data". */
+static void bio_soft_eof(BIO *b)
+{
+    if (b)
+        g_ossl.BIO_ctrl(b, BIO_C_SET_BUF_MEM_EOF_RETURN, -1, NULL);
+}
+
 /* ---- credentials and contexts ---------------------------------------- */
 #define CRED_MAGIC ((ULONG_PTR)0x5343484E) /* 'SCHN' */
 #define CTX_MAGIC ((ULONG_PTR)0x53435458)  /* 'SCTX' */
 #define TLS_MAX_PLAIN 16384
 #define TLS_MAX_TRAILER 64
+/* A TLS 1.3 KeyUpdate is a handshake record OpenSSL may emit before the application record a write
+ * asked for: a 5-byte header, a one-byte handshake type, up to two payload bytes and the AEAD tag
+ * (the inner content type included), so 64 leaves ample room. The staging buffer holds the largest
+ * record one EncryptMessage call can emit. */
+#define TLS_CONTROL_MAX 64
+#define TLS_STAGE_MAX (5 + TLS_MAX_PLAIN + TLS_MAX_TRAILER + TLS_CONTROL_MAX)
 
 typedef struct {
     SSL_CTX *ctx;
@@ -242,6 +274,11 @@ typedef struct {
     pthread_mutex_t lock; /* Schannel permits one encrypt and one decrypt at a time; OpenSSL on one
                            * SSL object and its BIOs does not, so each SSPI operation holds this. */
     int handshake_done, shutdown, fed;
+    /* A record SSL_write committed but the caller's buffers could not hold: kept so the retry can
+     * hand it over instead of the record being dropped, which would desynchronise the TLS 1.3
+     * sequence numbers. */
+    unsigned char *pending;
+    int pending_len, pending_data_len;
     unsigned char plain[TLS_MAX_PLAIN + 64];
 } schannel_ctx;
 
@@ -316,6 +353,37 @@ static DWORD cred_flags(void *auth_data)
     return flags;
 }
 
+/* The union of grbitDisabledProtocols across a version-5 credential's TLS_PARAMETERS entries, or 0
+ * when there is no such list. Returns -1 for a list this provider cannot read safely, which the
+ * caller refuses rather than silently ignoring a restriction. The entries are alternatives (by
+ * ALPN), so the union is the conservative reading: a version any entry disables is not offered. */
+static int v5_disabled_protocols(void *auth_data, DWORD *disabled)
+{
+    DWORD ver = 0, count = 0;
+    void *list = NULL;
+    *disabled = 0;
+    if (!auth_data)
+        return 0;
+    memcpy(&ver, auth_data, sizeof ver);
+    if (ver != SCH_CREDENTIALS_VERSION)
+        return 0;
+    memcpy(&count, (char *)auth_data + SCH_CREDENTIALS_TLSPARAMS_OFF, sizeof count);
+    memcpy(&list, (char *)auth_data + SCH_CREDENTIALS_PTLSPARAMS_OFF, sizeof list);
+    if (!count)
+        return 0;
+    if (!list || count > SCH_CRED_MAX_TLS_PARAMETERS)
+        return -1;
+    DWORD d = 0;
+    for (DWORD i = 0; i < count; i++) {
+        DWORD one = 0;
+        memcpy(&one, (char *)list + (size_t)i * TLS_PARAMETERS_SIZE + TLS_PARAMETERS_DISABLED_OFF,
+               sizeof one);
+        d |= one;
+    }
+    *disabled = d;
+    return 0;
+}
+
 static void load_ca(SSL_CTX *ctx)
 {
     const char *file = getenv("SSL_CERT_FILE");
@@ -353,16 +421,17 @@ static int looks_like_ip(const char *h)
     return parts == 3 && digits > 0;
 }
 
-/* 1 when every TLS record in [p, p+n) is fully present, 0 when the last one is truncated, -1 when
- * the bytes are not TLS records. A memory BIO reports EOF at the end of the buffer, and OpenSSL
- * treats EOF in the middle of a record as a fatal error, so an incomplete token must never reach
- * it: the caller accumulates and resubmits the whole token. */
-static int records_complete(const unsigned char *p, int n)
+/* Number of leading bytes in [p, p+n) that form complete TLS records: the offset of the first
+ * incomplete record, n when the whole buffer is complete, and -1 when the bytes are not TLS
+ * records. A memory BIO reports EOF at the end of the buffer, and OpenSSL treats EOF in the middle
+ * of a record as a fatal error, so only the complete prefix may reach it; a partial trailing record
+ * is left for the caller. */
+static int records_prefix(const unsigned char *p, int n)
 {
     int off = 0;
     while (off < n) {
         if (n - off < 5)
-            return 0;
+            return off;
         unsigned char type = p[off];
         if (type != 0x14 && type != 0x15 && type != 0x16 && type != 0x17)
             return -1;
@@ -370,10 +439,10 @@ static int records_complete(const unsigned char *p, int n)
         if (len <= 0 || len > 18432)
             return -1;
         if (n - off - 5 < len)
-            return 0;
+            return off;
         off += 5 + len;
     }
-    return 1;
+    return off;
 }
 
 static schannel_ctx *new_context(schannel_cred *cr, const char *host, int verify_host,
@@ -385,7 +454,10 @@ static schannel_ctx *new_context(schannel_cred *cr, const char *host, int verify
     if (!c)
         return NULL;
     c->cred = cr;
-    pthread_mutex_init(&c->lock, NULL);
+    if (pthread_mutex_init(&c->lock, NULL) != 0) {
+        free(c);
+        return NULL;
+    }
     c->ssl = g_ossl.SSL_new(cr->ctx);
     c->wbio = g_ossl.BIO_new(g_ossl.BIO_s_mem());
     if (!c->ssl || !c->wbio) {
@@ -401,6 +473,7 @@ static schannel_ctx *new_context(schannel_cred *cr, const char *host, int verify
     /* SSL_do_handshake needs both directions; the initial read BIO is empty and reports
      * WANT_READ after the ClientHello is written. */
     c->rbio = g_ossl.BIO_new(g_ossl.BIO_s_mem());
+    bio_soft_eof(c->rbio);
     if (!c->rbio) {
         g_ossl.SSL_free(c->ssl);
         pthread_mutex_destroy(&c->lock);
@@ -436,6 +509,7 @@ static void free_context(schannel_ctx *c)
         return;
     if (c->ssl)
         g_ossl.SSL_free(c->ssl);
+    free(c->pending);
     pthread_mutex_destroy(&c->lock);
     free(c);
 }
@@ -507,14 +581,17 @@ API(secur32, LONG, AcquireCredentialsHandleA,
     if (!cr)
         return SEC_E_INTERNAL_ERROR;
     DWORD flags = cred_flags(auth_data);
-    /* SCH_CRED_MANUAL_CRED_VALIDATION makes the caller responsible for validating the peer, which it
-     * can only do through SECPKG_ATTR_REMOTE_CERT_CONTEXT. This provider has no Windows certificate
-     * context to hand out, so a caller asking for manual validation could not authenticate the peer.
-     * Refuse the credential rather than hand back one whose connections nothing checked. */
-    if (flags & SCH_CRED_MANUAL_CRED_VALIDATION)
-        return SEC_E_UNSUPPORTED_FUNCTION;
+    /* The caller's verification flags are honoured, as Schannel does: SCH_CRED_MANUAL_CRED_VALIDATION
+     * says the caller validates the peer, so Schannel performs no chain validation, and
+     * SCH_CRED_NO_SERVERNAME_CHECK says it does not compare the target name either. curl asks for
+     * exactly this pair when CURLOPT_SSL_VERIFYPEER and CURLOPT_SSL_VERIFYHOST are off, so refusing
+     * the credential would make every such HTTPS request fail before the handshake. Both are applied
+     * here by leaving OpenSSL's peer verification (and, with it, the name check) off.
+     * SECPKG_ATTR_REMOTE_CERT_CONTEXT is not implemented, so a caller that asks for manual validation
+     * and then tries to validate the peer itself gets SEC_E_UNSUPPORTED_FUNCTION from that query and
+     * fails the connection: a certificate the caller wanted checked is never silently accepted. */
     cr->verify_host = (flags & SCH_CRED_NO_SERVERNAME_CHECK) == 0;
-    cr->verify_peer = 1;
+    cr->verify_peer = (flags & SCH_CRED_MANUAL_CRED_VALIDATION) == 0;
     /* SCHANNEL_CRED.grbitEnabledProtocols restricts the versions the credential may use. Only the
      * two AEAD version levels this provider speaks are understood; a credential that excludes both
      * cannot be honoured. */
@@ -529,6 +606,25 @@ API(secur32, LONG, AcquireCredentialsHandleA,
             max_ver = TLS1_2_VERSION;
         if (!(proto & SP_PROT_TLS1_2_CLIENT))
             min_ver = TLS1_3_VERSION;
+    }
+    /* A version-5 credential restricts versions through TLS_PARAMETERS, not grbitEnabledProtocols.
+     * Honour the restriction instead of leaving the default range installed. */
+    DWORD v5_disabled = 0;
+    if (v5_disabled_protocols(auth_data, &v5_disabled) < 0) {
+        free(cr);
+        return SEC_E_UNSUPPORTED_FUNCTION;
+    }
+    if (v5_disabled) {
+        int no12 = (v5_disabled & SP_PROT_TLS1_2_CLIENT) != 0;
+        int no13 = (v5_disabled & SP_PROT_TLS1_3_CLIENT) != 0;
+        if (no12 && no13) {
+            free(cr);
+            return SEC_E_UNSUPPORTED_FUNCTION;
+        }
+        if (no12)
+            min_ver = TLS1_3_VERSION;
+        if (no13)
+            max_ver = TLS1_2_VERSION;
     }
     cr->ctx = g_ossl.SSL_CTX_new(g_ossl.TLS_client_method());
     if (!cr->ctx) {
@@ -625,8 +721,19 @@ API(secur32, LONG, InitializeSecurityContextA,
     int fed_token = 0;
     if (in && in->cBuffers > 0 && in->pBuffers[0].BufferType == SECBUFFER_TOKEN &&
         in->pBuffers[0].cbBuffer > 0) {
-        if (records_complete(in->pBuffers[0].pvBuffer, (int)in->pBuffers[0].cbBuffer) == 0) {
-            /* A partial record: ask for the rest instead of feeding OpenSSL a truncated one. */
+        /* A partial trailing record cannot be fed to OpenSSL. This is the handshake, so unlike
+         * DecryptMessage there is no EXTRA slot to return on a still-continuing handshake: the
+         * records after the prefix belong to the same server flight and the caller must accumulate
+         * and resubmit the whole token. Ask for the rest instead of feeding a truncated record. */
+        int tlen = (int)in->pBuffers[0].cbBuffer;
+        int prefix = records_prefix(in->pBuffers[0].pvBuffer, tlen);
+        {
+            const unsigned char *b = in->pBuffers[0].pvBuffer;
+            TRACE("schannel: ISC input len=%d prefix=%d %02x %02x %02x %02x %02x type=%u", tlen, prefix,
+                  tlen > 0 ? b[0] : 0, tlen > 1 ? b[1] : 0, tlen > 2 ? b[2] : 0, tlen > 3 ? b[3] : 0,
+                  tlen > 4 ? b[4] : 0, in->pBuffers[0].BufferType);
+        }
+        if (prefix >= 0 && prefix < tlen) {
             pthread_mutex_unlock(&c->lock);
             return SEC_E_INCOMPLETE_MESSAGE;
         }
@@ -635,6 +742,7 @@ API(secur32, LONG, InitializeSecurityContextA,
             pthread_mutex_unlock(&c->lock);
             return SEC_E_INTERNAL_ERROR;
         }
+        bio_soft_eof(rbio);
         g_ossl.SSL_set0_rbio(c->ssl, rbio);
         c->rbio = rbio;
         fed_token = 1;
@@ -647,8 +755,14 @@ API(secur32, LONG, InitializeSecurityContextA,
         rc = SEC_E_OK;
     } else {
         int e = g_ossl.SSL_get_error(c->ssl, r);
-        TRACE("schannel: ISC handshake done=%d r=%d error=%d verify=%ld", c->handshake_done, r, e,
-              g_ossl.SSL_get_verify_result(c->ssl));
+        char ebuf[256] = {0};
+        unsigned long qe = 0;
+        if (g_ossl.ERR_get_error)
+            qe = g_ossl.ERR_get_error();
+        if (qe && g_ossl.ERR_error_string_n)
+            g_ossl.ERR_error_string_n(qe, ebuf, sizeof ebuf);
+        TRACE("schannel: ISC handshake done=%d r=%d error=%d verify=%ld queue=%#lx %s",
+              c->handshake_done, r, e, g_ossl.SSL_get_verify_result(c->ssl), qe, ebuf);
         if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE ||
             /* A memory BIO hands OpenSSL EOF at the end of a short token; that is "read more",
              * not a fatal TLS error, when the caller did supply a token. */
@@ -787,6 +901,39 @@ API(secur32, LONG, QueryContextAttributesW, (void *ctx, DWORD attr, void *out))
     return __aw_secur32_QueryContextAttributesA(ctx, attr, out);
 }
 
+/* Hand a staged record to the caller using the same header/data/trailer split as EncryptMessage.
+ * The staged byte string is copied across the three contiguous output buffers in order, so the wire
+ * output is exactly the record OpenSSL produced even when it also carried a control record. The
+ * caller retries the same message after SEC_E_BUFFER_TOO_SMALL, so the plaintext it passes again is
+ * not re-encrypted here. */
+static LONG deliver_pending(schannel_ctx *c, SecBuffer *h, SecBuffer *d, SecBuffer *t, SecBufferDesc *m)
+{
+    int trail = c->pending_len - 5 - c->pending_data_len;
+    if (trail < 0)
+        return SEC_E_INTERNAL_ERROR;
+    if (!h->pvBuffer || h->cbBuffer < 5 || !d->pvBuffer ||
+        (DWORD)c->pending_data_len > d->cbBuffer || !t->pvBuffer || (DWORD)trail > t->cbBuffer)
+        return SEC_E_BUFFER_TOO_SMALL;
+    memcpy(h->pvBuffer, c->pending, 5);
+    memmove(d->pvBuffer, c->pending + 5, (size_t)c->pending_data_len);
+    memcpy(t->pvBuffer, c->pending + 5 + c->pending_data_len, (size_t)trail);
+    h->BufferType = SECBUFFER_STREAM_HEADER;
+    h->cbBuffer = 5;
+    d->BufferType = SECBUFFER_DATA;
+    d->cbBuffer = (DWORD)c->pending_data_len;
+    t->BufferType = SECBUFFER_STREAM_TRAILER;
+    t->cbBuffer = (DWORD)trail;
+    if (m->cBuffers > 3) {
+        m->pBuffers[3].BufferType = SECBUFFER_EMPTY;
+        m->pBuffers[3].cbBuffer = 0;
+        m->pBuffers[3].pvBuffer = NULL;
+    }
+    free(c->pending);
+    c->pending = NULL;
+    c->pending_len = c->pending_data_len = 0;
+    return SEC_E_OK;
+}
+
 API(secur32, LONG, EncryptMessage, (void *ctx, DWORD qop, void *message, DWORD seq))
 {
     (void)qop;
@@ -801,29 +948,38 @@ API(secur32, LONG, EncryptMessage, (void *ctx, DWORD qop, void *message, DWORD s
     if (len < 0 || len > TLS_MAX_PLAIN)
         return SEC_E_BUFFER_TOO_SMALL;
     pthread_mutex_lock(&c->lock);
-    /* Validate the destination buffers before SSL_write. A write that produced a record and was
-     * then rejected would still have advanced the TLS 1.3 sequence number, and the record the peer
-     * never sees would make every later record fail to decrypt. */
-    DWORD bound = TLS_RECORD_TRAILER_12;
-    if (g_ossl.SSL_version && g_ossl.SSL_version(c->ssl) == TLS1_3_VERSION)
-        bound = TLS_RECORD_TRAILER_13;
-    if (!h->pvBuffer || h->cbBuffer < 5 || !t->pvBuffer || t->cbBuffer < bound) {
+    /* A record a previous call committed but could not fit is delivered first, without a new
+     * SSL_write: the caller retried the same message, so this is the record it is waiting for. */
+    if (c->pending_len > 0) {
+        LONG rc = deliver_pending(c, h, d, t, m);
+        pthread_mutex_unlock(&c->lock);
+        return rc;
+    }
+    /* The capacity contract: EncryptMessage needs the full buffer set a caller gets from
+     * SECPKG_ATTR_STREAM_SIZES, so the trailer holds the application record's AEAD tag and the
+     * staged record has room for a TLS 1.3 control record (a KeyUpdate) OpenSSL may emit before the
+     * application record. Validate before SSL_write: a record written and then rejected would still
+     * have advanced the TLS 1.3 sequence number and the peer would never see it. */
+    if (!h->pvBuffer || h->cbBuffer < 5 || !d->pvBuffer || !t->pvBuffer || t->cbBuffer < TLS_MAX_TRAILER) {
         pthread_mutex_unlock(&c->lock);
         return SEC_E_BUFFER_TOO_SMALL;
     }
+    /* Allocate the staging buffer before SSL_write, sized for the largest record this call can emit,
+     * so a failure cannot leave a committed record behind. */
+    unsigned char *stage = malloc(TLS_STAGE_MAX);
+    if (!stage) {
+        pthread_mutex_unlock(&c->lock);
+        return SEC_E_INTERNAL_ERROR;
+    }
     int w = g_ossl.SSL_write(c->ssl, d->pvBuffer, len);
     if (w != len) {
+        free(stage);
         pthread_mutex_unlock(&c->lock);
         return SEC_E_INTERNAL_ERROR;
     }
     int n = (int)g_ossl.BIO_ctrl(c->wbio, BIO_CTRL_PENDING, 0, NULL);
-    if (n < 5 + len) {
-        pthread_mutex_unlock(&c->lock);
-        return SEC_E_INTERNAL_ERROR;
-    }
-    int trail = n - 5 - len;
-    unsigned char *stage = malloc((size_t)n);
-    if (!stage) {
+    if (n < 5 + len || n > TLS_STAGE_MAX) {
+        free(stage);
         pthread_mutex_unlock(&c->lock);
         return SEC_E_INTERNAL_ERROR;
     }
@@ -833,8 +989,14 @@ API(secur32, LONG, EncryptMessage, (void *ctx, DWORD qop, void *message, DWORD s
         pthread_mutex_unlock(&c->lock);
         return SEC_E_INTERNAL_ERROR;
     }
+    int trail = n - 5 - len;
     if ((DWORD)trail > t->cbBuffer) {
-        free(stage);
+        /* The record is committed; keep it for the retry rather than dropping it, which would
+         * desynchronise the TLS sequence numbers. */
+        free(c->pending);
+        c->pending = stage;
+        c->pending_len = n;
+        c->pending_data_len = len;
         pthread_mutex_unlock(&c->lock);
         return SEC_E_BUFFER_TOO_SMALL;
     }
@@ -880,20 +1042,29 @@ API(secur32, LONG, DecryptMessage, (void *ctx, void *message, DWORD seq, DWORD *
     if (c->fed > (int)in_len)
         c->fed = 0;
     int new_len = (int)in_len - c->fed;
-    if (records_complete((unsigned char *)in->pvBuffer + c->fed, new_len) == 0) {
+    unsigned char *base = (unsigned char *)in->pvBuffer + c->fed;
+    int prefix = records_prefix(base, new_len);
+    if (prefix == 0) {
+        /* The first record is not complete yet: ask for more without consuming anything. */
         pthread_mutex_unlock(&c->lock);
         return SEC_E_INCOMPLETE_MESSAGE;
     }
-    BIO *rbio = g_ossl.BIO_new_mem_buf((char *)in->pvBuffer + c->fed, new_len);
+    /* Feed OpenSSL only the complete prefix. A partial trailing record stays in the caller's buffer
+     * and is reported back as SECBUFFER_EXTRA, so the complete records before it still decrypt. A
+     * negative prefix means these are not TLS records: hand them all to OpenSSL to report the decode
+     * error, as before. */
+    int usable = prefix < 0 ? new_len : prefix;
+    BIO *rbio = g_ossl.BIO_new_mem_buf(base, usable);
     if (!rbio) {
         pthread_mutex_unlock(&c->lock);
         return SEC_E_INTERNAL_ERROR;
     }
+    bio_soft_eof(rbio);
     g_ossl.SSL_set0_rbio(c->ssl, rbio);
     c->rbio = rbio;
     int n = g_ossl.SSL_read(c->ssl, c->plain, sizeof c->plain);
     int pending = (int)g_ossl.BIO_ctrl(rbio, BIO_CTRL_PENDING, 0, NULL);
-    int consumed = c->fed + (new_len - pending);
+    int consumed = c->fed + (usable - pending);
 
     if (n > 0) {
         m->pBuffers[1].BufferType = SECBUFFER_DATA;

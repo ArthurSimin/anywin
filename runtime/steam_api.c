@@ -12,8 +12,10 @@
  * set of generated thunks: each thunk loads the native object, picks the same slot in its vtable,
  * moves the Windows argument registers into the SysV ones and jumps. Every method of every
  * interface therefore reaches the client, including the ones this runtime has never been taught
- * about. The thunks assume the Steamworks interface ABI: scalar/pointer arguments and returns, no
- * floating point and no by-value class returns (the SDK uses none in ISteam*).
+ * about. The thunks assume the Steamworks interface ABI: scalar/pointer arguments and returns and
+ * no floating point. Two kinds of method break that assumption and get a dedicated thunk: the
+ * ISteamUserStats methods that take a float or a double, and ISteamUser::GetSteamID, whose
+ * CSteamID return type the Windows ABI writes through a hidden pointer.
  *
  * Dynamic exception: steamclient.so is a proprietary host shared library with no static archive
  * and no other way to reach the client, so it is dlopen'ed. Relinking a program that imports
@@ -22,6 +24,7 @@
 #include "aw.h"
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/mman.h>
 
 #pragma weak dlopen
@@ -85,6 +88,7 @@ static unsigned long g_ctx_generation = 1;
 
 static void **g_fwd_vt;
 static void *g_fp_slot[3]; /* ISteamUserStats slots 3-5, which may carry a float and/or double */
+static void *g_sret_slot;  /* ISteamUser::GetSteamID, which returns CSteamID by hidden pointer */
 static void *g_thunk_mem;
 static size_t g_thunk_bytes;
 
@@ -180,6 +184,43 @@ static unsigned char *emit_thunk(unsigned char *p, unsigned slot, void *restore,
     return p;
 }
 
+/* ISteamUser::GetSteamID returns CSteamID, a class with user-defined constructors. The Windows x64
+ * ABI returns such a value through a hidden pointer the caller passes in rdx (rcx still holds
+ * `this`), whereas the native SysV method returns the 64-bit SteamID in rax. The generic thunk
+ * ignores rdx, so the Windows caller would read uninitialised memory. This variant keeps the hidden
+ * pointer across the native call and stores rax through it.
+ *
+ * The frame is below the return address and never touches the caller's stack. 0xb8 keeps rsp
+ * 16-byte aligned for the native call while holding the hidden pointer, the Windows callee-saved
+ * rdi and the Windows callee-saved xmm6-xmm15 (all of which the SysV method may clobber). */
+static unsigned char *emit_sret_thunk(unsigned char *p, unsigned slot)
+{
+    uint32_t off = slot * 8;
+    EMIT(0x48, 0x81, 0xec, 0xb8, 0x00, 0x00, 0x00); /* sub rsp,0xb8 */
+    EMIT(0x48, 0x89, 0x14, 0x24);                   /* mov [rsp],rdx      hidden result pointer */
+    EMIT(0x48, 0x89, 0x7c, 0x24, 0x08);             /* mov [rsp+8],rdi    Windows callee-saved */
+    for (int r = 6; r < 16; r++)
+        p = emit_xmm_mem(p, 1, r, 0x10 + 16 * (uint32_t)(r - 6)); /* movdqu [rsp+..],xmm */
+    /* The shim holds the native object at +8; its own vtable at +0 is the wrapped table this thunk
+     * already lives in, so the method must be read through the native object, exactly as the generic
+     * thunk does, or the call would land back on this thunk. */
+    EMIT(0x4c, 0x8b, 0x59, 0x08); /* mov r11,[rcx+8]   native object */
+    EMIT(0x4c, 0x89, 0xdf);       /* mov rdi,r11       this = native object */
+    EMIT(0x4d, 0x8b, 0x1b);       /* mov r11,[r11]     native vtable */
+    EMIT(0x4d, 0x8b, 0x9b);       /* mov r11,[r11+off] native method */
+    p = put_bytes(p, &off, sizeof off);
+    EMIT(0x41, 0xff, 0xd3);       /* call r11 */
+    EMIT(0x48, 0x8b, 0x14, 0x24); /* mov rdx,[rsp]     reload the hidden pointer */
+    EMIT(0x48, 0x89, 0x02);       /* mov [rdx],rax     write the native result */
+    EMIT(0x48, 0x89, 0xd0);       /* mov rax,rdx       return the buffer, as MSVC does */
+    for (int r = 6; r < 16; r++)
+        p = emit_xmm_mem(p, 0, r, 0x10 + 16 * (uint32_t)(r - 6)); /* movdqu xmm,[rsp+..] */
+    EMIT(0x48, 0x8b, 0x7c, 0x24, 0x08);             /* mov rdi,[rsp+8] */
+    EMIT(0x48, 0x81, 0xc4, 0xb8, 0x00, 0x00, 0x00); /* add rsp,0xb8 */
+    EMIT(0xc3);                   /* ret */
+    return p;
+}
+
 static int build_forwarders(void)
 {
     if (g_fwd_vt)
@@ -226,6 +267,14 @@ static int build_forwarders(void)
         fp[k] = p; /* native slots 3, 4 and 5 */
         p = emit_thunk(p, (unsigned)(3 + k), mem, 1);
     }
+    /* ISteamUser::GetSteamID (slot 2) returns CSteamID through a Windows hidden pointer. */
+    if ((size_t)(p - (unsigned char *)mem) + per_slot > bytes) {
+        munmap(mem, bytes);
+        free(vt);
+        return 0;
+    }
+    void *sret = p;
+    p = emit_sret_thunk(p, 2);
     size_t used = (size_t)(p - (unsigned char *)mem);
     size_t page = 4096;
     size_t mapped = (used + page - 1) & ~(page - 1);
@@ -238,6 +287,7 @@ static int build_forwarders(void)
     g_fwd_vt = vt;
     for (int k = 0; k < 3; k++)
         g_fp_slot[k] = fp[k];
+    g_sret_slot = sret;
     g_thunk_mem = mem;
     g_thunk_bytes = mapped;
     return 1;
@@ -255,6 +305,13 @@ typedef struct {
 static struct { char *version; steam_iface *shim; } g_ifaces[MAX_IFACE];
 static int g_niface;
 
+/* "SteamUser023" is ISteamUser; "SteamUserStats..." is not, and neither are the uppercase macro
+ * names. Only the version the game actually requests gets the GetSteamID hidden-return thunk. */
+static int is_steam_user_version(const char *version)
+{
+    return !strncmp(version, "SteamUser", 9) && version[9] >= '0' && version[9] <= '9';
+}
+
 static steam_iface *wrap_interface(void *native, const char *version)
 {
     steam_iface *s = calloc(1, sizeof *s);
@@ -268,7 +325,8 @@ static steam_iface *wrap_interface(void *native, const char *version)
     s->native = native;
     /* A per-interface vtable lets the float-taking stats methods get a shuffle that also moves the
      * FP registers. Slots 3-5 cover both possible ISteamUserStats layouts (with or without the
-     * private RequestCurrentStats slot): the extra moves are harmless for an integer method. */
+     * private RequestCurrentStats slot): the extra moves are harmless for an integer method.
+     * ISteamUser's GetSteamID (slot 2) returns CSteamID and needs the hidden-return thunk. */
     void **vt = malloc(FWD_SLOTS * sizeof *vt);
     if (!vt) {
         free(s->version);
@@ -279,6 +337,8 @@ static steam_iface *wrap_interface(void *native, const char *version)
     if (!strncmp(version, "STEAMUSERSTATS_INTERFACE_VERSION", 32))
         for (int k = 0; k < 3; k++)
             vt[3 + k] = g_fp_slot[k];
+    else if (is_steam_user_version(version))
+        vt[2] = g_sret_slot;
     s->vtable = vt;
     return s;
 }
@@ -567,8 +627,13 @@ typedef struct cb_entry {
 } cb_entry;
 
 static cb_entry *g_cbs;
-static int g_dispatching;
-static pthread_t g_dispatch_thread;
+/* Written by the thread inside RunCallbacks and read by SteamAPI_Shutdown from any thread, so they
+ * are atomic: a plain read of a value another thread is writing is undefined behaviour. */
+static _Atomic int g_dispatching;
+/* A callback asked to shut down while the dispatch still owns the pipe; RunCallbacks releases the
+ * pipe and the user once its message loop has finished with them. */
+static _Atomic int g_shutdown_pending;
+static _Atomic pthread_t g_dispatch_thread;
 static pthread_mutex_t g_cb_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cb_cond = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t g_run_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -718,8 +783,8 @@ API(steam_api64, void, SteamAPI_RunCallbacks, (void))
         return;
     }
 
-    g_dispatching = 1;
-    g_dispatch_thread = pthread_self();
+    atomic_store_explicit(&g_dispatch_thread, pthread_self(), memory_order_release);
+    atomic_store_explicit(&g_dispatching, 1, memory_order_release);
     CallbackMsg_t msg;
     int call;
     while (p_BGetCallback(g_pipe, &msg, &call)) {
@@ -727,12 +792,43 @@ API(steam_api64, void, SteamAPI_RunCallbacks, (void))
         if (p_FreeLastCallback)
             p_FreeLastCallback(g_pipe);
     }
-    g_dispatching = 0;
+    atomic_store_explicit(&g_dispatching, 0, memory_order_release);
     pthread_mutex_unlock(&g_run_lock);
+    if (atomic_load_explicit(&g_shutdown_pending, memory_order_acquire)) {
+        /* A callback asked to shut down: the pipe stayed alive so this loop could free its last
+         * message against it. Release it now that the loop is done. */
+        atomic_store_explicit(&g_shutdown_pending, 0, memory_order_release);
+        pthread_mutex_lock(&g_state_lock);
+        if (g_inited) {
+            release_pipe(g_pipe, g_user);
+            g_inited = 0;
+            g_pipe = 0;
+            g_user = 0;
+            g_steamid = 0;
+            g_niface = 0;
+            g_ctx_generation++;
+        }
+        pthread_mutex_unlock(&g_state_lock);
+    }
 }
 
 API(steam_api64, void, SteamAPI_Shutdown, (void))
 {
+    int dispatching = atomic_load_explicit(&g_dispatching, memory_order_acquire);
+    pthread_t dispatch_thread = atomic_load_explicit(&g_dispatch_thread, memory_order_acquire);
+    if (dispatching && pthread_equal(dispatch_thread, pthread_self())) {
+        /* A callback called SteamAPI_Shutdown. RunCallbacks owns g_run_lock (taking it here would
+         * deadlock) and is still using the pipe to read callbacks and free the message it holds, so
+         * the pipe must not be released yet: mark the shutdown and let RunCallbacks do the teardown
+         * once its loop has finished. The callback entries are released under the callback lock;
+         * the dispatch that is running frees the one it holds once its busy count drops. A later
+         * re-init can register callbacks again. */
+        pthread_mutex_lock(&g_cb_lock);
+        cb_shutdown_locked();
+        pthread_mutex_unlock(&g_cb_lock);
+        atomic_store_explicit(&g_shutdown_pending, 1, memory_order_release);
+        return;
+    }
     pthread_mutex_lock(&g_state_lock);
     if (!g_inited || !g_client_vt) {
         pthread_mutex_unlock(&g_state_lock);
@@ -748,22 +844,12 @@ API(steam_api64, void, SteamAPI_Shutdown, (void))
     g_niface = 0;
     g_ctx_generation++;
     pthread_mutex_unlock(&g_state_lock);
-    if (g_dispatching && pthread_equal(g_dispatch_thread, pthread_self())) {
-        /* A callback called SteamAPI_Shutdown. RunCallbacks owns g_run_lock, so taking it here
-         * would deadlock; the entries are released under the callback lock, and the dispatch that
-         * is running frees the one it holds once its busy count drops. A later re-init can
-         * register callbacks again. */
-        pthread_mutex_lock(&g_cb_lock);
-        cb_shutdown_locked();
-        pthread_mutex_unlock(&g_cb_lock);
-    } else {
-        /* Stop dispatching before freeing the callback list: RunCallbacks holds g_run_lock while it
-         * dereferences an entry, so taking it here makes the free exclusive. Lock order is run ->
-         * cb, the same order dispatch_callback uses. */
-        pthread_mutex_lock(&g_run_lock);
-        pthread_mutex_lock(&g_cb_lock);
-        cb_shutdown_locked();
-        pthread_mutex_unlock(&g_cb_lock);
-        pthread_mutex_unlock(&g_run_lock);
-    }
+    /* Stop dispatching before freeing the callback list: RunCallbacks holds g_run_lock while it
+     * dereferences an entry, so taking it here makes the free exclusive. Lock order is run -> cb,
+     * the same order dispatch_callback uses. */
+    pthread_mutex_lock(&g_run_lock);
+    pthread_mutex_lock(&g_cb_lock);
+    cb_shutdown_locked();
+    pthread_mutex_unlock(&g_cb_lock);
+    pthread_mutex_unlock(&g_run_lock);
 }

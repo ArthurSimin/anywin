@@ -24,6 +24,7 @@
 #define FAKE_USER 9u
 #define FAKE_PIPE 7u
 #define FAKE_CALLBACK_ID 4242
+#define FAKE_SHUTDOWN_CALLBACK_ID 4243
 #define FAKE_COUNTRY "ZZ"
 #define FAKE_LANGUAGE "fake-language"
 #define FAKE_PERSONA "fake-persona"
@@ -255,18 +256,21 @@ typedef struct {
 static int payload = 1234;
 static int sent;
 
+/* Two messages: the probe's ordinary callback takes the first, and its shutdown callback (which
+ * calls SteamAPI_Shutdown from inside the dispatch) takes the second. Both are handed out in one
+ * RunCallbacks drain, so the probe hits the dispatcher-recognises-itself path. */
 int Steam_BGetCallback(unsigned int pipe, callback_msg *msg, int *call)
 {
     (void)pipe;
-    if (sent)
+    if (sent >= 2)
         return 0;
-    sent = 1;
     msg->hSteamUser = FAKE_USER;
-    msg->callback = FAKE_CALLBACK_ID;
+    msg->callback = sent == 0 ? FAKE_CALLBACK_ID : FAKE_SHUTDOWN_CALLBACK_ID;
     msg->param = (unsigned char *)&payload;
     msg->param_size = (int)sizeof payload;
     if (call)
         *call = 1;
+    sent++;
     return 1;
 }
 

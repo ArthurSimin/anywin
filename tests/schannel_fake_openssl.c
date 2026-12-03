@@ -31,6 +31,9 @@ typedef struct {
 /* Observability for tests/schannel_probe.c: how many records SSL_write has committed, and how many
  * recorded ALPN offers carried "http/1.1". */
 EXPORT int fake_writes;
+/* The mode the runtime last passed to SSL_CTX_set_verify, so the probe can check that a credential
+ * which asks for manual validation really leaves OpenSSL's peer verification off. */
+EXPORT int fake_ctx_verify;
 static int fake_alpn_h11_offers;
 
 EXPORT int WINAPI fake_alpn_offered(void)
@@ -156,8 +159,8 @@ EXPORT void WINAPI SSL_CTX_free(ctx_t *c)
 EXPORT int WINAPI SSL_CTX_set_verify(ctx_t *c, int mode, void *cb)
 {
     (void)c;
-    (void)mode;
     (void)cb;
+    fake_ctx_verify = mode;
     return 1;
 }
 

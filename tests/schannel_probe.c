@@ -44,6 +44,9 @@ static void set_buf(SecBuffer *b, DWORD type, void *p, DWORD n)
 
 int main(void)
 {
+    /* Loaded before the credential tests so their verify-mode assertions can read the stub. */
+    HMODULE ssl_lib = LoadLibraryA("libssl-3-x64.dll");
+    int *fake_verify = ssl_lib ? (int *)(void *)GetProcAddress(ssl_lib, "fake_ctx_verify") : NULL;
     PSecurityFunctionTableW t = InitSecurityInterfaceW();
     CHECK(t != NULL, "InitSecurityInterfaceW returns a table");
     if (!t)
@@ -64,6 +67,7 @@ int main(void)
     CHECKHR(t->AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, NULL,
                                         NULL, NULL, &cred, &exp),
             SEC_E_OK, "AcquireCredentialsHandleW UNISP");
+    CHECK(fake_verify && *fake_verify == 1, "the default credential verifies the peer certificate");
 
     /* SCHANNEL_CRED: x64 offsets are dwVersion 0, ..., grbitEnabledProtocols 56, dwFlags 72. */
     struct {
@@ -78,9 +82,11 @@ int main(void)
         DWORD dwFlags, dwCredFormat;
     } sc;
 
-    /* A caller that sets SCH_CRED_MANUAL_CRED_VALIDATION must validate the peer itself through
-     * SECPKG_ATTR_REMOTE_CERT_CONTEXT, which this provider cannot supply; the credential is
-     * refused instead of handing back an unchecked connection. */
+    /* SCH_CRED_MANUAL_CRED_VALIDATION says the caller validates the peer, so Schannel does not. curl
+     * asks for this (with SCH_CRED_NO_SERVERNAME_CHECK) when CURLOPT_SSL_VERIFYPEER and
+     * CURLOPT_SSL_VERIFYHOST are off; refusing it made every such HTTPS request fail before the
+     * handshake -- the bug that left Geometry Dash's online features dead. The credential must be
+     * accepted with OpenSSL's own peer verification off. */
     memset(&sc, 0, sizeof sc);
     sc.dwVersion = 4; /* SCHANNEL_CRED_VERSION */
     sc.dwFlags = 0x00000008; /* SCH_CRED_MANUAL_CRED_VALIDATION */
@@ -88,7 +94,45 @@ int main(void)
     memset(&bad, 0, sizeof bad);
     CHECKHR(t->AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &sc,
                                          NULL, NULL, &bad, &exp),
-            SEC_E_UNSUPPORTED_FUNCTION, "manual credential validation is refused");
+            SEC_E_OK, "a manual-validation credential is accepted");
+    CHECK(fake_verify && *fake_verify == 0, "manual validation leaves OpenSSL peer verification off");
+    t->FreeCredentialsHandle(&bad);
+
+    /* The exact SCH_CREDENTIALS (version 5) libcurl builds with verifypeer=0: dwFlags 0x40181c is
+     * SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_SERVERNAME_CHECK |
+     * SCH_CRED_IGNORE_NO_REVOCATION_CHECK | SCH_CRED_IGNORE_REVOCATION_OFFLINE | SCH_USE_STRONG_CRYPTO
+     * | SCH_CRED_NO_DEFAULT_CREDS, with one TLS_PARAMETERS carrying the ALPN list. Geometry Dash hands
+     * the provider precisely this, so it must be accepted. */
+    struct {
+        DWORD dwVersion, dwCredFormat, cCreds;
+        void *paCred, *hRootStore;
+        DWORD cMappers;
+        void *aphMappers;
+        DWORD dwSessionLifespan, dwFlags, cTlsParameters;
+        void *pTlsParameters;
+    } v5;
+    struct {
+        DWORD cAlpnIds;
+        void *rgstrAlpnIds;
+        DWORD grbitDisabledProtocols, cDisabledCrypto;
+        void *pDisabledCrypto;
+        DWORD dwFlags;
+    } tls_params;
+    CHECK(sizeof v5 == 72 && sizeof tls_params == 40, "the version-5 credential layout is MSVC x64's");
+    memset(&v5, 0, sizeof v5);
+    memset(&tls_params, 0, sizeof tls_params);
+    v5.dwVersion = 5; /* SCH_CREDENTIALS_VERSION */
+    v5.dwFlags = 0x40181c;
+    v5.cTlsParameters = 1;
+    v5.pTlsParameters = &tls_params;
+    tls_params.cAlpnIds = 2;
+    CredHandle v5cred;
+    memset(&v5cred, 0, sizeof v5cred);
+    CHECKHR(t->AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &v5,
+                                         NULL, NULL, &v5cred, &exp),
+            SEC_E_OK, "the version-5 credential libcurl builds with verifypeer=0 is accepted");
+    CHECK(fake_verify && *fake_verify == 0, "the version-5 credential also skips peer verification");
+    t->FreeCredentialsHandle(&v5cred);
 
     /* grbitEnabledProtocols restricts the versions the credential may use. TLS 1.0/1.1 only is not
      * something this provider can honour. */
@@ -109,7 +153,6 @@ int main(void)
     CHECKHR(t->AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &sc,
                                          NULL, NULL, &t12, &exp),
             SEC_E_OK, "a TLS 1.2-only credential is accepted");
-    HMODULE ssl_lib = LoadLibraryA("libssl-3-x64.dll");
     long *fmin = ssl_lib ? (long *)(void *)GetProcAddress(ssl_lib, "fake_min_version") : NULL;
     long *fmax = ssl_lib ? (long *)(void *)GetProcAddress(ssl_lib, "fake_max_version") : NULL;
     CHECK(fmin && fmax && *fmin == 0x0303 && *fmax == 0x0303,
@@ -254,11 +297,9 @@ int main(void)
     memcpy(rec2, hdr2, 5);
     memcpy(rec2 + 5, body2, n);
     memcpy(rec2 + 5 + n, trl2, 17);
-    unsigned char *copy2 = malloc(sizeof rec2);
-    memcpy(copy2, rec2, sizeof rec2);
     SecBuffer db2[4];
     SecBufferDesc dm2;
-    set_buf(&db2[0], SECBUFFER_DATA, copy2, sizeof rec2);
+    set_buf(&db2[0], SECBUFFER_DATA, rec2, sizeof rec2);
     set_buf(&db2[1], SECBUFFER_EMPTY, NULL, 0);
     set_buf(&db2[2], SECBUFFER_EMPTY, NULL, 0);
     set_buf(&db2[3], SECBUFFER_EMPTY, NULL, 0);
@@ -268,7 +309,6 @@ int main(void)
     DWORD qop2 = 0;
     CHECKHR(t->DecryptMessage(&ctx, &dm2, 0, &qop2), SEC_E_OK, "separate-buffer record decrypts");
     CHECK(db2[1].cbBuffer == n && !memcmp(db2[1].pvBuffer, req, n), "separate-buffer plaintext matches");
-    free(copy2);
 
     /* Decrypt the record the way libcurl does and get the request back. */
     unsigned char *copy = malloc(5 + n + 17);
@@ -289,7 +329,12 @@ int main(void)
     CHECK(qop == 0, "qop cleared");
     free(copy);
 
-    /* A split record must come back INCOMPLETE_MESSAGE and then still complete. */
+    /* A split record must come back INCOMPLETE_MESSAGE and then still complete. cbBuffer is in/out,
+     * so the descriptor's sizes are restored first, exactly as libcurl builds a fresh descriptor for
+     * every message. */
+    sb[0].cbBuffer = sizes.cbHeader;
+    sb[1].cbBuffer = n;
+    sb[2].cbBuffer = sizes.cbTrailer;
     CHECKHR(t->EncryptMessage(&ctx, 0, &msg, 0), SEC_E_OK, "EncryptMessage (second record)");
     DWORD rec_len = 5 + n + 17;
     copy = malloc(rec_len);
@@ -313,6 +358,12 @@ int main(void)
     DWORD n2 = (DWORD)sizeof req2 - 1;
     unsigned char *r1 = calloc(1, sizes.cbHeader + n + sizes.cbTrailer);
     unsigned char *r2 = calloc(1, sizes.cbHeader + n2 + sizes.cbTrailer);
+    CHECK(r1 && r2, "the two record buffers are allocated");
+    if (!r1 || !r2) {
+        free(r1);
+        free(r2);
+        return 1;
+    }
     SecBuffer e1[3], e2[3];
     SecBufferDesc ed1, ed2;
     set_buf(&e1[0], SECBUFFER_STREAM_HEADER, r1, sizes.cbHeader);
@@ -334,6 +385,12 @@ int main(void)
     DWORD r1_len = e1[0].cbBuffer + e1[1].cbBuffer + e1[2].cbBuffer;
     DWORD r2_len = e2[0].cbBuffer + e2[1].cbBuffer + e2[2].cbBuffer;
     unsigned char *both = malloc(r1_len + r2_len);
+    CHECK(both != NULL, "the combined two-record buffer is allocated");
+    if (!both) {
+        free(r1);
+        free(r2);
+        return 1;
+    }
     memcpy(both, r1, r1_len);
     memcpy(both + r1_len, r2, r2_len);
     set_buf(&db[0], SECBUFFER_DATA, both, r1_len + r2_len);
@@ -344,15 +401,20 @@ int main(void)
     CHECK(db[1].cbBuffer == n && !memcmp(db[1].pvBuffer, req, n), "the first record is the first request");
     CHECK(db[3].BufferType == SECBUFFER_EXTRA && db[3].cbBuffer == r2_len,
           "EXTRA reports exactly the second record");
-    unsigned char *suffix = malloc(db[3].cbBuffer ? db[3].cbBuffer : 1);
-    memcpy(suffix, both + r1_len + r2_len - db[3].cbBuffer, db[3].cbBuffer);
-    set_buf(&db[0], SECBUFFER_DATA, suffix, db[3].cbBuffer);
-    set_buf(&db[1], SECBUFFER_EMPTY, NULL, 0);
-    set_buf(&db[2], SECBUFFER_EMPTY, NULL, 0);
-    set_buf(&db[3], SECBUFFER_EMPTY, NULL, 0);
-    CHECKHR(t->DecryptMessage(&ctx, &dm, 0, &qop), SEC_E_OK, "the reported suffix decrypts");
-    CHECK(db[1].cbBuffer == n2 && !memcmp(db[1].pvBuffer, req2, n2), "the suffix is the second request");
-    free(suffix);
+    if (db[3].BufferType == SECBUFFER_EXTRA && db[3].cbBuffer == r2_len) {
+        unsigned char *suffix = malloc(r2_len);
+        if (suffix) {
+            memcpy(suffix, both + r1_len, r2_len);
+            set_buf(&db[0], SECBUFFER_DATA, suffix, r2_len);
+            set_buf(&db[1], SECBUFFER_EMPTY, NULL, 0);
+            set_buf(&db[2], SECBUFFER_EMPTY, NULL, 0);
+            set_buf(&db[3], SECBUFFER_EMPTY, NULL, 0);
+            CHECKHR(t->DecryptMessage(&ctx, &dm, 0, &qop), SEC_E_OK, "the reported suffix decrypts");
+            CHECK(db[1].cbBuffer == n2 && !memcmp(db[1].pvBuffer, req2, n2),
+                  "the suffix is the second request");
+            free(suffix);
+        }
+    }
     free(both);
     free(r1);
     free(r2);
@@ -389,17 +451,20 @@ int main(void)
     CHECK(fwrites && *fwrites == writes_before + 1, "the successful message committed one record");
     DWORD rec3_len = ssb3[0].cbBuffer + ssb3[1].cbBuffer + ssb3[2].cbBuffer;
     unsigned char *rec3 = malloc(rec3_len);
-    memcpy(rec3, hdr3, ssb3[0].cbBuffer);
-    memcpy(rec3 + ssb3[0].cbBuffer, body3, ssb3[1].cbBuffer);
-    memcpy(rec3 + ssb3[0].cbBuffer + ssb3[1].cbBuffer, trl3, ssb3[2].cbBuffer);
-    set_buf(&db[0], SECBUFFER_DATA, rec3, rec3_len);
-    set_buf(&db[1], SECBUFFER_EMPTY, NULL, 0);
-    set_buf(&db[2], SECBUFFER_EMPTY, NULL, 0);
-    set_buf(&db[3], SECBUFFER_EMPTY, NULL, 0);
-    CHECKHR(t->DecryptMessage(&ctx, &dm, 0, &qop), SEC_E_OK, "the retried record decrypts");
-    CHECK(db[1].cbBuffer == sizeof body3 && !memcmp(db[1].pvBuffer, body3, sizeof body3),
-          "the retried record decrypts to the retried plaintext");
-    free(rec3);
+    CHECK(rec3 != NULL, "the retried record buffer is allocated");
+    if (rec3) {
+        memcpy(rec3, hdr3, ssb3[0].cbBuffer);
+        memcpy(rec3 + ssb3[0].cbBuffer, body3, ssb3[1].cbBuffer);
+        memcpy(rec3 + ssb3[0].cbBuffer + ssb3[1].cbBuffer, trl3, ssb3[2].cbBuffer);
+        set_buf(&db[0], SECBUFFER_DATA, rec3, rec3_len);
+        set_buf(&db[1], SECBUFFER_EMPTY, NULL, 0);
+        set_buf(&db[2], SECBUFFER_EMPTY, NULL, 0);
+        set_buf(&db[3], SECBUFFER_EMPTY, NULL, 0);
+        CHECKHR(t->DecryptMessage(&ctx, &dm, 0, &qop), SEC_E_OK, "the retried record decrypts");
+        CHECK(db[1].cbBuffer == sizeof body3 && !memcmp(db[1].pvBuffer, body3, sizeof body3),
+              "the retried record decrypts to the retried plaintext");
+        free(rec3);
+    }
 
     /* A descriptor without the EXTRA slot must be refused, not written past. */
     unsigned char junk[64] = {0};

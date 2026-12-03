@@ -69,7 +69,21 @@ static void test_cb_run(void *self, void *param)
     c->got = *(int *)param;
 }
 
+/* When set, the shutdown callback calls this (SteamAPI_Shutdown) before returning, so Shutdown runs
+ * from inside RunCallbacks' dispatch and must not deadlock on the run lock RunCallbacks holds. */
+static void (*g_shutdown)(void);
+static int shutdown_cb_ran;
+
+static void test_cb_shutdown(void *self, void *param)
+{
+    test_cb_run(self, param);
+    shutdown_cb_ran = 1;
+    if (g_shutdown)
+        g_shutdown();
+}
+
 static void *test_cb_vt[3] = {(void *)test_cb_run, 0, 0};
+static void *test_cb_shutdown_vt[3] = {(void *)test_cb_shutdown, 0, 0};
 
 int main(int argc, char **argv)
 {
@@ -157,7 +171,12 @@ int main(int argc, char **argv)
     const char *language = ((const char *(*)(void *))(*(void ***)apps)[4])(apps);
     const char *persona = ((const char *(*)(void *))(*(void ***)friends)[0])(friends);
     int logged_on = ((unsigned char (*)(void *))(*(void ***)user)[1])(user);
-    unsigned long long steamid = ((unsigned long long (*)(void *))(*(void ***)user)[2])(user);
+    /* ISteamUser::GetSteamID returns CSteamID; the Windows x64 ABI writes that value through a
+     * hidden pointer passed in rdx, with `this` still in rcx. Declaring the second argument as the
+     * result buffer makes the compiler pass rcx=shim, rdx=&steamid, the same register state an
+     * MSVC-compiled game produces. */
+    unsigned long long steamid = 0;
+    ((void (*)(void *, unsigned long long *))(*(void ***)user)[2])(user, &steamid);
     int subscribed = ((unsigned char (*)(void *))(*(void ***)apps)[0])(apps);
     int subscribed_app = ((unsigned char (*)(void *, unsigned int))(*(void ***)apps)[6])(apps, 322170);
     int dlc = ((unsigned char (*)(void *, unsigned int))(*(void ***)apps)[7])(apps, 322170);
@@ -214,14 +233,30 @@ int main(int argc, char **argv)
         }
     }
 
-    if (!strcmp(mode, "fake") && reg && unreg && run) {
+    if (!strcmp(mode, "fake") && reg && unreg && run && shut) {
         test_callback cb;
         memset(&cb, 0, sizeof cb);
         cb.vtable = test_cb_vt;
         reg(&cb, 4242);
         check("RegisterCallback sets the registered flag", (cb.flags & 1) != 0);
+
+        /* The fake hands out a second message with a second id; its callback calls
+         * SteamAPI_Shutdown from inside the dispatch. Shutdown must recognise the dispatching
+         * thread and not take g_run_lock, which RunCallbacks already owns; if it did, this probe
+         * would hang and the test script's timeout would fail it. */
+        g_shutdown = shut;
+        shutdown_cb_ran = 0;
+        test_callback scb;
+        memset(&scb, 0, sizeof scb);
+        scb.vtable = test_cb_shutdown_vt;
+        reg(&scb, 4243);
+
         run();
         check("RunCallbacks dispatches the client's callback", cb.called == 1 && cb.got == 1234);
+        check("SteamAPI_Shutdown from inside a dispatch returns without deadlocking",
+              shutdown_cb_ran == 1 && scb.called == 1);
+        check("SteamAPI_Shutdown from inside a dispatch completes", getuser() == 0);
+
         unreg(&cb, 4242);
         check("UnregisterCallback clears the registered flag", (cb.flags & 1) == 0);
     }
