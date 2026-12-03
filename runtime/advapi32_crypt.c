@@ -13,6 +13,7 @@
  * (PLAINTEXTKEYBLOB only), CryptDeriveKey (from a hash, MD5 / SHA-1 / SHA-256), CryptSetKeyParam,
  * CryptGetKeyParam and CryptDuplicateKey. */
 #include "aw.h"
+#include "crypt_prim.h"
 #include <errno.h>
 #include <pthread.h>
 #include <sys/random.h>
@@ -65,138 +66,6 @@ BOOL WINAPI __aw_advapi32_CryptCreateHash(ULONG_PTR prov, DWORD alg, ULONG_PTR k
 BOOL WINAPI __aw_advapi32_CryptHashData(ULONG_PTR hash, const BYTE *data, DWORD len, DWORD flags);
 BOOL WINAPI __aw_advapi32_CryptGetHashParam(ULONG_PTR hash, DWORD param, BYTE *data, DWORD *plen, DWORD flags);
 BOOL WINAPI __aw_advapi32_CryptDestroyHash(ULONG_PTR hash);
-
-/* ---- AES ----------------------------------------------------------------------------- */
-static uint8_t sbox[256], isbox[256];
-static pthread_once_t aes_once = PTHREAD_ONCE_INIT;
-
-static uint8_t rotl8(uint8_t x, int n) { return (uint8_t)(x << n | x >> (8 - n)); }
-
-static void aes_tables(void)
-{
-    uint8_t p = 1, q = 1;
-    do {
-        p = (uint8_t)(p ^ (p << 1) ^ ((p & 0x80) ? 0x1B : 0)); /* p *= 3 */
-        q ^= (uint8_t)(q << 1);                                  /* q /= 3 */
-        q ^= (uint8_t)(q << 2);
-        q ^= (uint8_t)(q << 4);
-        if (q & 0x80)
-            q ^= 0x09;
-        sbox[p] = (uint8_t)(q ^ rotl8(q, 1) ^ rotl8(q, 2) ^ rotl8(q, 3) ^ rotl8(q, 4) ^ 0x63);
-    } while (p != 1);
-    sbox[0] = 0x63;
-    for (int i = 0; i < 256; i++)
-        isbox[sbox[i]] = (uint8_t)i;
-}
-
-static uint8_t xt(uint8_t x) { return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1B : 0)); }
-
-static uint8_t gmul(uint8_t a, uint8_t b)
-{
-    uint8_t r = 0;
-    while (b) {
-        if (b & 1)
-            r ^= a;
-        a = xt(a);
-        b >>= 1;
-    }
-    return r;
-}
-
-typedef struct {
-    uint8_t rk[16 * 15];
-    int nr;
-} aes_key;
-
-static void aes_expand(aes_key *k, const uint8_t *key, int keylen)
-{
-    pthread_once(&aes_once, aes_tables);
-    int nk = keylen / 4;
-    k->nr = nk + 6;
-    int total = 4 * (k->nr + 1);
-    uint8_t *w = k->rk;
-    memcpy(w, key, (size_t)keylen);
-    uint8_t rcon = 1;
-    for (int i = nk; i < total; i++) {
-        uint8_t t[4];
-        memcpy(t, w + 4 * (i - 1), 4);
-        if (i % nk == 0) {
-            uint8_t u = t[0];
-            t[0] = (uint8_t)(sbox[t[1]] ^ rcon);
-            t[1] = sbox[t[2]];
-            t[2] = sbox[t[3]];
-            t[3] = sbox[u];
-            rcon = xt(rcon);
-        } else if (nk > 6 && i % nk == 4) {
-            for (int j = 0; j < 4; j++)
-                t[j] = sbox[t[j]];
-        }
-        for (int j = 0; j < 4; j++)
-            w[4 * i + j] = (uint8_t)(w[4 * (i - nk) + j] ^ t[j]);
-    }
-}
-
-static void add_rk(uint8_t *s, const uint8_t *rk)
-{
-    for (int i = 0; i < 16; i++)
-        s[i] ^= rk[i];
-}
-
-static void aes_encrypt_block(const aes_key *k, const uint8_t in[16], uint8_t out[16])
-{
-    uint8_t s[16], t[16];
-    memcpy(s, in, 16);
-    add_rk(s, k->rk);
-    for (int r = 1; r <= k->nr; r++) {
-        for (int i = 0; i < 16; i++)
-            s[i] = sbox[s[i]];
-        for (int c = 0; c < 4; c++)
-            for (int row = 0; row < 4; row++)
-                t[c * 4 + row] = s[((c + row) & 3) * 4 + row];
-        if (r != k->nr) {
-            for (int c = 0; c < 4; c++) {
-                const uint8_t *a = t + c * 4;
-                uint8_t *b = s + c * 4;
-                b[0] = (uint8_t)(xt(a[0]) ^ xt(a[1]) ^ a[1] ^ a[2] ^ a[3]);
-                b[1] = (uint8_t)(a[0] ^ xt(a[1]) ^ xt(a[2]) ^ a[2] ^ a[3]);
-                b[2] = (uint8_t)(a[0] ^ a[1] ^ xt(a[2]) ^ xt(a[3]) ^ a[3]);
-                b[3] = (uint8_t)(xt(a[0]) ^ a[0] ^ a[1] ^ a[2] ^ xt(a[3]));
-            }
-        } else {
-            memcpy(s, t, 16);
-        }
-        add_rk(s, k->rk + 16 * r);
-    }
-    memcpy(out, s, 16);
-}
-
-static void aes_decrypt_block(const aes_key *k, const uint8_t in[16], uint8_t out[16])
-{
-    uint8_t s[16], t[16];
-    memcpy(s, in, 16);
-    add_rk(s, k->rk + 16 * k->nr);
-    for (int r = k->nr - 1; r >= 0; r--) {
-        for (int c = 0; c < 4; c++)
-            for (int row = 0; row < 4; row++)
-                t[c * 4 + row] = s[((c - row + 4) & 3) * 4 + row];
-        for (int i = 0; i < 16; i++)
-            t[i] = isbox[t[i]];
-        add_rk(t, k->rk + 16 * r);
-        if (r) {
-            for (int c = 0; c < 4; c++) {
-                const uint8_t *a = t + c * 4;
-                uint8_t *b = s + c * 4;
-                b[0] = (uint8_t)(gmul(a[0], 14) ^ gmul(a[1], 11) ^ gmul(a[2], 13) ^ gmul(a[3], 9));
-                b[1] = (uint8_t)(gmul(a[0], 9) ^ gmul(a[1], 14) ^ gmul(a[2], 11) ^ gmul(a[3], 13));
-                b[2] = (uint8_t)(gmul(a[0], 13) ^ gmul(a[1], 9) ^ gmul(a[2], 14) ^ gmul(a[3], 11));
-                b[3] = (uint8_t)(gmul(a[0], 11) ^ gmul(a[1], 13) ^ gmul(a[2], 9) ^ gmul(a[3], 14));
-            }
-        } else {
-            memcpy(s, t, 16);
-        }
-    }
-    memcpy(out, s, 16);
-}
 
 /* ---- keys ----------------------------------------------------------------------------- */
 #define MAX_KEY 1024
@@ -269,7 +138,7 @@ static void key_setup(key_obj *k)
     if (k->stream) {
         rc4_reset(k);
     } else {
-        aes_expand(&k->aes, k->key, k->keylen);
+        aw_aes_expand(&k->aes, k->key, k->keylen);
         memset(k->iv, 0, 16);
         memset(k->chain, 0, 16);
     }
@@ -643,10 +512,10 @@ API(advapi32, BOOL, CryptEncrypt,
         if (k->mode == CRYPT_MODE_CBC) {
             for (int i = 0; i < 16; i++)
                 blk[i] = (uint8_t)(data[o + i] ^ k->chain[i]);
-            aes_encrypt_block(&k->aes, blk, data + o);
+            aw_aes_encrypt_block(&k->aes, blk, data + o);
             memcpy(k->chain, data + o, 16);
         } else {
-            aes_encrypt_block(&k->aes, data + o, blk);
+            aw_aes_encrypt_block(&k->aes, data + o, blk);
             memcpy(data + o, blk, 16);
         }
     }
@@ -681,7 +550,7 @@ API(advapi32, BOOL, CryptDecrypt, (ULONG_PTR hkey, ULONG_PTR hash, BOOL final, D
     for (DWORD o = 0; o < len; o += 16) {
         uint8_t in[16], blk[16];
         memcpy(in, data + o, 16);
-        aes_decrypt_block(&k->aes, in, blk);
+        aw_aes_decrypt_block(&k->aes, in, blk);
         if (k->mode == CRYPT_MODE_CBC) {
             for (int i = 0; i < 16; i++)
                 data[o + i] = (uint8_t)(blk[i] ^ prev[i]);

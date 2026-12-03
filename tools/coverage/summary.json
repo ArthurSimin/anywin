@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-03T05:05:36Z",
+ "generated": "2026-12-03T05:37:32Z",
  "inventory": {
   "source": "Microsoft.Windows.SDK.Win32Metadata",
   "version": "71.0.45-preview",
@@ -10,27 +10,27 @@
   "functions": 18319
  },
  "win32_coverage": {
-  "implemented": 1925,
+  "implemented": 1949,
   "total": 18319,
-  "pct": 10.51
+  "pct": 10.64
  },
  "started_modules": {
-  "implemented": 1925,
+  "implemented": 1949,
   "total": 8977,
-  "pct": 21.44
+  "pct": 21.71
  },
  "runtime": {
-  "exports": 3385,
+  "exports": 3410,
   "modules": 45,
-  "matched": 1925,
-  "outside_inventory": 1460
+  "matched": 1949,
+  "outside_inventory": 1461
  },
  "sample_imports": {
-  "covered": 1882,
-  "total": 1882,
+  "covered": 1906,
+  "total": 1906,
   "pct": 100.0
  },
- "sample_programs": 80,
+ "sample_programs": 81,
  "module_rows": [
   {
    "module": "kernel32",
@@ -93,6 +93,13 @@
    "apis": 229,
    "implemented": 30,
    "pct": 13.1,
+   "started": true
+  },
+  {
+   "module": "bcrypt",
+   "apis": 59,
+   "implemented": 25,
+   "pct": 42.37,
    "started": true
   },
   {
@@ -268,13 +275,6 @@
    "apis": 62,
    "implemented": 1,
    "pct": 1.61,
-   "started": true
-  },
-  {
-   "module": "bcrypt",
-   "apis": 59,
-   "implemented": 1,
-   "pct": 1.69,
    "started": true
   },
   {
@@ -2277,6 +2277,12 @@
    "pct": 100.0
   },
   {
+   "program": "build/bcrypt_probe.exe",
+   "imports": 74,
+   "covered": 74,
+   "pct": 100.0
+  },
+  {
    "program": "build/bench_cpu.exe",
    "imports": 48,
    "covered": 48,
@@ -2735,6 +2741,9 @@
    "RegEnumValueA.part.0",
    "RegSetValueExA.part.0",
    "ReportEventW.part.0"
+  ],
+  "bcrypt": [
+   "BCryptDeriveKey.part.0"
   ],
   "combase": [
    "CoTaskMemFree"

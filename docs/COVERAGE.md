@@ -6,10 +6,10 @@ Inventory: **Microsoft.Windows.SDK.Win32Metadata 71.0.45-preview** ([release](ht
 
 | Metric | Implemented | Total | Coverage |
 |---|---:|---:|---:|
-| Windows APIs | 1,925 | 18,319 | 10.51% |
-| Windows APIs in started modules | 1,925 | 8,977 | 21.44% |
-| Sample-program imports | 1,882 | 1,882 | 100.00% |
-| Runtime exports (including C runtime) | 3,385 | 3,385 | 100.00% |
+| Windows APIs | 1,949 | 18,319 | 10.64% |
+| Windows APIs in started modules | 1,949 | 8,977 | 21.71% |
+| Sample-program imports | 1,906 | 1,906 | 100.00% |
+| Runtime exports (including C runtime) | 3,410 | 3,410 | 100.00% |
 
 The first map section is the full Win32 inventory. The second zooms in on the modules where anywin has started. Green means an implementation exists in the runtime; grey means the function is known but not implemented. The third section is the union of imports across the sample programs, so it answers a different question: whether those particular programs can resolve everything they import.
 
@@ -26,6 +26,7 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `ws2_32` | 160 | 73 | 45.6% |
 | `winmm` | 176 | 64 | 36.4% |
 | `crypt32` | 229 | 30 | 13.1% |
+| `bcrypt` | 59 | 25 | 42.4% |
 | `hid` | 45 | 22 | 48.9% |
 | `ole32` | 319 | 20 | 6.3% |
 | `shell32` | 257 | 18 | 7.0% |
@@ -51,7 +52,6 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `propsys` | 218 | 1 | 0.5% |
 | `ntdll` | 72 | 1 | 1.4% |
 | `wintrust` | 62 | 1 | 1.6% |
-| `bcrypt` | 59 | 1 | 1.7% |
 | `userenv` | 44 | 1 | 2.3% |
 | `dinput8` | 1 | 1 | 100.0% |
 | `msajapi` | 547 | 0 | 0.0% |
@@ -341,6 +341,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | Module | Exports | Functions |
 |---|---:|---|
 | `advapi32` | 6 | `GetUserNameW.part.0`, `RegDeleteKeyA.part.0`, `RegEnumKeyExA.part.0`, `RegEnumValueA.part.0`, `RegSetValueExA.part.0`, `ReportEventW.part.0` |
+| `bcrypt` | 1 | `BCryptDeriveKey.part.0` |
 | `combase` | 1 | `CoTaskMemFree` |
 | `comdlg32` | 1 | `ChooseColorA.part.0` |
 | `dbghelp` | 2 | `SymFromAddr.part.0`, `SymGetSymFromAddr64.part.0` |
@@ -375,6 +376,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/Calculator.exe` | 59 | 59 | 100.0% |
 | `build/StartupSentinel.exe` | 190 | 190 | 100.0% |
 | `build/advapi32_crypt_probe.exe` | 63 | 63 | 100.0% |
+| `build/bcrypt_probe.exe` | 74 | 74 | 100.0% |
 | `build/bench_cpu.exe` | 48 | 48 | 100.0% |
 | `build/core_clip_probe.exe` | 78 | 78 | 100.0% |
 | `build/core_combo.exe` | 73 | 73 | 100.0% |

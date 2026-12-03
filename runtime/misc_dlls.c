@@ -1,11 +1,10 @@
-/* Small entry points of several system DLLs that have no home file of their own: bcrypt,
+/* Small entry points of several system DLLs that have no home file of their own:
  * crypt32 (certificate stores: always empty), ole32, rpcrt4, oleaut32 (VARIANT), propsys,
  * shell32 (ExtractIconExW), setupapi (configuration manager: no device nodes). */
 #include "aw.h"
 #include "k32.h"
 #include <errno.h>
 #include <math.h>
-#include <sys/random.h>
 #include <unistd.h>
 
 HRESULT WINAPI __aw_shell32_SHGetFolderPathW(HWND hwnd, int csidl, HANDLE token, DWORD flags, WCHAR *path);
@@ -21,36 +20,6 @@ HRESULT WINAPI __aw_shell32_SHGetFolderPathW(HWND hwnd, int csidl, HANDLE token,
 #define CRYPT_E_NOT_FOUND 0x80092004u
 
 typedef struct { uint32_t d1; uint16_t d2, d3; uint8_t d4[8]; } GUID_L;
-
-/* ======================================================================== */
-/* bcrypt                                                                    */
-/* ======================================================================== */
-#define STATUS_INVALID_HANDLE ((LONG)0xC0000008)
-#define STATUS_INVALID_PARAMETER ((LONG)0xC000000D)
-#define BCRYPT_RNG_USE_ENTROPY_IN_BUFFER 0x1u
-#define BCRYPT_USE_SYSTEM_PREFERRED_RNG 0x2u
-
-/* The system RNG; the entropy flag only mixes in what the caller put in the buffer, so it is
- * accepted and the buffer is simply overwritten. An algorithm handle is required unless the
- * system-preferred RNG is asked for. */
-API(bcrypt, LONG, BCryptGenRandom, (void *alg, BYTE *buf, ULONG cb, ULONG flags))
-{
-    if (flags & ~(BCRYPT_RNG_USE_ENTROPY_IN_BUFFER | BCRYPT_USE_SYSTEM_PREFERRED_RNG))
-        return STATUS_INVALID_PARAMETER;
-    if (!alg && !(flags & BCRYPT_USE_SYSTEM_PREFERRED_RNG))
-        return STATUS_INVALID_HANDLE;
-    if (!buf && cb)
-        return STATUS_INVALID_PARAMETER;
-    for (ULONG off = 0; off < cb;) {
-        ssize_t r = getrandom(buf + off, cb - off, 0);
-        if (r < 0 && errno == EINTR)
-            continue;
-        if (r <= 0)
-            return (LONG)0xC0000001; /* STATUS_UNSUCCESSFUL */
-        off += (ULONG)r;
-    }
-    return 0;
-}
 
 /* ======================================================================== */
 /* crypt32: certificate stores are always empty                              */

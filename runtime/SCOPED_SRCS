@@ -123,6 +123,9 @@ runtime/msvcp_thread.c
 # Win32 gap closing: CryptoAPI keys, crypt32 messages, winsock addresses, IStream, shell32/shlwapi
 # helpers, user32 hooks / LoadString / layered windows
 runtime/advapi32_crypt.c
+runtime/crypt_prim.c
+runtime/crypt_ecc.c
+runtime/bcrypt.c
 runtime/crypt32_msg.c
 runtime/ws2_addr.c
 runtime/ole32_stream.c
