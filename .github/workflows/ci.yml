@@ -1,0 +1,40 @@
+# Build anywin and run the whole test suite (tests/run.sh) on every push and pull request.
+# Arch Linux container: it ships ImageMagick 7 (`magick`), MinGW-w64, Xvfb, Mesa's software
+# Vulkan driver (lavapipe) and a static glibc (libc.a), which the tests need.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 60
+    steps:
+      - name: Install build and test tools
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git python curl \
+            mingw-w64-gcc clang \
+            xorg-server-xvfb xorg-xprop xdotool metacity imagemagick \
+            vulkan-icd-loader vulkan-swrast libxcb \
+            ttf-dejavu ttf-liberation
+
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: make -j"$(nproc)"
+
+      - name: Test
+        run: make test
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: build/tests/
+          if-no-files-found: ignore

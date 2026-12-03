@@ -1,18 +1,65 @@
 # anywin
 
+[![CI](https://github.com/gringoestrangeiro/anywin/actions/workflows/ci.yml/badge.svg)](https://github.com/gringoestrangeiro/anywin/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 A Windows → Linux relinker. It takes an x86-64 PE executable (and the DLLs it ships with) and
 produces one native Linux ELF that calls Linux implementations of the Win32 functions it imports.
 No Wine, no PE loader and no compatibility layer at run time: the Windows code is placed, relocated
 and bound to the runtime when the ELF is built.
 
+## Status
+
+Experimental, and growing one program at a time. It runs real programs, games included (see
+[What it runs](#what-it-runs)), but most Windows programs will still stop at a Win32 function that
+is not implemented yet: about 10% of the Win32 API is there ([coverage](docs/COVERAGE.md)).
+
+- **64-bit (x86-64) programs only.** 32-bit programs are not supported yet.
+- **One relink per program.** The output contains the program's own code, so it is for your own
+  use: a relinked commercial program cannot be shared any more than the original can.
+- **Not there yet:** game controllers, anti-cheat, XAudio2, IME, Direct3D without
+  DXVK, catch blocks in MSVC-compiled C++. The full list is under [What it runs](#what-it-runs).
+
+## Requirements
+
+- x86-64 Linux with an X server (Xorg, or XWayland on a Wayland desktop) for GUI programs.
+- To build anywin and relink programs: a C compiler (gcc; `CC` selects another), GNU make,
+  binutils, and the static C library (`libc.a`: part of `glibc` on Arch, `libc6-dev` on
+  Debian/Ubuntu, `glibc-static` on Fedora).
+- To run a relinked program: nothing for an ordinary program, which is a static ELF. Programs that
+  use OpenGL, Vulkan (including Direct3D through DXVK) or sound load the host's `libGL`,
+  `libvulkan`, `libX11` / `libxcb` and `libpulse-simple` (see [How it works](#how-it-works)).
+- To run the tests: MinGW-w64 (`x86_64-w64-mingw32-gcc`), Xvfb and xdotool; some tests also use
+  clang, ImageMagick 7 (`magick`), metacity and Mesa's lavapipe. A test whose tools are missing is
+  skipped.
+
+## Quick start
+
+`todo.exe`, a small Win32 GUI program built with MinGW, is in the repository:
+
 ```sh
-make                                   # builds build/anywin and build/libanywin.o
+git clone https://github.com/gringoestrangeiro/anywin && cd anywin
+make                       # builds build/anywin (the relinker) and build/libanywin.o (the runtime)
+build/anywin todo.exe -o todo
+./todo                     # a native Linux program: a to-do list with a ListView, menus and a tray icon
+```
+
+With your own program:
+
+```sh
+build/anywin --list app.exe            # which imports are implemented, which DLLs get bundled
 build/anywin app.exe -o app            # relink (DLLs next to the exe are bundled automatically)
 ./app                                  # an ordinary X11 program
-build/anywin --list app.exe            # which imports are implemented, which DLLs get bundled
 build/anywin --bundle-all app.exe      # also every .dll/.pyd in the exe's folder tree (plugins,
                                        # Python extension modules: loaded by computed path)
+ANYWIN_DEBUG=1 ./app                   # also log failed GetProcAddress / LoadLibrary lookups
+ANYWIN_STRICT=1 ./app                  # exit at the first unimplemented function instead
 ```
+
+An import that is not implemented is bound to a stub that prints
+`[anywin] unimplemented function called: ...` the first time it is called and returns 0, which
+some programs survive and most do not. If a program you care about fails, open an issue with the
+`--list` output and the log; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## How it works
 

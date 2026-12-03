@@ -1,5 +1,0 @@
-GDI32.dll ChoosePixelFormat   (imported by: SDL2.dll)
-GDI32.dll DescribePixelFormat   (imported by: SDL2.dll)
-GDI32.dll GetPixelFormat   (imported by: SDL2.dll)
-GDI32.dll SetPixelFormat   (imported by: SDL2.dll)
-GDI32.dll SwapBuffers   (imported by: SDL2.dll)

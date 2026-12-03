@@ -67,7 +67,7 @@ runtime/user32_misc.c
 runtime/controls/treeview.c
 runtime/controls/listbox.c
 runtime/winspool.c
-# SuperTuxKart bring-up (one owner per file; see docs/stk/)
+# SuperTuxKart bring-up
 runtime/msvcrt2.c
 runtime/msvcrt_jmp.c
 runtime/stk_kernel.c
