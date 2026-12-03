@@ -1046,7 +1046,13 @@ LRESULT aw_defwndproc(aw_win *w, UINT msg, WPARAM wp, LPARAM lp, int unicode)
         return 1; /* MA_ACTIVATE */
     case WM_SETCURSOR:
         if (LOWORD(lp) == NC_HTCLIENT_CODE) {
-            w->cursor_hidden = 0; /* the default handler restores the window's cursor */
+            /* the default handler sets the class cursor; a class without one keeps the thread's cursor */
+            if (w->cls && w->cls->cursor) {
+                w->cursor_hidden = 0;
+                aw_queue *q = aw_queue_for_tid(w->tid);
+                if (q && q->cursor_set)
+                    q->cursor = w->cls->cursor;
+            }
             aw_apply_cursor(w);
         }
         return TRUE;

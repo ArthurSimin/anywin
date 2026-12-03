@@ -195,22 +195,7 @@ API(kernel32, BOOL, SetThreadStackGuarantee, (ULONG *size))
     return TRUE;
 }
 
-/* Registered handlers are never invoked (faults reach the SEH layer), but the handle must be
- * non-NULL because callers treat NULL as failure. */
-API(kernel32, void *, AddVectoredExceptionHandler, (ULONG first, void *handler))
-{
-    (void)first;
-    (void)handler;
-    static char marker[16];
-    return marker;
-}
-
-API(kernel32, ULONG, RemoveVectoredExceptionHandler, (void *handle))
-{
-    (void)handle;
-    return 1;
-}
-
+/* AddVectoredExceptionHandler / AddVectoredContinueHandler: seh.c */
 /* RtlCaptureContext / RtlUnwindEx / RtlUnwind / RtlRestoreContext: seh.c */
 
 /* ---- FormatMessageW ----------------------------------------------------- */

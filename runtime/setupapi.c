@@ -299,3 +299,61 @@ API(setupapi, HKEY, SetupDiOpenDevRegKey, (HANDLE set, void *info, DWORD scope, 
     aw_set_last_error(E_NO_SUCH_DEVINST);
     return INVALID_HANDLE_VALUE;
 }
+
+/* the Ex form adds a device-info set to append to and a machine name: local, empty sets either way */
+API(setupapi, HANDLE, SetupDiGetClassDevsExA,
+    (const GUID_W *cls, const char *enumerator, HWND parent, DWORD flags, HANDLE set, const char *machine, void *rsv))
+{
+    (void)cls;
+    (void)enumerator;
+    (void)parent;
+    (void)flags;
+    (void)rsv;
+    if (machine && *machine) {
+        aw_set_last_error(E_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (set && set != INVALID_HANDLE_VALUE)
+        return devset_get(set) ? set : INVALID_HANDLE_VALUE;
+    return devset_new();
+}
+
+API(setupapi, HANDLE, SetupDiGetClassDevsExW,
+    (const GUID_W *cls, const WCHAR *enumerator, HWND parent, DWORD flags, HANDLE set, const WCHAR *machine, void *rsv))
+{
+    (void)cls;
+    (void)enumerator;
+    (void)parent;
+    (void)flags;
+    (void)rsv;
+    if (machine && *machine) {
+        aw_set_last_error(E_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (set && set != INVALID_HANDLE_VALUE)
+        return devset_get(set) ? set : INVALID_HANDLE_VALUE;
+    return devset_new();
+}
+
+/* no device can be named by an element of an empty set */
+API(setupapi, BOOL, SetupDiGetDeviceInstanceIdA, (HANDLE set, void *info, char *id, DWORD size, DWORD *need))
+{
+    (void)info;
+    (void)id;
+    (void)size;
+    (void)need;
+    if (devset_get(set))
+        aw_set_last_error(E_INVALID_PARAMETER);
+    return FALSE;
+}
+
+API(setupapi, BOOL, SetupDiGetDeviceInstanceIdW, (HANDLE set, void *info, WCHAR *id, DWORD size, DWORD *need))
+{
+    (void)info;
+    (void)id;
+    (void)size;
+    (void)need;
+    if (devset_get(set))
+        aw_set_last_error(E_INVALID_PARAMETER);
+    return FALSE;
+}

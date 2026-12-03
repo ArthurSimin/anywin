@@ -155,6 +155,7 @@ API(user32, BOOL, RegisterRawInputDevices, (const RAWINPUTDEVICE_L *devs, UINT n
         }
     }
     pthread_mutex_lock(&g_mu);
+    int mouse_was = g_reg[0].on;
     for (UINT i = 0; i < n; i++) {
         int s = reg_slot(devs[i].page, devs[i].usage);
         if (s < 0)
@@ -169,7 +170,10 @@ API(user32, BOOL, RegisterRawInputDevices, (const RAWINPUTDEVICE_L *devs, UINT n
             g_reg[s].target = devs[i].target;
         }
     }
+    int mouse_now = g_reg[0].on;
     pthread_mutex_unlock(&g_mu);
+    if (mouse_now != mouse_was)
+        aw_raw_motion_need(mouse_now ? 1 : -1);
     return TRUE;
 }
 
@@ -202,13 +206,48 @@ API(user32, UINT, GetRegisteredRawInputDevices, (RAWINPUTDEVICE_L *devs, UINT *n
     return k;
 }
 
+/* Relative mouse motion comes from the device (PEV_RAWMOTION) while somebody reads it: a raw input
+ * mouse registration or an acquired DirectInput mouse. Pointer positions (PEV_MOTION) then give no
+ * motion, so a program moving the pointer itself (recentering it with SetCursorPos) does not cancel
+ * the user's movement. Without XInput 2, the motion is the pointer's change of position. */
+static int g_raw_users, g_raw_on;
+static pthread_mutex_t g_raw_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void aw_raw_motion_need(int delta)
+{
+    pthread_mutex_lock(&g_raw_mu);
+    int was = g_raw_users > 0;
+    g_raw_users += delta;
+    if (g_raw_users < 0)
+        g_raw_users = 0;
+    int now = g_raw_users > 0;
+    if (now != was && aw_display) {
+        int on = plat_raw_motion(now);
+        __atomic_store_n(&g_raw_on, now && on, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_raw_mu);
+}
+
+/* Moves the pointer for a device-level reader (an exclusive DirectInput mouse): the warp's own
+ * motion event then measures zero, so it is not reported as movement. */
+void aw_rawinput_warp(int x, int y)
+{
+    pthread_mutex_lock(&g_mu);
+    g_last_x = x;
+    g_last_y = y;
+    g_have_last = 1;
+    pthread_mutex_unlock(&g_mu);
+    if (aw_display)
+        plat_warp_pointer(x, y);
+}
+
 /* Raw input of one X event for the registered window. Returns 1 when the legacy messages of the
  * event must not be sent (RIDEV_NOLEGACY). */
 int aw_rawinput_event(const aw_plat_event *ev)
 {
     int kbd = ev->type == PEV_KEYDOWN || ev->type == PEV_KEYUP;
     int mouse = ev->type == PEV_BUTTONDOWN || ev->type == PEV_BUTTONUP || ev->type == PEV_MOTION ||
-                ev->type == PEV_WHEEL;
+                ev->type == PEV_WHEEL || ev->type == PEV_RAWMOTION;
     if (!kbd && !mouse)
         return 0;
     int s = kbd ? 1 : 0;
@@ -217,7 +256,13 @@ int aw_rawinput_event(const aw_plat_event *ev)
     pthread_mutex_lock(&g_mu);
     /* the relative motion is tracked even with nobody registered, so the first record is right */
     int dx = 0, dy = 0, warp = 0, wx = 0, wy = 0;
-    if (mouse) {
+    int raw_on = __atomic_load_n(&g_raw_on, __ATOMIC_ACQUIRE);
+    if (ev->type == PEV_RAWMOTION) {
+        if (raw_on) {
+            dx = ev->x;
+            dy = ev->y;
+        }
+    } else if (mouse) {
         if (g_have_last) {
             dx = ev->root_x - g_last_x;
             dy = ev->root_y - g_last_y;
@@ -239,6 +284,8 @@ int aw_rawinput_event(const aw_plat_event *ev)
                 g_last_y = wy;
             }
         }
+        if (raw_on) /* the motion comes from the device events */
+            dx = dy = 0;
     }
     int on = g_reg[s].on;
     DWORD flags = g_reg[s].flags;
@@ -246,8 +293,15 @@ int aw_rawinput_event(const aw_plat_event *ev)
     pthread_mutex_unlock(&g_mu);
     if (warp && aw_display)
         plat_warp_pointer(wx, wy);
-    if (!on)
+    aw_dinput_feed(ev, dx, dy); /* DirectInput devices see the same device input */
+    if (ev->type == PEV_RAWMOTION) {
+        if (!on || (!dx && !dy))
+            return 1; /* not a pointer event: nothing else to do */
+    } else if (!on) {
         return 0;
+    }
+    if (ev->type == PEV_MOTION && raw_on && !dx && !dy)
+        return (flags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY; /* no raw record: the device events carry the motion */
 
     aw_win *xw = aw_win_from_xwin(ev->win);
     aw_win *top = xw ? aw_top_ancestor(xw) : NULL;
@@ -277,7 +331,7 @@ int aw_rawinput_event(const aw_plat_event *ev)
         ri.header.type = RIM_TYPEMOUSE;
         ri.header.device = DEV_MOUSE;
         ri.data.mouse.flags = 0; /* MOUSE_MOVE_RELATIVE */
-        if (ev->type == PEV_MOTION) {
+        if (ev->type == PEV_MOTION || ev->type == PEV_RAWMOTION) {
             ri.data.mouse.last_x = dx;
             ri.data.mouse.last_y = dy;
         } else if (ev->type == PEV_WHEEL) {
@@ -308,9 +362,18 @@ int aw_rawinput_event(const aw_plat_event *ev)
         g_ring[seq % RING] = ri;
         g_ring_seq[seq % RING] = seq;
         pthread_mutex_unlock(&g_mu);
+        int px = ev->root_x, py = ev->root_y;
+        if (ev->type == PEV_RAWMOTION) { /* no position: the pointer's last one */
+            pthread_mutex_lock(&g_mu);
+            px = g_last_x;
+            py = g_last_y;
+            pthread_mutex_unlock(&g_mu);
+        }
         aw_post_input(target, WM_INPUT, ri.header.wparam, (LPARAM)(uintptr_t)(HANDLE_BASE + (seq & 0x0FFFFFFFu)),
-                      ev->time, ev->root_x, ev->root_y);
+                      ev->time, px, py);
     }
+    if (ev->type == PEV_RAWMOTION)
+        return 1;
 
     if ((flags & RIDEV_NOLEGACY) != RIDEV_NOLEGACY)
         return 0;

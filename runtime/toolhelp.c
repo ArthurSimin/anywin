@@ -4,6 +4,7 @@
  * processes under /proc, with the executable name taken from /proc/PID/exe (or comm for kernel
  * threads) and the parent/thread counts from /proc/PID/status. */
 #include "aw.h"
+#include "modules.h"
 #include "k32.h"
 #include <dirent.h>
 #include <unistd.h>
@@ -41,6 +42,8 @@ struct procsnap {
     struct procinfo *v;
     DWORD tn, tpos;
     struct thentry *tv;
+    DWORD mn, mpos; /* TH32CS_SNAPMODULE: the loaded modules (PEB.Ldr load order) */
+    aw_ldr_mod *mv;
 };
 
 static int numeric(const char *s)
@@ -136,6 +139,7 @@ void aw_snapshot_free(void *p)
         return;
     free(s->v);
     free(s->tv);
+    free(s->mv);
     free(s);
 }
 
@@ -167,35 +171,37 @@ static struct procsnap *process_snapshot(void)
     return s;
 }
 
+static void module_snapshot(struct procsnap *s)
+{
+    int n = aw_ldr_snapshot(NULL, 0);
+    s->mv = calloc((size_t)(n ? n : 1), sizeof *s->mv);
+    if (s->mv)
+        s->mn = (DWORD)aw_ldr_snapshot(s->mv, n);
+    if (s->mn > (DWORD)n)
+        s->mn = (DWORD)n;
+}
+
 API(kernel32, HANDLE, CreateToolhelp32Snapshot, (DWORD flags, DWORD pid))
 {
     (void)pid;
-    if (flags & (TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD)) {
-        struct procsnap *s = (flags & TH32CS_SNAPPROCESS) ? process_snapshot() : calloc(1, sizeof *s);
-        if (!s) {
-            aw_set_last_error(8);
-            return INVALID_HANDLE_VALUE;
-        }
-        if (flags & TH32CS_SNAPTHREAD)
-            thread_snapshot(s);
-        aw_object *o = aw_object_new(H_SNAP);
-        *aw_obj_ext(o) = s;
-        HANDLE h = aw_handle_alloc(H_SNAP, o);
-        if (!h) {
-            aw_snapshot_free(s);
-            free(o);
-            return INVALID_HANDLE_VALUE;
-        }
-        aw_set_last_error(0);
-        return h;
-    }
-    if (!(flags & TH32CS_SNAPMODULE)) {
-        aw_set_last_error(ERR_INVALID_HANDLE);
+    if (!(flags & (TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD | TH32CS_SNAPMODULE))) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    aw_object *o = aw_object_new(H_FILE);
-    HANDLE h = aw_handle_alloc(H_FILE, o);
+    struct procsnap *s = (flags & TH32CS_SNAPPROCESS) ? process_snapshot() : calloc(1, sizeof *s);
+    if (!s) {
+        aw_set_last_error(8);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (flags & TH32CS_SNAPTHREAD)
+        thread_snapshot(s);
+    if (flags & TH32CS_SNAPMODULE) /* modules of this process: other processes' are not visible */
+        module_snapshot(s);
+    aw_object *o = aw_object_new(H_SNAP);
+    *aw_obj_ext(o) = s;
+    HANDLE h = aw_handle_alloc(H_SNAP, o);
     if (!h) {
+        aw_snapshot_free(s);
         free(o);
         return INVALID_HANDLE_VALUE;
     }
@@ -203,59 +209,56 @@ API(kernel32, HANDLE, CreateToolhelp32Snapshot, (DWORD flags, DWORD pid))
     return h;
 }
 
-static void fill_main_module(MODULEENTRY32W_L *m)
-{
-    m->th32ModuleID = 1;
-    m->th32ProcessID = (DWORD)getpid();
-    m->modBaseAddr = (BYTE *)__aw_image_base;
-    m->modBaseSize = 0; /* the size of the image is not known to the runtime */
-    m->hModule = (HMODULE)__aw_image_base;
-    WCHAR *exe = aw_u2w(aw_exe_win, -1);
-    WCHAR *base = exe;
-    for (WCHAR *p = exe; *p; p++)
-        if (*p == '\\')
-            base = p + 1;
-    size_t n = aw_wcslen(base);
-    if (n > 255)
-        n = 255;
-    memcpy(m->szModule, base, n * sizeof(WCHAR));
-    m->szModule[n] = 0;
-    size_t en = aw_wcslen(exe);
-    if (en > 259)
-        en = 259;
-    memcpy(m->szExePath, exe, en * sizeof(WCHAR));
-    m->szExePath[en] = 0;
-    free(exe);
-}
+static struct procsnap *snap_get(HANDLE h);
 
-API(kernel32, BOOL, Module32FirstW, (HANDLE snap, MODULEENTRY32W_L *m))
+/* MODULEENTRY32 (ANSI, 568 bytes) and MODULEENTRY32W (1080 bytes) share the header up to
+ * szModule (offset 48); szExePath is at 304 (char) or 560 (WCHAR). */
+static BOOL mod_next(HANDLE snap, void *out, int wide, int first)
 {
-    if (!aw_handle_object(snap)) {
+    struct procsnap *s = snap_get(snap);
+    if (!s) {
         aw_set_last_error(ERR_INVALID_HANDLE);
         return FALSE;
     }
-    if (!m || m->dwSize < sizeof *m) {
+    DWORD need = wide ? sizeof(MODULEENTRY32W_L) : 568;
+    if (!out || *(DWORD *)out < need) {
         aw_set_last_error(ERR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    DWORD size = m->dwSize;
-    memset(m, 0, sizeof *m);
-    m->dwSize = size;
-    fill_main_module(m);
+    if (first)
+        s->mpos = 0;
+    if (s->mpos >= s->mn) {
+        aw_set_last_error(ERR_NO_MORE_FILES);
+        return FALSE;
+    }
+    const aw_ldr_mod *m = &s->mv[s->mpos++];
+    DWORD size = *(DWORD *)out;
+    MODULEENTRY32W_L *e = out; /* header fields only */
+    memset(out, 0, need);
+    e->dwSize = size;
+    e->th32ModuleID = 1;
+    e->th32ProcessID = (DWORD)getpid();
+    e->GlblcntUsage = e->ProccntUsage = 0xffff;
+    e->modBaseAddr = m->base;
+    e->modBaseSize = m->size;
+    e->hModule = (HMODULE)m->base;
+    if (wide) {
+        memcpy(e->szModule, m->name, sizeof m->name);
+        memcpy(e->szExePath, m->path, sizeof m->path);
+    } else {
+        aw_w2u_buf(m->name, -1, (char *)out + 48, 256);
+        ((char *)out)[48 + 255] = 0;
+        aw_w2u_buf(m->path, -1, (char *)out + 304, 260);
+        ((char *)out)[304 + 259] = 0;
+    }
     aw_set_last_error(0);
     return TRUE;
 }
 
-API(kernel32, BOOL, Module32NextW, (HANDLE snap, MODULEENTRY32W_L *m))
-{
-    (void)m;
-    if (!aw_handle_object(snap)) {
-        aw_set_last_error(ERR_INVALID_HANDLE);
-        return FALSE;
-    }
-    aw_set_last_error(ERR_NO_MORE_FILES);
-    return FALSE;
-}
+API(kernel32, BOOL, Module32FirstW, (HANDLE snap, MODULEENTRY32W_L *m)) { return mod_next(snap, m, 1, 1); }
+API(kernel32, BOOL, Module32NextW, (HANDLE snap, MODULEENTRY32W_L *m)) { return mod_next(snap, m, 1, 0); }
+API(kernel32, BOOL, Module32First, (HANDLE snap, void *m)) { return mod_next(snap, m, 0, 1); }
+API(kernel32, BOOL, Module32Next, (HANDLE snap, void *m)) { return mod_next(snap, m, 0, 0); }
 
 /* ---- PROCESSENTRY32: the bare names are the ANSI entries (they carry a char file name), the W
  * entries the same record with a WCHAR file name. ------------------------------------------------ */

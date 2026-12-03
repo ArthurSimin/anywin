@@ -281,6 +281,36 @@ static struct vkwin *win_find_l(HWND h)
     return NULL;
 }
 
+/* More than one GPU in the machine (a laptop's integrated + discrete pair): Vulkan may render on a
+ * GPU that does not drive the X screen (PRIME render offload). A fullscreen window that the
+ * compositor unredirects is then no longer updated on screen with the NVIDIA driver (the frame
+ * freezes while the window has focus), so such windows ask the compositor never to unredirect
+ * them (_NET_WM_BYPASS_COMPOSITOR = 2). ANYWIN_UNREDIRECT=1 leaves the choice to the compositor,
+ * ANYWIN_UNREDIRECT=0 asks for compositing on any machine. */
+static int keep_composited(void)
+{
+    static int v = -1;
+    if (v >= 0)
+        return v;
+    const char *e = getenv("ANYWIN_UNREDIRECT");
+    if (e && *e)
+        return v = (*e == '0');
+    char seen[8][256];
+    int n = 0;
+    for (int i = 0; i < 16 && n < 8; i++) {
+        char link[64], real[256];
+        snprintf(link, sizeof link, "/sys/class/drm/card%d/device", i);
+        if (!realpath(link, real))
+            continue;
+        int dup = 0;
+        for (int j = 0; j < n; j++)
+            dup |= !strcmp(seen[j], real);
+        if (!dup)
+            snprintf(seen[n++], sizeof seen[0], "%s", real);
+    }
+    return v = n > 1;
+}
+
 /* a reference to h's child window (created on first use), 0 when h has no X window */
 static uint32_t win_ref(HWND h)
 {
@@ -298,6 +328,8 @@ static uint32_t win_ref(HWND h)
             pthread_mutex_unlock(&g_mu);
             return 0;
         }
+        if (keep_composited())
+            plat_window_bypass_compositor(parent, 2);
         plat_sync(); /* created before the driver's connection refers to it */
         g = calloc(1, sizeof *g);
         g->hwnd = h;

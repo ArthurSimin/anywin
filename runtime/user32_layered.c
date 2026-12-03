@@ -23,6 +23,10 @@ typedef struct {
     BYTE op, flags, alpha, format;
 } AW_BLENDFUNCTION;
 
+/* x11.c: keeps the composed image as the window's background pixmap so the server repaints it
+ * without the app having to handle Expose (layered windows never paint themselves on Windows). */
+extern void plat_window_set_content(uint32_t win, const aw_surface *s, const RECT *r);
+
 API(user32, BOOL, UpdateLayeredWindow,
     (HWND h, HDC hdc_dst, POINT *pdst, SIZE *psize, HDC hdc_src, POINT *psrc, COLORREF key, AW_BLENDFUNCTION *blend,
      DWORD flags))
@@ -91,6 +95,7 @@ API(user32, BOOL, UpdateLayeredWindow,
         }
         RECT r = {0, 0, cw, ch};
         surface_mark_dirty(dst, &r);
+        plat_window_set_content(w->xwin, dst, &r);
         if (!per_pixel) { /* 255 clears the opacity property, so a fade can end fully opaque */
             aw_win *top = aw_top_ancestor(w);
             if (top && top->xwin && aw_display)

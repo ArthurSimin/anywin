@@ -1298,6 +1298,13 @@ API(kernel32, BOOL, GetVersionExW, (void *vi))
     return TRUE;
 }
 
+/* RtlGetVersion: the same record (RTL_OSVERSIONINFOW / EXW); ntdll reports the true version
+ * regardless of the program's manifest, and returns an NTSTATUS. */
+API(ntdll, LONG, RtlGetVersion, (void *vi))
+{
+    return __aw_kernel32_GetVersionExW(vi) ? 0 : (LONG)0xC000000Du; /* STATUS_INVALID_PARAMETER */
+}
+
 API(kernel32, BOOL, GetVersionExA, (void *vi))
 {
     uint8_t *p = vi;

@@ -1100,9 +1100,61 @@ void aw_user_init(void)
     g_init_state = 2;
 }
 
+BOOL WINAPI __aw_user32_EnumWindows(ENUMWINDOWSPROC proc, LPARAM lp);
+/* ---- EnumChildWindows ---------------------------------------------------------------------- */
+/* Every descendant of the parent (children, their children...), each child followed by its own
+ * descendants; a NULL parent enumerates the top-level windows. The list is taken first, so the
+ * callback may create or destroy windows; destroyed ones are skipped. */
+static int is_descendant(const aw_win *w, HWND parent)
+{
+    for (int depth = 0; w && w->parent && depth < 256; depth++) {
+        if (w->parent == parent)
+            return 1;
+        w = aw_win_from_hwnd(w->parent);
+    }
+    return 0;
+}
+
+static int collect_children(HWND parent, HWND *out, int n, int cap)
+{
+    for (int i = 0; i < aw_win_limit && n < cap; i++) {
+        aw_win *w = aw_win_slot(i);
+        if (!w || !w->used || w->destroyed || w->parent != parent)
+            continue;
+        out[n++] = w->hwnd;
+        n = collect_children(w->hwnd, out, n, cap);
+    }
+    return n;
+}
+
+API(user32, BOOL, EnumChildWindows, (HWND parent, ENUMWINDOWSPROC proc, LPARAM lp))
+{
+    if (!parent)
+        return __aw_user32_EnumWindows(proc, lp);
+    if (!proc) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!aw_win_from_hwnd(parent)) {
+        aw_set_last_error(1400); /* ERROR_INVALID_WINDOW_HANDLE */
+        return FALSE;
+    }
+    HWND list[1024];
+    int n = collect_children(parent, list, 0, 1024);
+    for (int i = 0; i < n; i++) {
+        aw_win *w = aw_win_from_hwnd(list[i]);
+        if (!w || w->destroyed || !is_descendant(w, parent))
+            continue;
+        if (!proc(list[i], lp))
+            return FALSE;
+    }
+    return TRUE;
+}
+
 /* ---- EnumWindows ------------------------------------------------------------------------- */
 /* Top-level windows in table order (creation order): the desktop's own window object, message-only
  * windows and children are not enumerated, as on Windows. */
+BOOL WINAPI __aw_user32_EnumWindows(ENUMWINDOWSPROC proc, LPARAM lp);
 API(user32, BOOL, EnumWindows, (ENUMWINDOWSPROC proc, LPARAM lp))
 {
     if (!proc) {

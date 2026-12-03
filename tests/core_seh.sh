@@ -3,7 +3,9 @@
 # exception code, RIP and RVA, stdout kept, the process killed by SIGSEGV (status 139). An
 # UnhandledExceptionFilter set by the program runs first. (2) C __try/__except/__finally and
 # RaiseException (tests/core_seh_try_probe.c, compiled by clang for the mingw target because gcc
-# has no __try; skipped when clang is missing).
+# has no __try; skipped when clang is missing). (3) tests/core_seh_veh_probe.c: chained and v2
+# unwind info, vectored exception/continue handlers, a call through NULL inside __try, a direct
+# UnhandledExceptionFilter call, and __fastfail ending the process without running handlers.
 # Usage: tests/core_seh.sh [build-dir]
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -56,6 +58,24 @@ else
         check "try/except probe: all cases pass" "$([ "$rc" = 0 ] && [ "$(grep -c '^PASS' "$work/try.out")" = 3 ]; echo $?)"
     else
         echo "core_seh: SKIP try/except probe (clang could not build it, see $work/try.cc.log)" >&2
+    fi
+
+    # ---- (3) chained unwind info, vectored handlers, Rip 0 leaf walk, __fastfail ---------------
+    if clang --target=x86_64-w64-mingw32 -fms-extensions -O1 -c "$root/tests/core_seh_veh_probe.c" \
+        -o "$work/veh.o" 2>"$work/veh.cc.log" \
+        && x86_64-w64-mingw32-gcc -O1 -o "$work/veh.exe" "$work/veh.o"; then
+        relink "$work/veh.exe" "$work/veh" || { echo "core_seh: relink failed (log: $work/veh.relink.log)"; exit 1; }
+        "$work/veh" >"$work/veh.out" 2>"$work/veh.err"; rc=$?
+        cat "$work/veh.out"
+        check "vectored/unwind probe: all cases pass" \
+            "$([ "$rc" = 0 ] && [ "$(grep -c '^PASS' "$work/veh.out")" = 13 ]; echo $?)"
+        "$work/veh" fastfail >"$work/ff.out" 2>"$work/ff.err"; rc=$?
+        check "__fastfail: exit status of STATUS_STACK_BUFFER_OVERRUN (0xc0000409 & 0xff)" "$([ "$rc" = 9 ]; echo $?)"
+        check "__fastfail: no handler runs, nothing after it" \
+            "$(grep -qx before "$work/ff.out" && ! grep -q 'handler ran\|after' "$work/ff.out"; echo $?)"
+        check "__fastfail: reported" "$(grep -q 'fast fail' "$work/ff.err"; echo $?)"
+    else
+        echo "core_seh: SKIP vectored/unwind probe (clang could not build it, see $work/veh.cc.log)" >&2
     fi
 fi
 

@@ -163,3 +163,6 @@ runtime/gdiplus_ico.c
 # Core Audio (WASAPI) render path over the host sound server
 runtime/mmdevapi.c
 runtime/winhttp.c
+runtime/iphlpapi_ip.c
+runtime/k32_psapi.c
+runtime/dinput8.c

@@ -30,14 +30,15 @@ enum {
     OP_SetSelectionOwner = 22, OP_GetSelectionOwner = 23, OP_ConvertSelection = 24, OP_SendEvent = 25,
     OP_GrabPointer = 26, OP_UngrabPointer = 27, OP_GrabKeyboard = 31, OP_UngrabKeyboard = 32,
     OP_QueryPointer = 38, OP_TranslateCoordinates = 40, OP_SetInputFocus = 42, OP_OpenFont = 45,
-    OP_CreateGC = 55, OP_PutImage = 72, OP_GetImage = 73, OP_CreateGlyphCursor = 94, OP_FreeCursor = 95,
+    OP_CreatePixmap = 53, OP_FreePixmap = 54, OP_CreateGC = 55, OP_ClearArea = 61,
+    OP_PutImage = 72, OP_GetImage = 73, OP_CreateGlyphCursor = 94, OP_FreeCursor = 95,
     OP_GetKeyboardMapping = 101, OP_Bell = 104, OP_GetModifierMapping = 119
 };
 
 enum { EV_KeyPress = 2, EV_KeyRelease, EV_ButtonPress, EV_ButtonRelease, EV_MotionNotify, EV_EnterNotify,
-       EV_LeaveNotify, EV_FocusIn, EV_FocusOut, EV_Expose = 12, EV_UnmapNotify = 18, EV_MapNotify,
+       EV_LeaveNotify, EV_FocusIn, EV_FocusOut, EV_KeymapNotify, EV_Expose = 12, EV_UnmapNotify = 18, EV_MapNotify,
        EV_ConfigureNotify = 22, EV_PropertyNotify = 28, EV_SelectionClear, EV_SelectionRequest,
-       EV_SelectionNotify, EV_ClientMessage = 33, EV_MappingNotify };
+       EV_SelectionNotify, EV_ClientMessage = 33, EV_MappingNotify, EV_GenericEvent };
 
 #define MASK_KeyPress 0x1
 #define MASK_KeyRelease 0x2
@@ -46,6 +47,7 @@ enum { EV_KeyPress = 2, EV_KeyRelease, EV_ButtonPress, EV_ButtonRelease, EV_Moti
 #define MASK_EnterWindow 0x10
 #define MASK_LeaveWindow 0x20
 #define MASK_PointerMotion 0x40
+#define MASK_KeymapState 0x4000
 #define MASK_Exposure 0x8000
 #define MASK_StructureNotify 0x20000
 #define MASK_SubstructureNotify 0x80000
@@ -134,6 +136,8 @@ struct xwin {
     uint32_t id;
     int kind, mapped, w, h, x, y, resizable;
     int frame_set, decorated, fullscreen; /* last plat_window_set_frame state (frame_set: sent once) */
+    uint32_t content_pm;                  /* background pixmap retaining layered content (0 = none) */
+    int content_w, content_h;
 };
 static struct xwin *wins;
 static int nwins, capwins;
@@ -288,7 +292,7 @@ static size_t pkt_ready(void) {
     if (iblen - ibpos < 32) return 0;
     const uint8_t *p = ib + ibpos;
     size_t n = 32;
-    if (p[0] == 1) n += 4 * (size_t)u32(p + 4);
+    if (p[0] == 1 || (p[0] & 0x7f) == EV_GenericEvent) n += 4 * (size_t)u32(p + 4);
     if (iblen - ibpos < n) return 0;
     return n;
 }
@@ -754,6 +758,15 @@ static void key_text(uint32_t ks, unsigned st, char out[8]) {
  * Event queue
  * ====================================================================== */
 static void q_push(const aw_plat_event *e, int xlate) {
+    if (qcount && e->type == PEV_RAWMOTION) { /* deltas add up */
+        int last = (qhead + qcount - 1) % QCAP;
+        if (qev[last].type == PEV_RAWMOTION && qev[last].win == e->win) {
+            qev[last].x += e->x;
+            qev[last].y += e->y;
+            qev[last].time = e->time;
+            return;
+        }
+    }
     if (qcount && e->type == PEV_MOTION) {
         int last = (qhead + qcount - 1) % QCAP;
         if (qev[last].type == PEV_MOTION && qev[last].win == e->win) {
@@ -804,6 +817,179 @@ static int q_pop(aw_plat_event *out) {
         }
     }
     return 1;
+}
+
+/* ---- XInput 2 raw motion ----------------------------------------------------------------------
+ * Relative mouse input (DirectInput, raw input) is the device's own motion: XI_RawMotion events,
+ * selected on the root window while somebody reads relative input. Unlike pointer positions they
+ * keep coming at the screen's edges and are not changed by warps (SetCursorPos, a program
+ * recentering the pointer every frame), whatever the window's size or style. The raw (unaccelerated)
+ * values of valuators 0 and 1 are used; an absolute device (a tablet, a test pointer) gives its
+ * motion as the change of its position. Each event is queued as PEV_RAWMOTION for the window that
+ * has the keyboard focus (0 when none of ours has it). */
+#define XI_DEVS 64
+static struct {
+    int state;     /* 0 not tried, 1 available, 2 unavailable */
+    int major;     /* the extension's major opcode */
+    int on;        /* XI_RawMotion selected */
+    uint32_t focus;
+    double fx, fy; /* fractions not yet reported */
+    int ndev;
+    struct {
+        uint16_t id;
+        uint8_t abs[2], have[2];
+        double last[2];
+    } dev[XI_DEVS];
+} xi;
+
+static double fp3232(const uint8_t *p) { return (double)(int32_t)u32(p) + (double)u32(p + 4) / 4294967296.0; }
+
+/* XIQueryDevice(XIAllDevices): which devices have absolute X / Y valuators */
+static void xi_query_devices(void) {
+    rq_begin((uint8_t)xi.major, 48);
+    w16(0); /* XIAllDevices */
+    w16(0);
+    uint32_t seq = rq_end();
+    size_t len = 0;
+    uint8_t *rp = xreply(seq, &len);
+    if (!rp) return;
+    int n = (int)u16(rp + 8);
+    size_t o = 32;
+    xi.ndev = 0;
+    for (int d = 0; d < n && o + 12 <= len; d++) {
+        uint16_t id = (uint16_t)u16(rp + o);
+        int ncls = (int)u16(rp + o + 6), nlen = (int)u16(rp + o + 8);
+        size_t c = o + 12 + (((size_t)nlen + 3) & ~(size_t)3);
+        int slot = xi.ndev < XI_DEVS ? xi.ndev++ : -1;
+        if (slot >= 0) memset(&xi.dev[slot], 0, sizeof xi.dev[slot]), xi.dev[slot].id = id;
+        /* an XTEST device (synthetic input: xdotool, VNC servers) declares relative axes but its
+         * motion requests carry absolute positions */
+        if (slot >= 0 && o + 12 + (size_t)nlen <= len && memmem(rp + o + 12, (size_t)nlen, "XTEST", 5))
+            xi.dev[slot].abs[0] = xi.dev[slot].abs[1] = 2;
+        for (int k = 0; k < ncls && c + 4 <= len; k++) {
+            int type = (int)u16(rp + c), clen = (int)u16(rp + c + 2) * 4;
+            if (clen < 4) break;
+            if (type == 2 && c + 44 <= len && slot >= 0) { /* ValuatorClass: number at 6, mode at 40 */
+                int num = (int)u16(rp + c + 6);
+                if (num < 2 && xi.dev[slot].abs[num] != 2) xi.dev[slot].abs[num] = rp[c + 40] == 1;
+            }
+            c += (size_t)clen;
+        }
+        o = c;
+    }
+    free(rp);
+}
+
+static void xi_init(void) {
+    xi.state = 2;
+    const char *off = getenv("ANYWIN_NO_XI2");
+    if (off && *off && *off != '0') return;
+    static const char name[] = "XInputExtension";
+    rq_begin(98, 0); /* QueryExtension */
+    w16(sizeof name - 1);
+    w16(0);
+    wbytes(name, sizeof name - 1);
+    uint8_t *rp = xreply(rq_end(), NULL);
+    if (!rp) return;
+    int present = rp[8], major = rp[9];
+    free(rp);
+    if (!present) return;
+    rq_begin((uint8_t)major, 47); /* XIQueryVersion 2.2 */
+    w16(2);
+    w16(2);
+    rp = xreply(rq_end(), NULL);
+    if (!rp) return;
+    int vmaj = (int)u16(rp + 8);
+    free(rp);
+    if (vmaj < 2) return;
+    xi.major = major;
+    xi.state = 1;
+    xi_query_devices();
+    TRACE("x11: XInput %d raw motion available (%d devices)\n", vmaj, xi.ndev);
+}
+
+int plat_raw_motion(int on) {
+    X_GUARD();
+    if (X.state != 2) return 0;
+    if (xi.state == 0) xi_init();
+    if (xi.state != 1) return 0;
+    on = on != 0;
+    if (xi.on == on) return 1;
+    rq_begin((uint8_t)xi.major, 46); /* XISelectEvents(root, 1 mask) */
+    w32(X.root);
+    w16(1);
+    w16(0);
+    w16(1); /* XIAllMasterDevices */
+    w16(1); /* mask length: 1 word */
+    w32(on ? 1u << 17 : 0); /* XI_RawMotion */
+    rq_end();
+    flush_out();
+    xi.on = on;
+    xi.fx = xi.fy = 0;
+    for (int i = 0; i < xi.ndev; i++) xi.dev[i].have[0] = xi.dev[i].have[1] = 0;
+    return 1;
+}
+
+static void xi_raw_motion(const uint8_t *p) {
+    if (!xi.on) return;
+    size_t len = 32 + 4 * (size_t)u32(p + 4);
+    int vlen = (int)u16(p + 22);
+    uint16_t src = (uint16_t)u16(p + 20);
+    const uint8_t *mask = p + 32;
+    if (32 + 4 * (size_t)vlen > len) return;
+    int nset = 0;
+    for (int b = 0; b < vlen * 32; b++)
+        if (mask[b >> 3] & (1u << (b & 7))) nset++;
+    const uint8_t *raw = mask + 4 * vlen + 8 * (size_t)nset; /* after the processed values */
+    if ((size_t)(raw - p) + 8 * (size_t)nset > len) return;
+    int di = -1;
+    for (int i = 0; i < xi.ndev; i++)
+        if (xi.dev[i].id == src) di = i;
+    double d[2] = {0, 0};
+    for (int b = 0, k = 0; b < vlen * 32; b++) {
+        if (!(mask[b >> 3] & (1u << (b & 7)))) continue;
+        if (b < 2) {
+            double v = fp3232(raw + 8 * k);
+            if (di >= 0 && xi.dev[di].abs[b]) {
+                d[b] = xi.dev[di].have[b] ? v - xi.dev[di].last[b] : 0;
+                xi.dev[di].last[b] = v;
+                xi.dev[di].have[b] = 1;
+            } else {
+                d[b] = v;
+            }
+        }
+        k++;
+    }
+    xi.fx += d[0];
+    xi.fy += d[1];
+    int ix = (int)xi.fx, iy = (int)xi.fy;
+    if (!ix && !iy) return;
+    xi.fx -= ix;
+    xi.fy -= iy;
+    aw_plat_event e;
+    memset(&e, 0, sizeof e);
+    e.type = PEV_RAWMOTION;
+    e.win = xi.focus;
+    e.x = ix;
+    e.y = iy;
+    e.time = u32(p + 12);
+    q_push(&e, 0);
+}
+
+static pthread_mutex_t g_keymap_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t g_keymap[32]; /* X keymap bits of the last KeymapNotify, bit kc = keycode kc held */
+
+void plat_keymap_held(uint8_t held[512]) {
+    uint8_t km[32];
+    pthread_mutex_lock(&g_keymap_mu);
+    memcpy(km, g_keymap, 32);
+    pthread_mutex_unlock(&g_keymap_mu);
+    memset(held, 0, 512);
+    for (unsigned kc = 8; kc < 256; kc++)
+        if (km[kc >> 3] & (1u << (kc & 7))) {
+            int sc = scancode_of(kc);
+            if (sc > 0 && sc < 512) held[sc] = 1;
+        }
 }
 
 static void ev_push_simple(int type, uint32_t win) {
@@ -948,9 +1134,22 @@ static void dispatch(const uint8_t *p) {
          * Detail NotifyInferior is the focus moving between the window and one of its own subwindows
          * (the GL surface), and NotifyPointer / NotifyPointerRoot / NotifyDetailNone describe the
          * pointer-root focus mode, not the window having the focus. */
+        if (p[1] != 2 && p[1] < 5) /* our window has the keyboard, grabs included (raw motion goes there) */
+            xi.focus = (p[0] & 0x7f) == EV_FocusIn ? u32(p + 4) : 0;
         if (p[8] != 0 || p[1] == 2 || p[1] >= 5) break;
         ev_push_simple((p[0] & 0x7f) == EV_FocusIn ? PEV_FOCUSIN : PEV_FOCUSOUT, u32(p + 4));
         break;
+    case EV_GenericEvent:
+        if (xi.state == 1 && p[1] == xi.major && u16(p + 8) == 17 /* XI_RawMotion */)
+            xi_raw_motion(p);
+        break;
+    case EV_KeymapNotify: { /* after each FocusIn / EnterNotify: the keys held now (keycodes 8..255) */
+        pthread_mutex_lock(&g_keymap_mu);
+        memcpy(g_keymap + 1, p + 1, 31);
+        pthread_mutex_unlock(&g_keymap_mu);
+        ev_push_simple(PEV_KEYMAP, 0);
+        break;
+    }
     case EV_Expose:
         memset(&e, 0, sizeof e);
         e.type = PEV_EXPOSE;
@@ -1429,7 +1628,7 @@ uint32_t plat_window_create(int x, int y, int w, int h, int kind, uint32_t owner
     int popup = kind == PLAT_WIN_POPUP;
     uint32_t mask = MASK_Exposure | MASK_StructureNotify | MASK_KeyPress | MASK_KeyRelease |
                     MASK_ButtonPress | MASK_ButtonRelease | MASK_PointerMotion | MASK_EnterWindow |
-                    MASK_LeaveWindow | MASK_FocusChange;
+                    MASK_LeaveWindow | MASK_FocusChange | MASK_KeymapState;
     if (!popup) mask |= MASK_PropertyChange; /* WM_STATE: minimized / restored by the window manager */
     uint32_t vmask = CW_BackPixmap | CW_EventMask | (popup ? CW_OverrideRedirect : 0);
     rq_begin(OP_CreateWindow, 0);
@@ -1483,6 +1682,12 @@ void plat_window_destroy(uint32_t win) {
             memset(&X.tray[X.ntray], 0, sizeof X.tray[0]);
             break;
         }
+    struct xwin *rec = win_find(win);
+    if (rec && rec->content_pm) {
+        rq_begin(OP_FreePixmap, 0);
+        w32(rec->content_pm);
+        rq_end();
+    }
     win_remove(win);
     rq_begin(OP_DestroyWindow, 0);
     w32(win);
@@ -1497,6 +1702,7 @@ void plat_window_show(uint32_t win, int show) {
     rq_begin(show ? OP_MapWindow : OP_UnmapWindow, 0);
     w32(win);
     rq_end();
+    flush_out(); /* let the server (and the WM) act now, not at the next unrelated request */
 }
 
 /* Screen coordinates.  A managed, mapped window under a WM moves through _NET_MOVERESIZE_WINDOW
@@ -1883,6 +2089,63 @@ void plat_put(uint32_t win, const aw_surface *s, const RECT *r) {
     if (x0 >= x1 || y0 >= y1) return;
     if (X.img_msb || !shm_put(win, x0, y0, x1 - x0, y1 - y0, surface_row(s, y0) + x0, s->stride))
         put_rect(win, x0, y0, x1 - x0, y1 - y0, surface_row(s, y0) + x0, s->stride);
+}
+
+/* Retains a layered window's composed image as its background pixmap, so the server itself repaints
+ * the window whenever it becomes visible (first map, WM reparent, workspace switch, resize) instead
+ * of relying on the app to handle Expose.  The bitmap is uploaded once per update; ClearArea copies
+ * it into the window on the server side. */
+void plat_window_set_content(uint32_t win, const aw_surface *s, const RECT *r) {
+    X_GUARD();
+    if (X.state != 2 || !win || !s || s->w < 1 || s->h < 1) return;
+    struct xwin *rec = win_find(win);
+    if (!rec) return;
+    int x0 = 0, y0 = 0, x1 = s->w, y1 = s->h;
+    if (r) {
+        if (r->left > x0) x0 = (int)r->left;
+        if (r->top > y0) y0 = (int)r->top;
+        if (r->right < x1) x1 = (int)r->right;
+        if (r->bottom < y1) y1 = (int)r->bottom;
+    }
+    if (x0 >= x1 || y0 >= y1) return;
+    if (!rec->content_pm || rec->content_w != s->w || rec->content_h != s->h) {
+        if (rec->content_pm) {
+            rq_begin(OP_FreePixmap, 0);
+            w32(rec->content_pm);
+            rq_end();
+        }
+        uint32_t pm = rid_alloc();
+        rq_begin(OP_CreatePixmap, (uint8_t)X.root_depth);
+        w32(pm);
+        w32(win);
+        w16((uint32_t)s->w);
+        w16((uint32_t)s->h);
+        rq_end();
+        rq_begin(OP_ChangeWindowAttributes, 0);
+        w32(win);
+        w32(CW_BackPixmap);
+        w32(pm);
+        rq_end();
+        rec->content_pm = pm;
+        rec->content_w = s->w;
+        rec->content_h = s->h;
+        RECT full = {0, 0, s->w, s->h};
+        plat_put(pm, s, &full);
+        x0 = 0;
+        y0 = 0;
+        x1 = s->w;
+        y1 = s->h;
+    } else {
+        plat_put(rec->content_pm, s, r);
+    }
+    if (x0 >= x1 || y0 >= y1) return;
+    rq_begin(OP_ClearArea, 0); /* second header byte: exposures = false */
+    w32(win);
+    w16((uint32_t)x0);
+    w16((uint32_t)y0);
+    w16((uint32_t)(x1 - x0));
+    w16((uint32_t)(y1 - y0));
+    rq_end();
 }
 
 void plat_flush(void) {
@@ -2339,6 +2602,18 @@ void plat_window_set_opacity(uint32_t win, int alpha) {
     if (alpha < 0) alpha = 0;
     uint32_t v = (uint32_t)((uint64_t)alpha * 0xFFFFFFFFull / 255u);
     prop_write(win, atom, A(A_CARDINAL), 32, &v, 1);
+}
+
+/* _NET_WM_BYPASS_COMPOSITOR (EWMH): 0 no preference, 1 the window asks to be unredirected when it
+ * covers the screen, 2 it asks never to be unredirected. */
+void plat_window_bypass_compositor(uint32_t win, int mode) {
+    X_GUARD();
+    if (X.state != 2 || !win) return;
+    uint32_t atom = intern("_NET_WM_BYPASS_COMPOSITOR", 0);
+    if (!atom) return;
+    uint32_t v = (uint32_t)mode;
+    prop_write(win, atom, A(A_CARDINAL), 32, &v, 1);
+    flush_out();
 }
 
 /* 1-bit pixmap from `bits` (scanlines padded to 32 bits, least significant bit = leftmost pixel). */

@@ -238,3 +238,101 @@ static size_t clen(const char *s)
 #define PF_MAKE _wmakepath
 #define PF_LEN aw_wcslen
 #include "ucrt_pathfn.h"
+
+void *WINAPI __aw_msvcrt__aligned_malloc(size_t size, size_t align);
+void *WINAPI __aw_msvcrt__aligned_realloc(void *p, size_t size, size_t align);
+
+/* ---- heap: the _base entries (the heap under malloc), _recalloc, _aligned_realloc ---------------- */
+API(msvcrt, void *, _malloc_base, (size_t n)) { return malloc(n); }
+API(msvcrt, void *, _calloc_base, (size_t n, size_t m)) { return calloc(n, m); }
+API(msvcrt, void *, _realloc_base, (void *p, size_t n)) { return realloc(p, n); }
+API(msvcrt, void, _free_base, (void *p)) { free(p); }
+
+/* realloc that zeroes the grown part. The old size is the block's usable size (_msize). */
+API(msvcrt, void *, _recalloc, (void *p, size_t n, size_t size))
+{
+    if (size && n > (size_t)-1 / size) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t total = n * size, old = p ? malloc_usable_size(p) : 0;
+    void *q = realloc(p, total);
+    if (q && total > old)
+        memset((char *)q + old, 0, total - old);
+    return q;
+}
+
+/* _aligned_malloc blocks are posix_memalign blocks: a new aligned block, the contents copied */
+API(msvcrt, void *, _aligned_realloc, (void *p, size_t size, size_t align))
+{
+    if (!p)
+        return __aw_msvcrt__aligned_malloc(size, align);
+    if (!size) {
+        free(p);
+        return NULL;
+    }
+    if (align == 0 || (align & (align - 1))) {
+        errno = EINVAL;
+        return NULL;
+    }
+    if (align < sizeof(void *))
+        align = sizeof(void *);
+    if (((uintptr_t)p & (align - 1)) == 0 && malloc_usable_size(p) >= size)
+        return p; /* already large enough and aligned */
+    void *q = NULL;
+    if (posix_memalign(&q, align, size))
+        return NULL;
+    size_t old = malloc_usable_size(p);
+    memcpy(q, p, old < size ? old : size);
+    free(p);
+    return q;
+}
+
+API(msvcrt, void *, _aligned_recalloc, (void *p, size_t n, size_t size, size_t align))
+{
+    if (size && n > (size_t)-1 / size) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t total = n * size, old = p ? malloc_usable_size(p) : 0;
+    void *q = __aw_msvcrt__aligned_realloc(p, total, align);
+    if (q && total > old)
+        memset((char *)q + old, 0, total - old);
+    return q;
+}
+
+/* ---- bsearch_s: the comparison gets a context pointer first ------------------------------------ */
+typedef int(AWCALL *CMPSPROC)(void *, const void *, const void *);
+API(msvcrt, void *, bsearch_s, (const void *key, const void *base, size_t n, size_t size, CMPSPROC cmp, void *ctx))
+{
+    if (!cmp || (n && (!key || !base || !size))) {
+        errno = EINVAL;
+        aw_invalid_parameter_soft();
+        return NULL;
+    }
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const char *e = (const char *)base + mid * size;
+        int c = cmp(ctx, key, e);
+        if (c == 0)
+            return (void *)e;
+        if (c < 0)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    return NULL;
+}
+
+/* ---- 64-bit conversions with a locale (the C locale's digits: the locale changes nothing) ------- */
+API(msvcrt, long long, _strtoi64_l, (const char *s, char **end, int base, void *loc))
+{
+    (void)loc;
+    return strtoll(s, end, base);
+}
+API(msvcrt, unsigned long long, _strtoui64_l, (const char *s, char **end, int base, void *loc))
+{
+    (void)loc;
+    return strtoull(s, end, base);
+}

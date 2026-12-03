@@ -141,6 +141,8 @@ void aw_crash_report(int sig, siginfo_t *si, void *uc_)
             uc->uc_mcontext.gregs[REG_RAX], uc->uc_mcontext.gregs[REG_RBX], uc->uc_mcontext.gregs[REG_RCX],
             uc->uc_mcontext.gregs[REG_RDX], uc->uc_mcontext.gregs[REG_RSI], uc->uc_mcontext.gregs[REG_RDI],
             uc->uc_mcontext.gregs[REG_RSP], uc->uc_mcontext.gregs[REG_RBP]);
+    extern void aw_seh_print_backtrace(void *uc);
+    aw_seh_print_backtrace(uc_);
 }
 
 /* ---- NSS ----------------------------------------------------------------- */

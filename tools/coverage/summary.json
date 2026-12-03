@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-03T03:14:03Z",
+ "generated": "2026-12-03T05:05:36Z",
  "inventory": {
   "source": "Microsoft.Windows.SDK.Win32Metadata",
   "version": "71.0.45-preview",
@@ -10,40 +10,40 @@
   "functions": 18319
  },
  "win32_coverage": {
-  "implemented": 1888,
+  "implemented": 1925,
   "total": 18319,
-  "pct": 10.31
+  "pct": 10.51
  },
  "started_modules": {
-  "implemented": 1888,
-  "total": 8949,
-  "pct": 21.1
+  "implemented": 1925,
+  "total": 8977,
+  "pct": 21.44
  },
  "runtime": {
-  "exports": 3328,
-  "modules": 43,
-  "matched": 1888,
-  "outside_inventory": 1440
+  "exports": 3385,
+  "modules": 45,
+  "matched": 1925,
+  "outside_inventory": 1460
  },
  "sample_imports": {
-  "covered": 1874,
-  "total": 1874,
+  "covered": 1882,
+  "total": 1882,
   "pct": 100.0
  },
- "sample_programs": 77,
+ "sample_programs": 80,
  "module_rows": [
   {
    "module": "kernel32",
    "apis": 1585,
-   "implemented": 518,
-   "pct": 32.68,
+   "implemented": 529,
+   "pct": 33.38,
    "started": true
   },
   {
    "module": "user32",
    "apis": 780,
-   "implemented": 369,
-   "pct": 47.31,
+   "implemented": 370,
+   "pct": 47.44,
    "started": true
   },
   {
@@ -117,6 +117,20 @@
    "started": true
   },
   {
+   "module": "iphlpapi",
+   "apis": 207,
+   "implemented": 18,
+   "pct": 8.7,
+   "started": true
+  },
+  {
+   "module": "setupapi",
+   "apis": 334,
+   "implemented": 16,
+   "pct": 4.79,
+   "started": true
+  },
+  {
    "module": "winspool",
    "apis": 172,
    "implemented": 13,
@@ -138,17 +152,17 @@
    "started": true
   },
   {
-   "module": "setupapi",
-   "apis": 334,
-   "implemented": 12,
-   "pct": 3.59,
-   "started": true
-  },
-  {
    "module": "dbghelp",
    "apis": 217,
    "implemented": 10,
    "pct": 4.61,
+   "started": true
+  },
+  {
+   "module": "psapi",
+   "apis": 27,
+   "implemented": 9,
+   "pct": 33.33,
    "started": true
   },
   {
@@ -163,13 +177,6 @@
    "apis": 405,
    "implemented": 8,
    "pct": 1.98,
-   "started": true
-  },
-  {
-   "module": "iphlpapi",
-   "apis": 207,
-   "implemented": 7,
-   "pct": 3.38,
    "started": true
   },
   {
@@ -275,6 +282,13 @@
    "apis": 44,
    "implemented": 1,
    "pct": 2.27,
+   "started": true
+  },
+  {
+   "module": "dinput8",
+   "apis": 1,
+   "implemented": 1,
+   "pct": 100.0,
    "started": true
   },
   {
@@ -860,13 +874,6 @@
   },
   {
    "module": "odbcbcp",
-   "apis": 27,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
-   "module": "psapi",
    "apis": 27,
    "implemented": 0,
    "pct": 0.0,
@@ -2091,13 +2098,6 @@
    "started": false
   },
   {
-   "module": "dinput8",
-   "apis": 1,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
    "module": "dmprocessxmlfiltered",
    "apis": 1,
    "implemented": 0,
@@ -2247,6 +2247,12 @@
  ],
  "program_rows": [
   {
+   "program": "Far Cry 5/FarCry5.exe",
+   "imports": 177,
+   "covered": 177,
+   "pct": 100.0
+  },
+  {
    "program": "Geometry Dash/GeometryDash.exe",
    "imports": 1003,
    "covered": 1003,
@@ -2379,6 +2385,12 @@
    "pct": 100.0
   },
   {
+   "program": "build/core_seh/veh.exe",
+   "imports": 55,
+   "covered": 55,
+   "pct": 100.0
+  },
+  {
    "program": "build/core_stdio_probe.exe",
    "imports": 61,
    "covered": 61,
@@ -2430,6 +2442,12 @@
    "program": "build/d3d11_dxvk/d3d11_dxvk.exe",
    "imports": 269,
    "covered": 269,
+   "pct": 100.0
+  },
+  {
+   "program": "build/dinput8_probe.exe",
+   "imports": 59,
+   "covered": 59,
    "pct": 100.0
   },
   {
@@ -2728,6 +2746,9 @@
    "SymFromAddr.part.0",
    "SymGetSymFromAddr64.part.0"
   ],
+  "dinput8": [
+   "DllCanUnloadNow"
+  ],
   "dnsapi": [
    "DnsQuery_W.part.0.constprop.0"
   ],
@@ -2793,6 +2814,7 @@
    "GetTempFileNameA.part.0",
    "GetTempFileNameW.part.0",
    "GetVolumePathNameW.part.0",
+   "K32GetModuleBaseNameA.part.0",
    "K32GetModuleBaseNameW.part.0",
    "__C_specific_handler",
    "__chkstk",
@@ -3161,6 +3183,8 @@
    "_acmdln",
    "_aligned_free",
    "_aligned_malloc",
+   "_aligned_realloc",
+   "_aligned_recalloc",
    "_amsg_exit",
    "_assert",
    "_atoi64",
@@ -3169,6 +3193,7 @@
    "_c_exit",
    "_cabs",
    "_callnewh",
+   "_calloc_base",
    "_cexit",
    "_chgsign",
    "_chmod",
@@ -3218,6 +3243,7 @@
    "_fmode",
    "_fpclass",
    "_fpreset",
+   "_free_base",
    "_free_locale",
    "_fseeki64",
    "_fsopen",
@@ -3278,6 +3304,7 @@
    "_ltoa",
    "_makepath",
    "_makepath_s",
+   "_malloc_base",
    "_mbscmp",
    "_mbscspn",
    "_mbsicmp",
@@ -3301,6 +3328,8 @@
    "_putenv_s",
    "_putwch",
    "_read",
+   "_realloc_base",
+   "_recalloc",
    "_register_onexit_function",
    "_register_thread_local_exe_atexit_callback",
    "_rmdir",
@@ -3335,7 +3364,9 @@
    "_strrev",
    "_strtod_l",
    "_strtoi64",
+   "_strtoi64_l",
    "_strtoui64",
+   "_strtoui64_l",
    "_strupr",
    "_sys_errlist",
    "_sys_nerr",
@@ -3439,6 +3470,7 @@
    "atol",
    "atoll",
    "bsearch",
+   "bsearch_s",
    "btowc",
    "cabs",
    "cabsf",
@@ -3862,11 +3894,18 @@
    "wmemset"
   ],
   "ntdll": [
+   "LdrRegisterDllNotification",
+   "LdrUnregisterDllNotification",
    "NtWriteFile",
+   "RtlAddVectoredContinueHandler",
+   "RtlAddVectoredExceptionHandler",
    "RtlCaptureContext",
    "RtlDllShutdownInProgress",
+   "RtlGetVersion",
    "RtlLookupFunctionEntry",
    "RtlPcToFileHeader",
+   "RtlRemoveVectoredContinueHandler",
+   "RtlRemoveVectoredExceptionHandler",
    "RtlRestoreContext",
    "RtlUnwind",
    "RtlUnwindEx",
@@ -3910,6 +3949,7 @@
    "PathCanonicalizeW.part.0"
   ],
   "user32": [
+   "EnumChildWindows.part.0",
    "EnumDisplayDevicesA.part.0",
    "TranslateMessage.part.0"
   ],

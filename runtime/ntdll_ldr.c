@@ -167,14 +167,111 @@ static LDR_ENTRY_ *make_entry(void *base, uint32_t size, void *entry, const char
     return x;
 }
 
-/* Adds a module to the lists (no-op if its base is already listed). `is_exe` puts it first and keeps
- * it out of the initialization-order list. */
-static void ldr_add(void *base, uint32_t size, void *entry, const char *winpath, int is_exe)
+/* ---- LdrRegisterDllNotification ------------------------------------------------------- */
+/* Callbacks run after a DLL is added to the lists (LDR_DLL_NOTIFICATION_REASON_LOADED) and after
+ * it is removed (UNLOADED), outside the list lock, on the thread that loads or unloads it. */
+typedef void(WINAPI *dll_notify_fn)(uint32_t reason, const void *data, void *ctx);
+typedef struct notify {
+    struct notify *next;
+    dll_notify_fn fn;
+    void *ctx;
+} NOTIFY;
+static NOTIFY *notifies;
+static pthread_mutex_t notify_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void notify_all(uint32_t reason, const LDR_ENTRY_ *x)
 {
+    if (!notifies || !x)
+        return;
+    struct {
+        uint32_t Flags, pad;
+        const UNICODE_STRING_ *FullDllName, *BaseDllName;
+        void *DllBase;
+        uint32_t SizeOfImage, pad2;
+    } data = {0, 0, &x->FullDllName, &x->BaseDllName, x->DllBase, x->SizeOfImage, 0};
+    NOTIFY copy[32];
+    int n = 0;
+    pthread_mutex_lock(&notify_lock);
+    for (NOTIFY *k = notifies; k && n < 32; k = k->next)
+        copy[n++] = *k;
+    pthread_mutex_unlock(&notify_lock);
+    for (int i = 0; i < n; i++)
+        copy[i].fn(reason, &data, copy[i].ctx);
+}
+
+API(ntdll, LONG, LdrRegisterDllNotification, (ULONG flags, void *fn, void *ctx, void **cookie))
+{
+    if (flags || !fn || !cookie)
+        return (LONG)0xC000000Du; /* STATUS_INVALID_PARAMETER */
+    NOTIFY *k = malloc(sizeof *k);
+    if (!k)
+        return (LONG)0xC0000017u; /* STATUS_NO_MEMORY */
+    k->fn = (dll_notify_fn)fn;
+    k->ctx = ctx;
+    pthread_mutex_lock(&notify_lock);
+    NOTIFY **p = &notifies;
+    while (*p)
+        p = &(*p)->next;
+    k->next = NULL;
+    *p = k;
+    pthread_mutex_unlock(&notify_lock);
+    *cookie = k;
+    return 0;
+}
+
+API(ntdll, LONG, LdrUnregisterDllNotification, (void *cookie))
+{
+    pthread_mutex_lock(&notify_lock);
+    for (NOTIFY **p = &notifies; *p; p = &(*p)->next)
+        if (*p == cookie) {
+            NOTIFY *k = *p;
+            *p = k->next;
+            pthread_mutex_unlock(&notify_lock);
+            free(k);
+            return 0;
+        }
+    pthread_mutex_unlock(&notify_lock);
+    return (LONG)0xC0000135u; /* STATUS_DLL_NOT_FOUND */
+}
+
+/* ---- snapshot of the load-order list (toolhelp, psapi) -------------------------------------- */
+int aw_ldr_snapshot(aw_ldr_mod *out, int max)
+{
+    int n = 0;
+    pthread_mutex_lock(&ldr_lock);
+    ensure_init();
+    for (LIST_ENTRY_ *e = ldr.InLoadOrderModuleList.Flink; e != &ldr.InLoadOrderModuleList; e = e->Flink) {
+        const LDR_ENTRY_ *x = (const LDR_ENTRY_ *)e;
+        if (n < max && out) {
+            aw_ldr_mod *m = &out[n];
+            m->base = x->DllBase;
+            m->size = x->SizeOfImage;
+            size_t fl = x->FullDllName.Length / 2, bl = x->BaseDllName.Length / 2;
+            if (fl > 259)
+                fl = 259;
+            if (bl > 255)
+                bl = 255;
+            memcpy(m->path, x->FullDllName.Buffer, fl * 2);
+            m->path[fl] = 0;
+            memcpy(m->name, x->BaseDllName.Buffer, bl * 2);
+            m->name[bl] = 0;
+        }
+        n++;
+    }
+    pthread_mutex_unlock(&ldr_lock);
+    return n;
+}
+
+/* Adds a module to the lists (no-op if its base is already listed). `is_exe` puts it first and keeps
+ * it out of the initialization-order list. Returns the new entry (NULL if it was listed already). */
+static LDR_ENTRY_ *ldr_add(void *base, uint32_t size, void *entry, const char *winpath, int is_exe)
+{
+    LDR_ENTRY_ *added = NULL;
     pthread_mutex_lock(&ldr_lock);
     ensure_init();
     if (!find_entry(base)) {
         LDR_ENTRY_ *x = make_entry(base, size, entry, winpath);
+        added = x;
         if (x) {
             if (is_exe) {
                 x->Flags &= ~(uint32_t)LDRP_IMAGE_DLL;
@@ -188,16 +285,18 @@ static void ldr_add(void *base, uint32_t size, void *entry, const char *winpath,
         }
     }
     pthread_mutex_unlock(&ldr_lock);
+    return added;
 }
 
 void aw_ldr_add_module(void *base, uint32_t size, void *entry, const char *winpath)
 {
-    ldr_add(base, size, entry, winpath, 0);
+    notify_all(1, ldr_add(base, size, entry, winpath, 0)); /* LDR_DLL_NOTIFICATION_REASON_LOADED */
 }
 
 /* The entry is unlinked but not freed: a thread walking the list may still be reading it. */
 void aw_ldr_remove_module(const void *base)
 {
+    LDR_ENTRY_ *gone = NULL;
     pthread_mutex_lock(&ldr_lock);
     if (ldr_ready) {
         LDR_ENTRY_ *x = find_entry(base);
@@ -205,9 +304,11 @@ void aw_ldr_remove_module(const void *base)
             list_unlink(&x->InLoadOrderLinks);
             list_unlink(&x->InMemoryOrderLinks);
             list_unlink(&x->InInitializationOrderLinks);
+            gone = x;
         }
     }
     pthread_mutex_unlock(&ldr_lock);
+    notify_all(2, gone); /* LDR_DLL_NOTIFICATION_REASON_UNLOADED; the entry is never freed */
 }
 
 extern DWORD WINAPI __aw_kernel32_GetModuleFileNameA(HMODULE h, char *buf, DWORD n);

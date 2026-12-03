@@ -671,7 +671,7 @@ API(kernel32, HMODULE, LoadLibraryA, (const char *name))
     if (h)
         return h;
     aw_set_last_error(ERR_MOD_NOT_FOUND);
-    if (aw_strict())
+    if (aw_strict() || aw_debug)
         aw_log("LoadLibrary: module not found: %s", name);
     return NULL;
 }
@@ -747,7 +747,7 @@ API(kernel32, void *, GetProcAddress, (HMODULE h, const char *name))
     }
     if (!r) {
         aw_set_last_error(ERR_PROC_NOT_FOUND);
-        if (aw_strict()) {
+        if (aw_strict() || aw_debug) {
             char pn[64];
             if (by_ord)
                 snprintf(pn, sizeof pn, "#%u", ord);

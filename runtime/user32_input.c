@@ -40,6 +40,8 @@ void aw_key_set(int vk, int down, int toggled)
 int aw_is_alt_down(void) { return (aw_key_state[0x12] & 0x80) != 0; }
 
 /* ------------------------------------------------------------------ cursor */
+int aw_cursor_force_hidden;
+
 void aw_apply_cursor(aw_win *w)
 {
     if (!w) return;
@@ -47,11 +49,19 @@ void aw_apply_cursor(aw_win *w)
     if (!top || !top->xwin)
         return;
     int idc = IDC_ARROW_ID;
-    if (w->cursor_hidden || g_cursor_count < 0) { /* SetCursor(NULL), ShowCursor(FALSE) */
+    HCURSOR cur = w->cursor ? w->cursor : (w->cls ? w->cls->cursor : NULL);
+    int hidden = w->cursor_hidden || g_cursor_count < 0 || aw_cursor_force_hidden > 0;
+    if (!hidden && !cur) { /* no cursor of its own: the thread's current cursor (SetCursor) */
+        aw_queue *q = aw_queue_for_tid(w->tid);
+        if (q && q->cursor_set) {
+            cur = q->cursor;
+            hidden = cur == NULL;
+        }
+    }
+    if (hidden) { /* SetCursor(NULL), ShowCursor(FALSE), an exclusive DirectInput mouse */
         plat_set_cursor(top->xwin, PLAT_CURSOR_HIDDEN);
         return;
     }
-    HCURSOR cur = w->cursor ? w->cursor : (w->cls ? w->cls->cursor : NULL);
     aw_icon *ic = aw_icon_from_handle(cur);
     if (ic && ic->idc)
         idc = ic->idc;
@@ -268,14 +278,21 @@ API(user32, BOOL, FlashWindow, (HWND h, BOOL invert))
 }
 
 /* ------------------------------------------------------------------ cursor API */
+/* The cursor is the thread's: it stays over the thread's windows until changed (a window whose class
+ * has a cursor restores it in WM_SETCURSOR). With the pointer over none of them, the thread's active
+ * window takes it, so it is right when the pointer comes in. */
 API(user32, HCURSOR, SetCursor, (HCURSOR c))
 {
     aw_queue *q = cur_q();
+    HCURSOR prev = q->cursor_set ? q->cursor : NULL;
+    q->cursor = c;
+    q->cursor_set = 1;
     aw_win *hw = from(q->hover);
-    HCURSOR prev = hw ? hw->cursor : NULL;
     if (hw) {
         hw->cursor = c;
         hw->cursor_hidden = c == NULL;
+        aw_apply_cursor(hw);
+    } else if ((hw = from(q->active ? q->active : q->focus))) {
         aw_apply_cursor(hw);
     }
     return prev;
@@ -283,7 +300,10 @@ API(user32, HCURSOR, SetCursor, (HCURSOR c))
 
 API(user32, HCURSOR, GetCursor, (void))
 {
-    aw_win *hw = from(cur_q()->hover);
+    aw_queue *q = cur_q();
+    if (q->cursor_set)
+        return q->cursor;
+    aw_win *hw = from(q->hover);
     return hw ? hw->cursor : NULL;
 }
 
@@ -603,6 +623,31 @@ static void wheel_event(aw_plat_event *ev)
 }
 
 /* ------------------------------------------------------------------ dispatch of one X event */
+/* The keyboard's state after a focus change or the end of a grab (PEV_KEYMAP): the asynchronous
+ * state of a modifier whose release went to another window (Alt after Alt+Tab, through the window
+ * manager's grab) is released, and with no key held at all every key is. */
+static void keymap_sync(void)
+{
+    uint8_t held[512];
+    plat_keymap_held(held);
+    static const struct { uint8_t vk, side; uint16_t sc; } mods[] = {
+        {0x10, 0xA0, 0x2A}, {0x10, 0xA1, 0x36}, {0x11, 0xA2, 0x1D}, {0x11, 0xA3, 0x11D},
+        {0x12, 0xA4, 0x38}, {0x12, 0xA5, 0x138}, {0x5B, 0x5B, 0x15B}, {0x5C, 0x5C, 0x15C},
+    };
+    int any = 0;
+    for (int i = 0; i < 512; i++)
+        any |= held[i];
+    for (int vk = 3; vk < 256; vk++) /* not the mouse buttons (1, 2, 4, 5, 6) */
+        if (!any && vk != 4 && vk != 5 && vk != 6 && (aw_key_live[vk] & 0x80))
+            aw_key_live[vk] &= 0x01;
+    for (size_t i = 0; i < sizeof mods / sizeof *mods; i++)
+        if (!held[mods[i].sc])
+            aw_key_live[mods[i].side] &= 0x01;
+    for (size_t i = 0; i < sizeof mods / sizeof *mods; i += 2) /* Shift, Ctrl, Alt: down if either side is */
+        if (!held[mods[i].sc] && !held[mods[i + 1].sc])
+            aw_key_live[mods[i].vk] &= 0x01;
+}
+
 void aw_input_dispatch(aw_plat_event *ev)
 {
     if (aw_tray_handle_event && aw_tray_handle_event(ev))
@@ -617,6 +662,10 @@ void aw_input_dispatch(aw_plat_event *ev)
                 return;
         }
     }
+    if (ev->type == PEV_KEYMAP)
+        keymap_sync();
+    if (ev->type == PEV_FOCUSOUT || ev->type == PEV_KEYMAP)
+        aw_dinput_feed(ev, 0, 0); /* DirectInput releases held keys (all, or those no longer held) */
     if (aw_rawinput_event(ev)) /* WM_INPUT; RIDEV_NOLEGACY: no WM_MOUSE* / WM_KEY* */
         return;
     aw_win *w = aw_win_from_xwin(ev->win);

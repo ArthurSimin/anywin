@@ -1472,6 +1472,8 @@ typedef struct aw_queue {
     UINT_PTR next_timer_id;
     void *owned_last;
     int in_send;
+    HCURSOR cursor;        /* the thread's current cursor (SetCursor), shown over its windows whose class */
+    int cursor_set;        /* has no cursor of its own; NULL = no cursor drawn */
 } aw_queue;
 
 /* ------------------------------------------------------------------ cross-file internals */
@@ -1572,6 +1574,10 @@ void aw_activate_top(aw_win *top, int active);
 void aw_capture_set(HWND h);
 void aw_hover_idle(void);
 int aw_rawinput_event(const aw_plat_event *ev); /* user32_rawinput.c: 1 = no legacy messages */
+void aw_rawinput_warp(int x, int y);
+void aw_raw_motion_need(int delta);                /* user32_rawinput.c: a reader of device motion (+1 / -1) */              /* user32_rawinput.c: SetCursorPos for device readers */
+void aw_dinput_feed(const aw_plat_event *ev, int dx, int dy); /* dinput8.c: device input of one event */
+extern int aw_cursor_force_hidden;                 /* dinput8.c: an exclusive mouse hides the pointer */
 int aw_clip_cursor_rect(RECT *r);               /* stk_user.c: the ClipCursor rectangle, 0 when none */
 void aw_focus_idle(void);   /* applies an X focus loss once its delay has passed */
 int aw_focus_idle_ms(void); /* ms until that, -1 with none pending */

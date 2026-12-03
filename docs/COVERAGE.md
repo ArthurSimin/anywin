@@ -6,10 +6,10 @@ Inventory: **Microsoft.Windows.SDK.Win32Metadata 71.0.45-preview** ([release](ht
 
 | Metric | Implemented | Total | Coverage |
 |---|---:|---:|---:|
-| Windows APIs | 1,888 | 18,319 | 10.31% |
-| Windows APIs in started modules | 1,888 | 8,949 | 21.10% |
-| Sample-program imports | 1,874 | 1,874 | 100.00% |
-| Runtime exports (including C runtime) | 3,328 | 3,328 | 100.00% |
+| Windows APIs | 1,925 | 18,319 | 10.51% |
+| Windows APIs in started modules | 1,925 | 8,977 | 21.44% |
+| Sample-program imports | 1,882 | 1,882 | 100.00% |
+| Runtime exports (including C runtime) | 3,385 | 3,385 | 100.00% |
 
 The first map section is the full Win32 inventory. The second zooms in on the modules where anywin has started. Green means an implementation exists in the runtime; grey means the function is known but not implemented. The third section is the union of imports across the sample programs, so it answers a different question: whether those particular programs can resolve everything they import.
 
@@ -17,8 +17,8 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 
 | Module | Windows APIs | Implemented | Coverage |
 |---|---:|---:|---:|
-| `kernel32` | 1585 | 518 | 32.7% |
-| `user32` | 780 | 369 | 47.3% |
+| `kernel32` | 1585 | 529 | 33.4% |
+| `user32` | 780 | 370 | 47.4% |
 | `opengl32` | 355 | 355 | 100.0% |
 | `gdi32` | 431 | 98 | 22.7% |
 | `advapi32` | 624 | 94 | 15.1% |
@@ -29,14 +29,15 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `hid` | 45 | 22 | 48.9% |
 | `ole32` | 319 | 20 | 6.3% |
 | `shell32` | 257 | 18 | 7.0% |
+| `iphlpapi` | 207 | 18 | 8.7% |
+| `setupapi` | 334 | 16 | 4.8% |
 | `winspool` | 172 | 13 | 7.6% |
 | `secur32` | 89 | 13 | 14.6% |
 | `imm32` | 82 | 13 | 15.8% |
-| `setupapi` | 334 | 12 | 3.6% |
 | `dbghelp` | 217 | 10 | 4.6% |
+| `psapi` | 27 | 9 | 33.3% |
 | `rpcrt4` | 447 | 8 | 1.8% |
 | `oleaut32` | 405 | 8 | 2.0% |
-| `iphlpapi` | 207 | 7 | 3.4% |
 | `dwmapi` | 31 | 7 | 22.6% |
 | `comdlg32` | 21 | 7 | 33.3% |
 | `version` | 14 | 6 | 42.9% |
@@ -52,6 +53,7 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `wintrust` | 62 | 1 | 1.6% |
 | `bcrypt` | 59 | 1 | 1.7% |
 | `userenv` | 44 | 1 | 2.3% |
+| `dinput8` | 1 | 1 | 100.0% |
 | `msajapi` | 547 | 0 | 0.0% |
 | `icuuc` | 542 | 0 | 0.0% |
 | `icuin` | 416 | 0 | 0.0% |
@@ -136,7 +138,6 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `mrmsupport` | 27 | 0 | 0.0% |
 | `mscoree` | 27 | 0 | 0.0% |
 | `odbcbcp` | 27 | 0 | 0.0% |
-| `psapi` | 27 | 0 | 0.0% |
 | `tdh` | 27 | 0 | 0.0% |
 | `d3dcompiler_47` | 26 | 0 | 0.0% |
 | `snmpapi` | 26 | 0 | 0.0% |
@@ -311,7 +312,6 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `dbgmodel` | 1 | 0 | 0.0% |
 | `deviceaccess` | 1 | 0 | 0.0% |
 | `dflayout` | 1 | 0 | 0.0% |
-| `dinput8` | 1 | 0 | 0.0% |
 | `dmprocessxmlfiltered` | 1 | 0 | 0.0% |
 | `dwrite` | 1 | 0 | 0.0% |
 | `dxcore` | 1 | 0 | 0.0% |
@@ -344,20 +344,21 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `combase` | 1 | `CoTaskMemFree` |
 | `comdlg32` | 1 | `ChooseColorA.part.0` |
 | `dbghelp` | 2 | `SymFromAddr.part.0`, `SymGetSymFromAddr64.part.0` |
+| `dinput8` | 1 | `DllCanUnloadNow` |
 | `dnsapi` | 1 | `DnsQuery_W.part.0.constprop.0` |
 | `gdi32` | 40 | `AddFontResourceW.part.0`, `D3DKMTCheckVidPnExclusiveOwnership`, `D3DKMTCloseAdapter`, `D3DKMTCreateDCFromMemory`, `D3DKMTCreateDevice`, `D3DKMTCreateKeyedMutex`, `D3DKMTCreateKeyedMutex2`, `D3DKMTCreateSynchronizationObject` … (+32) |
 | `gdiplus` | 5 | `GdipCreateBitmapFromGdiDib.part.0`, `GdipCreateBitmapFromResource.part.0`, `GdipGet##Name`, `GdipInitializePalette.cold`, `GdipSet##Name` |
 | `iphlpapi` | 1 | `GetIfTable2Ex.part.0` |
-| `kernel32` | 13 | `DelayLoadFailureHook`, `FindFirstFileExA.part.0`, `FreeEnvironmentStrings`, `GetComputerNameExW.part.0`, `GetEnvironmentStringsA`, `GetFullPathNameA.part.0`, `GetTempFileNameA.part.0`, `GetTempFileNameW.part.0` … (+5) |
+| `kernel32` | 14 | `DelayLoadFailureHook`, `FindFirstFileExA.part.0`, `FreeEnvironmentStrings`, `GetComputerNameExW.part.0`, `GetEnvironmentStringsA`, `GetFullPathNameA.part.0`, `GetTempFileNameA.part.0`, `GetTempFileNameW.part.0` … (+6) |
 | `msvcp140` | 244 | `??0" IOSN "IEAA@XZ`, `??0" SBN "IEAA@XZ`, `??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ`, `??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z`, `??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z`, `??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z`, `??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ`, `??0_Lockit@std@@QEAA@H@Z` … (+236) |
-| `msvcrt` | 815 | `??0exception@@QEAA@AEBQEBDH@Z`, `??0exception@@QEAA@AEBV0@@Z`, `??1exception@@UEAA@XZ`, `??1type_info@@UEAA@XZ`, `??2@YAPEAX_K@Z`, `??3@YAXPEAX@Z`, `??3@YAXPEAX_K@Z`, `??_U@YAPEAX_K@Z` … (+807) |
-| `ntdll` | 11 | `NtWriteFile`, `RtlCaptureContext`, `RtlDllShutdownInProgress`, `RtlLookupFunctionEntry`, `RtlPcToFileHeader`, `RtlRestoreContext`, `RtlUnwind`, `RtlUnwindEx` … (+3) |
+| `msvcrt` | 825 | `??0exception@@QEAA@AEBQEBDH@Z`, `??0exception@@QEAA@AEBV0@@Z`, `??1exception@@UEAA@XZ`, `??1type_info@@UEAA@XZ`, `??2@YAPEAX_K@Z`, `??3@YAXPEAX@Z`, `??3@YAXPEAX_K@Z`, `??_U@YAPEAX_K@Z` … (+817) |
+| `ntdll` | 18 | `LdrRegisterDllNotification`, `LdrUnregisterDllNotification`, `NtWriteFile`, `RtlAddVectoredContinueHandler`, `RtlAddVectoredExceptionHandler`, `RtlCaptureContext`, `RtlDllShutdownInProgress`, `RtlGetVersion` … (+10) |
 | `opengl32` | 14 | `wglChoosePixelFormat`, `wglChoosePixelFormatARB`, `wglCreateContextAttribsARB`, `wglDescribePixelFormat`, `wglGetDefaultProcAddress`, `wglGetExtensionsStringARB`, `wglGetExtensionsStringEXT`, `wglGetPixelFormat` … (+6) |
 | `quserex` | 3 | `QueueUserAPCEx`, `QueueUserAPCEx_Fini`, `QueueUserAPCEx_Init` |
 | `setupapi` | 3 | `CM_Get_Device_IDA`, `CM_Get_Parent`, `CM_Locate_DevNodeA` |
 | `shcore` | 3 | `GetDpiForMonitor`, `GetProcessDpiAwareness`, `SetProcessDpiAwareness` |
 | `shlwapi` | 2 | `PathCanonicalizeA.part.0`, `PathCanonicalizeW.part.0` |
-| `user32` | 2 | `EnumDisplayDevicesA.part.0`, `TranslateMessage.part.0` |
+| `user32` | 3 | `EnumChildWindows.part.0`, `EnumDisplayDevicesA.part.0`, `TranslateMessage.part.0` |
 | `userenv` | 1 | `GetUserProfileDirectoryW.part.0` |
 | `vulkan_1` | 258 | `vkAcquireNextImage2KHR`, `vkAcquireNextImageKHR`, `vkAllocateCommandBuffers`, `vkAllocateDescriptorSets`, `vkAllocateMemory`, `vkBeginCommandBuffer`, `vkBindBufferMemory`, `vkBindBufferMemory2` … (+250) |
 | `winmm` | 1 | `name` |
@@ -369,6 +370,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 
 | Program | Imports | Implemented | Coverage |
 |---|---:|---:|---:|
+| `Far Cry 5/FarCry5.exe` | 177 | 177 | 100.0% |
 | `Geometry Dash/GeometryDash.exe` | 1003 | 1003 | 100.0% |
 | `build/Calculator.exe` | 59 | 59 | 100.0% |
 | `build/StartupSentinel.exe` | 190 | 190 | 100.0% |
@@ -391,6 +393,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/core_scroll_probe.exe` | 64 | 64 | 100.0% |
 | `build/core_seh/crash.exe` | 47 | 47 | 100.0% |
 | `build/core_seh/try.exe` | 46 | 46 | 100.0% |
+| `build/core_seh/veh.exe` | 55 | 55 | 100.0% |
 | `build/core_stdio_probe.exe` | 61 | 61 | 100.0% |
 | `build/core_tray_probe.exe` | 48 | 48 | 100.0% |
 | `build/core_treeview.exe` | 55 | 55 | 100.0% |
@@ -400,6 +403,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/core_wsize.exe` | 59 | 59 | 100.0% |
 | `build/core_zorder.exe` | 58 | 58 | 100.0% |
 | `build/d3d11_dxvk/d3d11_dxvk.exe` | 269 | 269 | 100.0% |
+| `build/dinput8_probe.exe` | 59 | 59 | 100.0% |
 | `build/dll_basic/exe_dyn.exe` | 53 | 53 | 100.0% |
 | `build/dll_basic/exe_name.exe` | 50 | 50 | 100.0% |
 | `build/dll_basic/exe_static.exe` | 53 | 53 | 100.0% |

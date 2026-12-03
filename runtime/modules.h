@@ -35,6 +35,12 @@ HMODULE aw_fake_from_addr(uint64_t addr);    /* fake module that exports addr, N
 void *aw_ldr_init(void);                     /* startup: lists the exe, ntdll, kernel32; returns PEB_LDR_DATA */
 void aw_ldr_add_module(void *base, uint32_t size, void *entry, const char *winpath);
 void aw_ldr_remove_module(const void *base);
+typedef struct {
+    void *base;
+    uint32_t size;
+    WCHAR name[256], path[260];
+} aw_ldr_mod;
+int aw_ldr_snapshot(aw_ldr_mod *out, int max); /* modules in load order; returns the count (may exceed max) */
 
 /* KUSER_SHARED_DATA (ntdll_kusd.c) */
 void aw_kusd_init(void);                     /* startup: reserves the page at 0x7ffe0000 */

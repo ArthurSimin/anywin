@@ -29,7 +29,9 @@ build/anywin --bundle-all app.exe      # also every .dll/.pyd in the exe's folde
    and Windows x64 SEH, including C++ exception unwinding.
 3. Windows, input, clipboard and the system tray go through a hand-written X11 wire-protocol
    client, and text through a small TrueType rasterizer, so ordinary programs need no X11 or
-   font libraries and the output is a static ELF.
+   font libraries and the output is a static ELF. Input reaches programs as window messages, raw
+   input (`WM_INPUT`) and DirectInput 8; relative mouse motion is the device's own (XInput 2 raw
+   motion), so mouse look works when a game recenters the pointer every frame.
 4. Programs that use OpenGL are the exception: the GPU driver exists only as a shared library,
    so they are linked against the system libc and `dlopen` `libGL`, `libX11` and
    `libpulse-simple` at run time. Everything else is still relinked in at build time;
@@ -53,6 +55,7 @@ Rules: only general Win32 mechanisms, never application-specific behavior
 |---|---|---|
 | **Fogo Cruzado** (Nuitka) | 2D RTS: Python 3.12 compiled with Nuitka, pygame 2.6 (SDL2, SDL_mixer, SDL_ttf), numpy 2 with OpenBLAS, 84 modules incl. 63 `.pyd` (`--bundle-all`) | menus and games run with sound; system fonts through the registry's Fonts key |
 | **Geometry Dash 2.2** | 2D rhythm platformer: cocos2d-x with GLFW, OpenGL, FMOD, Steam API, 17 DLLs, raw input | fully playable: menus and levels with mouse and keyboard, fullscreen on a real desktop, and its FMOD sound through Core Audio (WASAPI) |
+| **Far Cry 5** | 3D open-world shooter: Dunia engine (MSVC x64), Direct3D 11 through bundled **DXVK 2.4.1**, Wwise audio, DirectInput 8, Easy Anti-Cheat DLL bundled, ~2,000 imports | fully playable: menus, cutscenes and gameplay with voices and sound effects through Core Audio (WASAPI), keyboard and mouse look; fullscreen on a real desktop (reverse-PRIME NVIDIA + Intel) |
 | **SuperTuxKart 1.5** | 3D racing game: SDL2, OpenGL 4.x renderer, OpenAL, curl, 21 DLLs, C++ exceptions | menus, kart selection and races play with keyboard and mouse on a real desktop |
 | **PuTTY** | SSH/Telnet client | config dialog (TreeView, combos, ListBox), SSH sessions over async Winsock |
 | `todo.exe` | MinGW Win32 GUI app | fully working: ListView, menus, dialogs, tray icon, persistence |
@@ -60,7 +63,8 @@ Rules: only general Win32 mechanisms, never application-specific behavior
 | `Calculator.exe`, `hello_*`, `nethello`, `winsocktest` | console and small GUI samples | run |
 | D3D11 probe (`tests/d3d11_dxvk_probe.c`) with **DXVK 3.2** | D3D11 device, flip-model DXGI swap chain, shaders, vertex/constant buffers, `ResizeBuffers` | renders and presents into its window on the host GPU (NVIDIA, Intel) and on lavapipe: `tests/d3d11_dxvk.sh` |
 
-Not there yet: COM beyond the basics, joysticks and haptics, IME, overlapped I/O, Direct3D
+Not there yet: COM beyond the basics, game controllers (DirectInput has only the system keyboard
+and mouse) and haptics, XAudio2, IME, overlapped I/O, Direct3D
 without DXVK's DLLs (and with them only D3D11 is tested; D3D shared resources, GDI interop on DXGI
 surfaces and exclusive fullscreen are not there), catch blocks in MSVC-compiled C++
 (`__CxxFrameHandler3/4` let exceptions pass; MinGW C++ is fine).
@@ -80,22 +84,23 @@ copy of the program with function names for the exe and DLLs, taken from their P
 
 ## Progress
 
-[![Windows APIs implemented](docs/img/badge-api-55de8bc04d.svg)](docs/COVERAGE.md)
-[![sample imports](docs/img/badge-imports-55de8bc04d.svg)](docs/COVERAGE.md)
-[![sample programs](docs/img/badge-programs-55de8bc04d.svg)](docs/COVERAGE.md)
-[![runtime exports](docs/img/badge-apis-55de8bc04d.svg)](docs/COVERAGE.md)
+[![Windows APIs implemented](docs/img/badge-api-47aabe2438.svg)](docs/COVERAGE.md)
+[![sample imports](docs/img/badge-imports-47aabe2438.svg)](docs/COVERAGE.md)
+[![sample programs](docs/img/badge-programs-47aabe2438.svg)](docs/COVERAGE.md)
+[![runtime exports](docs/img/badge-apis-47aabe2438.svg)](docs/COVERAGE.md)
 
-[![coverage map](docs/img/progress-55de8bc04d.svg)](docs/COVERAGE.md)
+[![coverage map](docs/img/progress-47aabe2438.svg)](docs/COVERAGE.md)
 
 <!-- coverage-text:start -->
-**Windows APIs implemented: 1,888 / 18,319 (10.31%).** Started modules: 1,888 / 8,949 (21.10%). Sample-program imports: 1,874 / 1,874 (100.00%). Runtime exports: 3,328.
+**Windows APIs implemented: 1,925 / 18,319 (10.51%).** Started modules: 1,925 / 8,977 (21.44%). Sample-program imports: 1,882 / 1,882 (100.00%). Runtime exports: 3,385.
 <!-- coverage-text:end -->
 
 <sub>One square per API. The denominator is Microsoft's Win32 metadata
 (`Microsoft.Windows.SDK.Win32Metadata`, 18,319 entry points across 368 DLLs): green is
 implemented, grey is known but not implemented. The second section zooms in on modules where work
 has started; the third is the union of imports across the sample programs (SuperTuxKart counted
-with all its DLLs). C runtime names and COM methods are outside the Win32 denominator.
+with all its DLLs; Far Cry 5 only with the imports its files declare, since its main DLL resolves
+the rest at run time). C runtime names and COM methods are outside the Win32 denominator.
 Regenerate with `make coverage`; the per-module table is in [`docs/COVERAGE.md`](docs/COVERAGE.md).</sub>
 
 ## Benchmark: D3D11 through DXVK 3.2, anywin vs Wine 11.23 (Staging)

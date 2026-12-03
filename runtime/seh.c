@@ -1,7 +1,9 @@
 /* anywin runtime - structured exception handling (S8).
  *
  * Windows x64 model over the PE image's own unwind tables (.pdata/.xdata):
- *   - RtlLookupFunctionEntry / RtlVirtualUnwind (UNWIND_CODE v1, handler flags, no chained info)
+ *   - RtlLookupFunctionEntry / RtlVirtualUnwind (UNWIND_INFO v1/v2, handler flags, chained info,
+ *     machine frames)
+ *   - vectored exception and continue handlers (AddVectoredExceptionHandler), called first
  *   - __C_specific_handler (C scope tables: __try/__except filters and __finally funclets)
  *   - RaiseException, UnhandledExceptionFilter (the filter itself is stored by kernel32)
  *   - host signals (SIGSEGV/SIGBUS/SIGFPE/SIGILL) converted to EXCEPTION_RECORD + CONTEXT;
@@ -33,6 +35,7 @@ extern const char __aw_image_size[];
 #define STATUS_ACCESS_VIOLATION 0xC0000005u
 #define STATUS_STACK_OVERFLOW 0xC00000FDu
 #define STATUS_ILLEGAL_INSTRUCTION 0xC000001Du
+#define STATUS_STACK_BUFFER_OVERRUN 0xC0000409u
 
 typedef struct {
     uint32_t BeginAddress, EndAddress, UnwindData;
@@ -196,7 +199,7 @@ typedef struct {
     uint32_t slots;
 } UCODE;
 
-static int decode_code(const uint16_t *codes, uint32_t count, uint32_t i, UCODE *u)
+static int decode_code(const uint16_t *codes, uint32_t count, uint32_t i, uint32_t version, UCODE *u)
 {
     uint16_t s = codes[i];
     u->offset = s & 0xff;
@@ -236,77 +239,115 @@ static int decode_code(const uint16_t *codes, uint32_t count, uint32_t i, UCODE 
         u->val = codes[i + 1] | ((uint32_t)codes[i + 2] << 16);
         u->slots = 3;
         break;
-    default: /* EPILOG, SPARE, PUSH_MACHFRAME: not produced by the toolchains we load */
+    case 6: /* EPILOG (version 2 only): describes an epilog, nothing to undo; one slot each */
+        if (version != 2)
+            return 0;
+        break;
+    case 10: /* PUSH_MACHFRAME: info 1 = an error code was pushed above the machine frame */
+        break;
+    default: /* SPARE and the version 1 meaning of 6/7 (SAVE_XMM, never emitted) */
         return 0;
     }
     return 1;
 }
 
 /* Undoes the prolog of the frame described by *c (its Rip is inside the function rf) and
- * leaves the caller's state in *c. est receives the establisher frame. */
+ * leaves the caller's state in *c. est receives the establisher frame.
+ * Chained unwind info (UNW_FLAG_CHAININFO), which MSVC emits for split and shrink-wrapped
+ * functions (over a third of the entries of a large optimized DLL), is followed to the primary
+ * entry: each piece undoes its own codes, then those of its parent, whose prolog has run in full.
+ * As on Windows, the establisher frame and the handler come from the primary entry, the last one
+ * of the chain. */
 static int unwind_frame(uint64_t base, uint64_t pc, const RUNTIME_FUNCTION *rf, CONTEXT *c, uint64_t *est,
                         uint64_t *handler, void **hdata, uint32_t *flags)
 {
-    const uint8_t *u = (const uint8_t *)(base + rf->UnwindData);
-    uint32_t version = u[0] & 7, fl = u[0] >> 3;
-    if ((version != 1 && version != 2) || (fl & UNW_FLAG_CHAININFO))
-        return 0;
-    uint32_t prolog = u[1], count = u[2];
-    uint32_t frreg = u[3] & 0xf, froff = u[3] >> 4;
-    const uint16_t *codes = (const uint16_t *)(u + 4);
-    uint32_t off = (uint32_t)(pc - (base + rf->BeginAddress));
-    int in_prolog = off < prolog;
+    uint32_t fl = 0, count = 0;
+    const uint16_t *codes = NULL;
+    uint64_t F = 0; /* RSP at the end of the prolog */
+    int machframe = 0;
+    for (int chain = 0;; chain++) {
+        if (chain > 32) /* a cycle: corrupt unwind data */
+            return 0;
+        const uint8_t *u = (const uint8_t *)(base + rf->UnwindData);
+        uint32_t version = u[0] & 7;
+        fl = u[0] >> 3;
+        if (version != 1 && version != 2)
+            return 0;
+        uint32_t prolog = u[1];
+        count = u[2];
+        uint32_t frreg = u[3] & 0xf, froff = u[3] >> 4;
+        codes = (const uint16_t *)(u + 4);
+        uint64_t begin = base + rf->BeginAddress;
+        uint32_t off = (uint32_t)(pc - begin);
+        int in_prolog = pc >= begin && pc - begin < prolog; /* never true for a parent of a chain */
 
-    uint64_t F; /* RSP at the end of the prolog */
-    if (frreg) {
-        F = *reg_of(c, frreg) - (uint64_t)froff * 16;
-    } else if (in_prolog) {
-        uint64_t unexecuted = 0;
+        if (frreg) {
+            F = *reg_of(c, frreg) - (uint64_t)froff * 16;
+        } else if (in_prolog) {
+            uint64_t unexecuted = 0;
+            for (uint32_t i = 0; i < count;) {
+                UCODE k;
+                if (!decode_code(codes, count, i, version, &k))
+                    return 0;
+                if (k.offset > off && (k.op == 0 || k.op == 1 || k.op == 2))
+                    unexecuted += k.op == 0 ? 8 : k.val;
+                i += k.slots;
+            }
+            F = c->Rsp - unexecuted;
+        } else {
+            F = c->Rsp;
+        }
+
+        /* the executed codes undo the prolog from the innermost outwards; sp walks up the stack */
+        uint64_t sp = c->Rsp;
         for (uint32_t i = 0; i < count;) {
             UCODE k;
-            if (!decode_code(codes, count, i, &k))
+            if (!decode_code(codes, count, i, version, &k))
                 return 0;
-            if (k.offset > off && (k.op == 0 || k.op == 1 || k.op == 2))
-                unexecuted += k.op == 0 ? 8 : k.val;
             i += k.slots;
+            if (k.op == 6)
+                continue; /* EPILOG descriptor */
+            if (in_prolog && k.offset > off)
+                continue; /* not executed yet: the registers still hold the caller's values */
+            switch (k.op) {
+            case 0: /* PUSH_NONVOL */
+                *reg_of(c, k.info) = *(const uint64_t *)sp;
+                sp += 8;
+                break;
+            case 1: /* ALLOC_LARGE */
+            case 2: /* ALLOC_SMALL */
+                sp += k.val;
+                break;
+            case 3: /* SET_FPREG: rsp was the frame register minus its offset */
+                sp = F;
+                break;
+            case 4: /* SAVE_NONVOL */
+            case 5: /* SAVE_NONVOL_FAR */
+                *reg_of(c, k.info) = *(const uint64_t *)(F + k.val);
+                break;
+            case 8: /* SAVE_XMM128 */
+            case 9: /* SAVE_XMM128_FAR */
+                memcpy(xmm_of(c, k.info), (const void *)(F + k.val), 16);
+                break;
+            case 10: /* PUSH_MACHFRAME: [error code,] RIP, CS, EFLAGS, RSP, SS */
+                if (k.info)
+                    sp += 8;
+                c->Rip = *(const uint64_t *)sp;
+                sp = *(const uint64_t *)(sp + 24);
+                machframe = 1;
+                break;
+            }
         }
-        F = c->Rsp - unexecuted;
-    } else {
-        F = c->Rsp;
+        c->Rsp = sp;
+        if (!(fl & UNW_FLAG_CHAININFO))
+            break;
+        /* the parent's RUNTIME_FUNCTION follows the codes (padded to an even count) */
+        rf = (const RUNTIME_FUNCTION *)(codes + ((count + 1) & ~1u));
     }
-
-    /* the executed codes undo the prolog from the innermost outwards; sp walks up the stack */
-    uint64_t sp = (frreg && !in_prolog) ? F : c->Rsp;
-    for (uint32_t i = 0; i < count;) {
-        UCODE k;
-        if (!decode_code(codes, count, i, &k))
-            return 0;
-        i += k.slots;
-        if (in_prolog && k.offset > off)
-            continue; /* not executed yet: the registers still hold the caller's values */
-        switch (k.op) {
-        case 0: /* PUSH_NONVOL */
-            *reg_of(c, k.info) = *(const uint64_t *)sp;
-            sp += 8;
-            break;
-        case 1: /* ALLOC_LARGE */
-        case 2: /* ALLOC_SMALL */
-            sp += k.val;
-            break;
-        case 3: /* SET_FPREG: rsp itself is unchanged */
-            break;
-        case 4: /* SAVE_NONVOL */
-        case 5: /* SAVE_NONVOL_FAR */
-            *reg_of(c, k.info) = *(const uint64_t *)(F + k.val);
-            break;
-        case 8: /* SAVE_XMM128 */
-        case 9: /* SAVE_XMM128_FAR */
-            memcpy(xmm_of(c, k.info), (const void *)(F + k.val), 16);
-            break;
-        }
+    if (!machframe) {
+        c->Rip = *(const uint64_t *)c->Rsp;
+        c->Rsp += 8;
     }
-    c->Rip = *(const uint64_t *)sp;
-    c->Rsp = sp + 8;
     *est = F;
     *handler = 0;
     *hdata = NULL;
@@ -329,13 +370,29 @@ typedef struct {
     CONTEXT caller;
 } FRAME;
 
+/* Set while a fault whose pc is not code is dispatched (a call through a bad pointer: the CPU
+ * could not fetch at Rip, e.g. Rip = 0). Windows walks such a frame as a leaf (the caller's return
+ * address is on top of the stack); runtime C frames, which have no unwind data either, are not
+ * leaves, so the rule applies only to that exact faulting pc. */
+static __thread int fetch_fault_set;
+static __thread uint64_t fetch_fault_pc;
+
 static int seh_step(const CONTEXT *cur, int call_site, FRAME *f)
 {
     f->pc = cur->Rip;
     uint64_t lpc = call_site ? f->pc - 1 : f->pc;
     IMG im;
-    if (!img_of(lpc, &im) || !im.n) /* no unwind data in the image: nothing to walk */
-        return 0;
+    if (!img_of(lpc, &im) || !im.n) { /* no unwind data in the image: nothing to walk */
+        if (call_site || !fetch_fault_set || cur->Rip != fetch_fault_pc)
+            return 0;
+        memset(f, 0, sizeof *f);
+        f->pc = cur->Rip;
+        f->est = cur->Rsp;
+        f->caller = *cur;
+        f->caller.Rip = *(const uint64_t *)cur->Rsp;
+        f->caller.Rsp = cur->Rsp + 8;
+        return 1;
+    }
     uint64_t base = im.base;
     f->base = base;
     f->caller = *cur;
@@ -489,6 +546,8 @@ static void resume_ctx(const CONTEXT *c)
     for (; k; k = k->prev)
         sig |= k->sig;
     seh_busy = sig;
+    if (!sig)
+        fetch_fault_set = 0;
     aw_restore_context(c);
 }
 
@@ -738,11 +797,96 @@ API(msvcrt, int, __C_specific_handler, (EXCEPTION_RECORD * rec, uint64_t frame, 
     return 1; /* ExceptionContinueSearch */
 }
 
+/* ---- vectored handlers ------------------------------------------------------ */
+/* AddVectoredExceptionHandler / AddVectoredContinueHandler. Exception handlers run before the
+ * frame-based handlers; a handler returning EXCEPTION_CONTINUE_EXECUTION resumes at once. Continue
+ * handlers run whenever an exception is about to be resumed (by a vectored or a frame handler).
+ * A call works on a snapshot of the list, so a handler may add or remove handlers. */
+typedef int32_t(WINAPI *veh_fn)(EXCEPTION_POINTERS *);
+typedef struct VEH {
+    struct VEH *next;
+    veh_fn fn;
+} VEH;
+#define VEH_MAX 64
+static VEH *veh_list[2]; /* 0: exception handlers, 1: continue handlers */
+static pthread_mutex_t veh_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int veh_count[2];
+
+static void *veh_add(int kind, uint32_t first, void *fn)
+{
+    VEH *v = malloc(sizeof *v);
+    if (!v)
+        return NULL;
+    v->fn = (veh_fn)fn;
+    pthread_mutex_lock(&veh_lock);
+    VEH **p = &veh_list[kind];
+    if (!first)
+        while (*p)
+            p = &(*p)->next;
+    v->next = *p;
+    *p = v;
+    veh_count[kind]++;
+    pthread_mutex_unlock(&veh_lock);
+    return v;
+}
+
+static uint32_t veh_remove(int kind, void *h)
+{
+    pthread_mutex_lock(&veh_lock);
+    for (VEH **p = &veh_list[kind]; *p; p = &(*p)->next)
+        if (*p == h) {
+            VEH *v = *p;
+            *p = v->next;
+            veh_count[kind]--;
+            pthread_mutex_unlock(&veh_lock);
+            free(v);
+            return 1;
+        }
+    pthread_mutex_unlock(&veh_lock);
+    return 0;
+}
+
+/* Returns 1 when a handler returned EXCEPTION_CONTINUE_EXECUTION (*resume = the context it left). */
+static int veh_call(int kind, EXCEPTION_RECORD *rec, CONTEXT *exc, CONTEXT *resume)
+{
+    if (!veh_count[kind])
+        return 0;
+    veh_fn fns[VEH_MAX];
+    int n = 0;
+    pthread_mutex_lock(&veh_lock);
+    for (VEH *v = veh_list[kind]; v && n < VEH_MAX; v = v->next)
+        fns[n++] = v->fn;
+    pthread_mutex_unlock(&veh_lock);
+    for (int i = 0; i < n; i++) {
+        EXCEPTION_POINTERS ep = {rec, exc};
+        if (fns[i](&ep) == EXC_CONTINUE_EXECUTION) {
+            *resume = *exc;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+API(kernel32, void *, AddVectoredExceptionHandler, (ULONG first, void *handler))
+{
+    return veh_add(0, first, handler);
+}
+API(kernel32, ULONG, RemoveVectoredExceptionHandler, (void *handle)) { return veh_remove(0, handle); }
+API(kernel32, void *, AddVectoredContinueHandler, (ULONG first, void *handler))
+{
+    return veh_add(1, first, handler);
+}
+API(kernel32, ULONG, RemoveVectoredContinueHandler, (void *handle)) { return veh_remove(1, handle); }
+ALIAS(ntdll, RtlAddVectoredExceptionHandler, __aw_kernel32_AddVectoredExceptionHandler)
+ALIAS(ntdll, RtlRemoveVectoredExceptionHandler, __aw_kernel32_RemoveVectoredExceptionHandler)
+ALIAS(ntdll, RtlAddVectoredContinueHandler, __aw_kernel32_AddVectoredContinueHandler)
+ALIAS(ntdll, RtlRemoveVectoredContinueHandler, __aw_kernel32_RemoveVectoredContinueHandler)
+
 /* ---- dispatch ---------------------------------------------------------- */
 /* First pass: the exception handlers (UNW_FLAG_EHANDLER) from the raising frame outwards. A
  * handler that accepts the exception unwinds by itself (RtlUnwindEx) and never returns here. Returns
  * 1 when *resume holds the context to continue at (ExceptionContinueExecution). */
-static int dispatch(EXCEPTION_RECORD *rec, CONTEXT *exc, int call_site, CONTEXT *resume)
+static int dispatch_frames(EXCEPTION_RECORD *rec, CONTEXT *exc, int call_site, CONTEXT *resume)
 {
     WALK w;
     walk_init(&w, exc, call_site);
@@ -766,24 +910,47 @@ static int dispatch(EXCEPTION_RECORD *rec, CONTEXT *exc, int call_site, CONTEXT 
     return 0;
 }
 
-/* UnhandledExceptionFilter of the program (SetUnhandledExceptionFilter) gets the last word. */
-static int unhandled(EXCEPTION_RECORD *rec, CONTEXT *exc, CONTEXT *resume)
+/* RtlDispatchException: the vectored handlers, then the frame-based handlers; the continue
+ * handlers see every exception that is about to be resumed. */
+static int dispatch(EXCEPTION_RECORD *rec, CONTEXT *exc, int call_site, CONTEXT *resume)
+{
+    if (!veh_call(0, rec, exc, resume) && !dispatch_frames(rec, exc, call_site, resume))
+        return 0;
+    CONTEXT again;
+    if (veh_count[1] && veh_call(1, rec, resume, &again))
+        *resume = again;
+    return 1;
+}
+
+/* The top-level filter of the program (SetUnhandledExceptionFilter) gets the last word. */
+static __thread int in_top_filter;
+
+static int32_t top_filter(EXCEPTION_POINTERS *ep)
 {
     void *flt = aw_unhandled_filter();
-    if (!flt)
-        return 0;
+    if (!flt || in_top_filter) /* a filter that calls UnhandledExceptionFilter itself */
+        return EXC_CONTINUE_SEARCH;
+    in_top_filter = 1;
+    int32_t r = ((filter_fn)flt)(ep, 0);
+    in_top_filter = 0;
+    return r;
+}
+
+static int unhandled(EXCEPTION_RECORD *rec, CONTEXT *exc, CONTEXT *resume)
+{
     EXCEPTION_POINTERS ep = {rec, exc};
-    int32_t r = ((filter_fn)flt)(&ep, 0);
-    if (r != EXC_CONTINUE_EXECUTION)
+    if (top_filter(&ep) != EXC_CONTINUE_EXECUTION)
         return 0;
     *resume = *exc;
     return 1;
 }
 
+/* Called by programs and C runtimes (e.g. on a security check failure) as the default action:
+ * the top-level filter runs; when it has nothing to say, the process is to terminate. */
 API(kernel32, int32_t, UnhandledExceptionFilter, (EXCEPTION_POINTERS * ep))
 {
-    (void)ep;
-    return EXC_EXECUTE_HANDLER; /* default action: the process terminates */
+    int32_t r = top_filter(ep);
+    return r == EXC_CONTINUE_SEARCH ? EXC_EXECUTE_HANDLER : r;
 }
 
 API(ntdll, RUNTIME_FUNCTION *, RtlLookupFunctionEntry, (uint64_t pc, uint64_t *imagebase, void *history))
@@ -878,6 +1045,7 @@ __asm__(".text\n"
         "\tmov 0x98(%r11), %rsp\n"
         "\tjmp *0xf8(%r11)\n");
 
+static void print_backtrace(CONTEXT *c);
 void aw_seh_raise_c(CONTEXT *ctx, const uint64_t *a) __attribute__((used, noreturn));
 
 void aw_seh_raise_c(CONTEXT *ctx, const uint64_t *a)
@@ -898,6 +1066,8 @@ void aw_seh_raise_c(CONTEXT *ctx, const uint64_t *a)
     if (dispatch(&rec, ctx, 1, &resume) || unhandled(&rec, ctx, &resume))
         aw_restore_context(&resume);
     fprintf(stderr, "[anywin] unhandled exception %#x at %p\n", rec.ExceptionCode, rec.ExceptionAddress);
+    fprintf(stderr, "[anywin] backtrace (PE frames):\n");
+    print_backtrace(ctx);
     fflush(stderr);
     __aw_kernel32_ExitProcess((UINT)rec.ExceptionCode);
     _exit(3);
@@ -966,6 +1136,45 @@ static void ctx_to_uc(const CONTEXT *c, ucontext_t *uc)
         memcpy(uc->uc_mcontext.fpregs, c->FltSave, sizeof c->FltSave);
 }
 
+/* Crash report: the PE frames of the faulting thread as module+rva, walked with the unwind tables
+ * (a frame at a pc that is not code is taken as a call through a bad pointer: [rsp] is the caller). */
+static void print_backtrace(CONTEXT *c)
+{
+    int site = 0;
+    int busy = seh_busy;
+    seh_busy = 1; /* a fault while walking a corrupt stack ends the report, not the dispatcher */
+    for (int i = 0; i < 48; i++) {
+        uint64_t pc = c->Rip;
+        int mi = aw_mod_find_addr(site ? pc - 1 : pc);
+        const aw_module *m = mi >= 0 ? aw_mod_get(mi) : NULL;
+        if (m)
+            fprintf(stderr, "[anywin]   #%-2d %#llx %s+%#llx\n", i, (unsigned long long)pc, m->name,
+                    (unsigned long long)(pc - m->base));
+        else
+            fprintf(stderr, "[anywin]   #%-2d %#llx\n", i, (unsigned long long)pc);
+        FRAME f;
+        if (!m && !site && pc < 0x10000) { /* Rip 0 and the like: a leaf whose caller is on top of the stack */
+            c->Rip = *(const uint64_t *)c->Rsp;
+            c->Rsp += 8;
+        } else if (seh_step(c, site, &f)) {
+            *c = f.caller;
+        } else
+            break;
+        site = 1;
+        if (!c->Rip)
+            break;
+    }
+    seh_busy = busy;
+}
+
+void aw_seh_print_backtrace(void *uc_)
+{
+    CONTEXT c;
+    ctx_from_uc(uc_, &c);
+    fprintf(stderr, "[anywin] backtrace (PE frames):\n");
+    print_backtrace(&c);
+}
+
 /* Converts a host fault into a Windows exception. Returns 1 when a handler resumed execution
  * (the ucontext is rewritten and the kernel restores it), 0 when the fault is unhandled: the
  * caller (start.c) then prints the RIP/RVA report and terminates with the signal. */
@@ -1014,6 +1223,17 @@ int aw_seh_signal(int sig, siginfo_t *si, void *uc_)
     }
 
     uint64_t rip = uc->uc_mcontext.gregs[REG_RIP];
+    /* __fastfail (int 0x29) reaches Linux as a general protection fault. On Windows it is not an
+     * exception: no handler sees it and the process ends at once with STATUS_STACK_BUFFER_OVERRUN
+     * (the fail code in RCX). */
+    if (sig == SIGSEGV && si->si_code == SI_KERNEL && aw_mod_find_addr(rip) >= 0 &&
+        ((const uint8_t *)rip)[0] == 0xcd && ((const uint8_t *)rip)[1] == 0x29) {
+        fprintf(stderr, "[anywin] fast fail (__fastfail code %llu) at %p: process terminated\n",
+                (unsigned long long)uc->uc_mcontext.gregs[REG_RCX], (void *)rip);
+        aw_crash_report(sig, si, uc_);
+        fflush(NULL);
+        _exit((int)STATUS_STACK_BUFFER_OVERRUN);
+    }
     if (rip == inplace_rip) {
         if (++inplace_count > 64)
             return 0;
@@ -1034,11 +1254,18 @@ int aw_seh_signal(int sig, siginfo_t *si, void *uc_)
         rec.ExceptionInformation[1] = addr;
     }
 
+    if (rec.NumberParameters == 2 && addr == rip && aw_mod_find_addr(rip) < 0) {
+        rec.ExceptionInformation[0] = 8; /* EXCEPTION_EXECUTE_FAULT: Rip is not code */
+        fetch_fault_set = 1;             /* walk the faulting frame as a leaf (seh_step) */
+        fetch_fault_pc = rip;
+    }
+
     seh_busy = 1;
     int resumed = dispatch(&rec, &ctx, 0, &resume);
     if (!resumed)
         resumed = unhandled(&rec, &ctx, &resume);
     seh_busy = 0;
+    fetch_fault_set = 0;
     if (resumed) {
         ctx_to_uc(&resume, uc);
         inplace_rip = resume.Rip == rip ? rip : 0;

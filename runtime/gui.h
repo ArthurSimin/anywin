@@ -73,7 +73,11 @@ enum {
 enum {
     PEV_NONE, PEV_EXPOSE, PEV_CONFIGURE, PEV_CLOSE, PEV_KEYDOWN, PEV_KEYUP, PEV_BUTTONDOWN, PEV_BUTTONUP,
     PEV_MOTION, PEV_WHEEL, PEV_ENTER, PEV_LEAVE, PEV_FOCUSIN, PEV_FOCUSOUT, PEV_MAP, PEV_UNMAP,
-    PEV_WMSTATE /* x: ICCCM WM_STATE of a managed window (1 normal, 3 iconic, 0 withdrawn) */
+    PEV_WMSTATE, /* x: ICCCM WM_STATE of a managed window (1 normal, 3 iconic, 0 withdrawn) */
+    PEV_KEYMAP,  /* the keyboard's state after a focus change (plat_keymap_held), to release keys whose
+                    release went elsewhere, such as to the window manager's grab during Alt+Tab */
+    PEV_RAWMOTION /* x, y: the mouse's own motion (plat_raw_motion); win: our window with the keyboard
+                     focus, 0 if none */
 };
 
 /* modifier / button state bits in aw_plat_event.mods */
@@ -132,6 +136,8 @@ void plat_wakeup(void);                              /* thread-safe */
 struct pollfd;
 void plat_add_fd_source(int (*fill)(struct pollfd *pf, int max), void (*ready)(struct pollfd *pf, int n));
 void plat_cursor_pos(int *x, int *y);
+void plat_keymap_held(uint8_t held[512]);
+int plat_raw_motion(int on);                           /* PEV_RAWMOTION events on / off; 0: not available */              /* last PEV_KEYMAP: held[scancode] (0x100 = extended) */
 void plat_screen_size(int *w, int *h);
 void plat_set_cursor(uint32_t win, int idc);         /* IDC_* numeric id (32512 = IDC_ARROW ...) */
 int  plat_grab(uint32_t win, int on);                /* pointer+keyboard grab (popup menus) */
@@ -152,6 +158,7 @@ void plat_cursor_free(uint32_t cid);
 void plat_set_cursor_id(uint32_t win, uint32_t cid);  /* cid from plat_cursor_create_argb (0: inherit) */
 /* child windows for GPU presentation (Vulkan swap chains): no events, background None */
 uint32_t plat_child_create(uint32_t parent, int x, int y, int w, int h, int visible);
+void plat_window_bypass_compositor(uint32_t win, int mode); /* _NET_WM_BYPASS_COMPOSITOR */
 void plat_child_configure(uint32_t win, int x, int y, int w, int h, int visible); /* parent coords */
 void plat_sync(void);                                 /* round trip: the server has run every request */
 uint32_t plat_root_visual(void);                      /* default visual id (0: no display) */
