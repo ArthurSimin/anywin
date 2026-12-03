@@ -22,10 +22,14 @@ API(ole32, void, CoUninitialize, (void)) { }
 
 API(ole32, HRESULT, CoCreateInstance, (const void *clsid, void *outer, DWORD ctx, const void *iid, void **out))
 {
-    (void)clsid;
     (void)outer;
     (void)ctx;
-    (void)iid;
+    /* Core Audio (WASAPI): MMDeviceEnumerator and its audio clients are implemented over the host
+     * sound server in coreaudio.c, so programs whose only audio output is WASAPI (fmod) get a
+     * device. Everything else is still unregistered. */
+    extern HRESULT aw_coreaudio_cocreate(const void *, const void *, void **) __attribute__((weak));
+    if (aw_coreaudio_cocreate && aw_coreaudio_cocreate(clsid, iid, out) == S_OK)
+        return S_OK;
     if (out)
         *out = NULL;
     return REGDB_E_CLASSNOTREG;

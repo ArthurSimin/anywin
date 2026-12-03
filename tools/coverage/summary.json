@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-03T00:35:36Z",
+ "generated": "2026-12-03T01:08:43Z",
  "inventory": {
   "source": "Microsoft.Windows.SDK.Win32Metadata",
   "version": "71.0.45-preview",
@@ -10,27 +10,27 @@
   "functions": 18319
  },
  "win32_coverage": {
-  "implemented": 1767,
+  "implemented": 1759,
   "total": 18319,
-  "pct": 9.65
+  "pct": 9.6
  },
  "started_modules": {
-  "implemented": 1767,
-  "total": 8890,
-  "pct": 19.88
+  "implemented": 1759,
+  "total": 8261,
+  "pct": 21.29
  },
  "runtime": {
   "exports": 2899,
   "modules": 41,
-  "matched": 1767,
-  "outside_inventory": 1132
+  "matched": 1759,
+  "outside_inventory": 1140
  },
  "sample_imports": {
   "covered": 1766,
   "total": 1767,
   "pct": 99.94
  },
- "sample_programs": 72,
+ "sample_programs": 74,
  "module_rows": [
   {
    "module": "kernel32",
@@ -142,13 +142,6 @@
    "apis": 217,
    "implemented": 10,
    "pct": 4.61,
-   "started": true
-  },
-  {
-   "module": "gdiplus",
-   "apis": 629,
-   "implemented": 8,
-   "pct": 1.27,
    "started": true
   },
   {
@@ -269,6 +262,13 @@
    "implemented": 1,
    "pct": 2.27,
    "started": true
+  },
+  {
+   "module": "gdiplus",
+   "apis": 629,
+   "implemented": 0,
+   "pct": 0.0,
+   "started": false
   },
   {
    "module": "msajapi",
@@ -2427,6 +2427,12 @@
    "pct": 100.0
   },
   {
+   "program": "build/coreaudio_probe.exe",
+   "imports": 53,
+   "covered": 53,
+   "pct": 100.0
+  },
+  {
    "program": "build/dll_basic/exe_dyn.exe",
    "imports": 53,
    "covered": 53,
@@ -2580,6 +2586,12 @@
    "program": "build/putty.exe",
    "imports": 348,
    "covered": 348,
+   "pct": 100.0
+  },
+  {
+   "program": "build/steam_api_probe.exe",
+   "imports": 47,
+   "covered": 47,
    "pct": 100.0
   },
   {
@@ -3826,6 +3838,16 @@
   "shlwapi": [
    "PathCanonicalizeA.part.0",
    "PathCanonicalizeW.part.0"
+  ],
+  "steam_api64": [
+   "SteamAPI_GetHSteamUser",
+   "SteamAPI_RegisterCallback",
+   "SteamAPI_RunCallbacks",
+   "SteamAPI_Shutdown",
+   "SteamAPI_UnregisterCallback",
+   "SteamInternal_ContextInit",
+   "SteamInternal_FindOrCreateUserInterface",
+   "SteamInternal_SteamAPI_Init"
   ],
   "user32": [
    "EnumDisplayDevicesA.part.0",

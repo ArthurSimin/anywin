@@ -6,8 +6,8 @@ Inventory: **Microsoft.Windows.SDK.Win32Metadata 71.0.45-preview** ([release](ht
 
 | Metric | Implemented | Total | Coverage |
 |---|---:|---:|---:|
-| Windows APIs | 1,767 | 18,319 | 9.65% |
-| Windows APIs in started modules | 1,767 | 8,890 | 19.88% |
+| Windows APIs | 1,759 | 18,319 | 9.60% |
+| Windows APIs in started modules | 1,759 | 8,261 | 21.29% |
 | Sample-program imports | 1,766 | 1,767 | 99.94% |
 | Runtime exports (including C runtime) | 2,899 | 2,899 | 100.00% |
 
@@ -33,7 +33,6 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `setupapi` | 334 | 11 | 3.3% |
 | `imm32` | 82 | 11 | 13.4% |
 | `dbghelp` | 217 | 10 | 4.6% |
-| `gdiplus` | 629 | 8 | 1.3% |
 | `rpcrt4` | 447 | 8 | 1.8% |
 | `oleaut32` | 405 | 7 | 1.7% |
 | `iphlpapi` | 207 | 7 | 3.4% |
@@ -51,6 +50,7 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `wintrust` | 62 | 1 | 1.6% |
 | `bcrypt` | 59 | 1 | 1.7% |
 | `userenv` | 44 | 1 | 2.3% |
+| `gdiplus` | 629 | 0 | 0.0% |
 | `msajapi` | 547 | 0 | 0.0% |
 | `icuuc` | 542 | 0 | 0.0% |
 | `icuin` | 416 | 0 | 0.0% |
@@ -356,6 +356,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `setupapi` | 3 | `CM_Get_Device_IDA`, `CM_Get_Parent`, `CM_Locate_DevNodeA` |
 | `shcore` | 3 | `GetDpiForMonitor`, `GetProcessDpiAwareness`, `SetProcessDpiAwareness` |
 | `shlwapi` | 2 | `PathCanonicalizeA.part.0`, `PathCanonicalizeW.part.0` |
+| `steam_api64` | 8 | `SteamAPI_GetHSteamUser`, `SteamAPI_RegisterCallback`, `SteamAPI_RunCallbacks`, `SteamAPI_Shutdown`, `SteamAPI_UnregisterCallback`, `SteamInternal_ContextInit`, `SteamInternal_FindOrCreateUserInterface`, `SteamInternal_SteamAPI_Init` |
 | `user32` | 2 | `EnumDisplayDevicesA.part.0`, `TranslateMessage.part.0` |
 | `userenv` | 1 | `GetUserProfileDirectoryW.part.0` |
 | `winmm` | 1 | `name` |
@@ -397,6 +398,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/core_wsa_probe.exe` | 83 | 83 | 100.0% |
 | `build/core_wsize.exe` | 59 | 59 | 100.0% |
 | `build/core_zorder.exe` | 58 | 58 | 100.0% |
+| `build/coreaudio_probe.exe` | 53 | 53 | 100.0% |
 | `build/dll_basic/exe_dyn.exe` | 53 | 53 | 100.0% |
 | `build/dll_basic/exe_name.exe` | 50 | 50 | 100.0% |
 | `build/dll_basic/exe_static.exe` | 53 | 53 | 100.0% |
@@ -423,6 +425,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/perf_crt.exe` | 50 | 50 | 100.0% |
 | `build/perf_sync.exe` | 68 | 68 | 100.0% |
 | `build/putty.exe` | 348 | 348 | 100.0% |
+| `build/steam_api_probe.exe` | 47 | 47 | 100.0% |
 | `build/stk_gl_sdl.d/probe.exe` | 380 | 380 | 100.0% |
 | `build/tuxkart/build-x86_64/bin/supertuxkart.exe` | 618 | 618 | 100.0% |
 | `build/ucrt_extras_probe.exe` | 70 | 70 | 100.0% |

@@ -667,7 +667,7 @@ static int want_dll(int from, const char *dll, int why)
 {
     /* DLLs implemented on top of system shared libraries (dlopen): a static glibc
      * executable cannot dlopen them reliably, so their users are linked dynamically */
-    static const char *dyn_ns[] = {"opengl32", NULL};
+    static const char *dyn_ns[] = {"opengl32", "steam_api64", "steam_api", NULL};
     const char *ns = aw_normalize_module(dll);
     for (int k = 0; dyn_ns[k]; k++)
         if (!strcmp(ns, dyn_ns[k]) && !needs_dynamic) {

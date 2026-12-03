@@ -148,3 +148,7 @@ runtime/user32_display.c
 runtime/user32_rawinput.c
 runtime/secur32.c
 runtime/k32_appmodel.c
+
+# Steam client bridge and Core Audio (WASAPI) over the host sound server
+runtime/steam_api.c
+runtime/coreaudio.c

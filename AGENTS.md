@@ -51,6 +51,8 @@ alternative was tried and is unsuitable for performance.
 | Exception | What is dynamic | Why | Status |
 |---|---|---|---|
 | OpenGL programs | libc (glibc), libGL, libX11, libpulse-simple via `dlopen` at run time | The GPU driver exists only as a host shared library. `--static` makes GL fail cleanly. | Open. See below. |
+| Steam API programs (import `steam_api64.dll`) | libc, `steamclient.so` via `dlopen` at run time | The Steam client exists only as the host `steamclient.so`; the Windows `steam_api64.dll` cannot reach a Steam client on Linux. The runtime implements its eight entry points against `steamclient.so`, so authentication is real. `--static` makes Steam init fail cleanly. | Open. |
+| Core Audio (WASAPI) programs | libc, `libpulse-simple` via `dlopen` (shared with `winmm`) | FMOD's Windows output speaks only WASAPI/ASIO; the host sound server is the only output. The same dlopen as the OpenGL exception. `--static` leaves no audio device. | Open. |
 
 Known work to keep the exception minimal:
 - Find out whether GL programs can be linked against a static libc without a second libc in the

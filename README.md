@@ -30,10 +30,13 @@ build/anywin --bundle-all app.exe      # also every .dll/.pyd in the exe's folde
 3. Windows, input, clipboard and the system tray go through a hand-written X11 wire-protocol
    client, and text through a small TrueType rasterizer, so ordinary programs need no X11 or
    font libraries and the output is a static ELF.
-4. Programs that use OpenGL are the exception: the GPU driver exists only as a shared library,
-   so they are linked against the system libc and `dlopen` `libGL`, `libX11` and
-   `libpulse-simple` at run time. Everything else is still relinked in at build time;
-   `--static` forces a static link (then OpenGL fails cleanly).
+4. Programs that need a host library are the exception. **OpenGL**: the GPU driver exists only as
+   a shared library, so they `dlopen` `libGL`, `libX11` and `libpulse-simple`. **Steam**: the
+   client exists only as the host `steamclient.so`, so a program importing `steam_api64.dll` is
+   linked dynamically and the runtime authenticates it against the running Steam client.
+   **Core Audio (WASAPI)**: sounds go out through `libpulse-simple`. Everything else is still
+   relinked in at build time; `--static` forces a static link (then OpenGL, Steam and WASAPI fail
+   cleanly).
 
 Rules: only general Win32 mechanisms, never application-specific behavior
 (`tests/no_overfit.sh` checks this); each new capability gets a regression test.
@@ -43,7 +46,7 @@ Rules: only general Win32 mechanisms, never application-specific behavior
 | Program | What it is | State |
 |---|---|---|
 | **Fogo Cruzado** (Nuitka) | 2D RTS: Python 3.12 compiled with Nuitka, pygame 2.6 (SDL2, SDL_mixer, SDL_ttf), numpy 2 with OpenBLAS, 84 modules incl. 63 `.pyd` (`--bundle-all`) | menus and games run with sound; system fonts through the registry's Fonts key |
-| **Geometry Dash 2.2** | 2D rhythm platformer: cocos2d-x with GLFW, OpenGL, FMOD, Steam API, 17 DLLs, raw input | fully playable: menus and levels with mouse and keyboard, fullscreen on a real desktop; no sound yet |
+| **Geometry Dash 2.2** | 2D rhythm platformer: cocos2d-x with GLFW, OpenGL, FMOD, Steam API, 17 DLLs, raw input | fully playable: menus and levels with mouse and keyboard, fullscreen on a real desktop, and its FMOD soundtrack (Core Audio/WASAPI over the host sound server); Steam features authenticate against the running Steam client |
 | **SuperTuxKart 1.5** | 3D racing game: SDL2, OpenGL 4.x renderer, OpenAL, curl, 21 DLLs, C++ exceptions | menus, kart selection and races play with keyboard and mouse on a real desktop |
 | **PuTTY** | SSH/Telnet client | config dialog (TreeView, combos, ListBox), SSH sessions over async Winsock |
 | `todo.exe` | MinGW Win32 GUI app | fully working: ListView, menus, dialogs, tray icon, persistence |
@@ -68,15 +71,15 @@ copy of the program with function names for the exe and DLLs, taken from their P
 
 ## Progress
 
-[![Windows APIs implemented](docs/img/badge-api-092cb6665e.svg)](docs/COVERAGE.md)
-[![sample imports](docs/img/badge-imports-092cb6665e.svg)](docs/COVERAGE.md)
-[![sample programs](docs/img/badge-programs-092cb6665e.svg)](docs/COVERAGE.md)
-[![runtime exports](docs/img/badge-apis-092cb6665e.svg)](docs/COVERAGE.md)
+[![Windows APIs implemented](docs/img/badge-api-b33c164341.svg)](docs/COVERAGE.md)
+[![sample imports](docs/img/badge-imports-b33c164341.svg)](docs/COVERAGE.md)
+[![sample programs](docs/img/badge-programs-b33c164341.svg)](docs/COVERAGE.md)
+[![runtime exports](docs/img/badge-apis-b33c164341.svg)](docs/COVERAGE.md)
 
-[![coverage map](docs/img/progress-092cb6665e.svg)](docs/COVERAGE.md)
+[![coverage map](docs/img/progress-b33c164341.svg)](docs/COVERAGE.md)
 
 <!-- coverage-text:start -->
-**Windows APIs implemented: 1,767 / 18,319 (9.65%).** Started modules: 1,767 / 8,890 (19.88%). Sample-program imports: 1,766 / 1,767 (99.94%). Runtime exports: 2,899.
+**Windows APIs implemented: 1,759 / 18,319 (9.60%).** Started modules: 1,759 / 8,261 (21.29%). Sample-program imports: 1,766 / 1,767 (99.94%). Runtime exports: 2,899.
 <!-- coverage-text:end -->
 
 <sub>One square per API. The denominator is Microsoft's Win32 metadata
