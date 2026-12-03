@@ -169,3 +169,5 @@ runtime/winhttp.c
 runtime/iphlpapi_ip.c
 runtime/k32_psapi.c
 runtime/dinput8.c
+# Name, service, protocol and user lookups without glibc NSS
+runtime/net_resolv.c

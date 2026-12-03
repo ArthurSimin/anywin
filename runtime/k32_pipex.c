@@ -3,11 +3,11 @@
  * Pipes are H_FILE objects over pipe/socket descriptors. */
 #include "aw.h"
 #include "k32.h"
+#include "net_resolv.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <pwd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -133,8 +133,8 @@ API(kernel32, BOOL, GetNamedPipeHandleStateW,
     if (timeout)
         *timeout = 0;
     if (user && usermax) {
-        struct passwd *pw = getpwuid(getuid());
-        WCHAR *w = aw_u2w(pw ? pw->pw_name : "user", -1);
+        aw_passwd pw;
+        WCHAR *w = aw_u2w(aw_getpwuid(getuid(), &pw) == 0 ? pw.name : "user", -1);
         size_t n = w ? aw_wcslen(w) : 0;
         if (!w || n + 1 > usermax) {
             free(w);
@@ -212,8 +212,8 @@ API(kernel32, BOOL, GetNamedPipeHandleStateA,
     if (timeout)
         *timeout = 0;
     if (user && usermax) {
-        struct passwd *pw = getpwuid(getuid());
-        const char *name = pw ? pw->pw_name : "user";
+        aw_passwd pw;
+        const char *name = aw_getpwuid(getuid(), &pw) == 0 ? pw.name : "user";
         size_t n = strlen(name);
         if (n + 1 > usermax)
             return fail(122), FALSE; /* ERROR_INSUFFICIENT_BUFFER */

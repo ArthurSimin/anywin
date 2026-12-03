@@ -14,10 +14,10 @@
  * ~/.config/autostart/<value>.desktop; deleting the value (or the key) removes it. */
 #include "aw.h"
 #include "k32.h"
+#include "net_resolv.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <pwd.h>
 #include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -62,9 +62,9 @@ static void reg_begin(void)
     pthread_mutex_lock(&reg_mu);
     if (!reg_dir) {
         const char *home = getenv("HOME");
-        struct passwd *pw = home && *home ? NULL : getpwuid(getuid());
+        aw_passwd pw;
         if (!home || !*home)
-            home = pw ? pw->pw_dir : "/tmp";
+            home = aw_getpwuid(getuid(), &pw) == 0 ? pw.dir : "/tmp";
         char *base = NULL, *cfg = NULL;
         if (asprintf(&base, "%s/.anywin", home) < 0 || asprintf(&reg_dir, "%s/registry", base) < 0)
             reg_dir = NULL;

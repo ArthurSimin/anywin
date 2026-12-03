@@ -4,8 +4,8 @@
  * which is what programs that create their own pipes or mutexes rely on. */
 #include "aw.h"
 #include "k32.h"
+#include "net_resolv.h"
 #include <errno.h>
-#include <pwd.h>
 #include <unistd.h>
 
 #define ERR_INVALID_PARAMETER 87
@@ -150,8 +150,8 @@ API(advapi32, BOOL, GetUserNameA, (char *buf, DWORD *size))
 {
     if (!buf || !size)
         return fail(ERR_INVALID_PARAMETER), FALSE;
-    struct passwd *pw = getpwuid(getuid());
-    const char *name = pw ? pw->pw_name : getenv("USER");
+    aw_passwd pw;
+    const char *name = aw_getpwuid(getuid(), &pw) == 0 ? pw.name : getenv("USER");
     if (!name)
         name = getenv("LOGNAME");
     if (!name)

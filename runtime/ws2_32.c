@@ -15,6 +15,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include "net_resolv.h"
 #include "ws2_int.h"
 
 typedef unsigned int u_int;
@@ -682,7 +683,7 @@ static int resolve_host(const char *name, host_res *out)
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_CANONNAME;
-    int r = getaddrinfo(name, NULL, &hints, &res);
+    int r = aw_getaddrinfo(name, NULL, &hints, &res);
     if (r)
         return r == EAI_AGAIN ? WSATRY_AGAIN : WSAHOST_NOT_FOUND;
     snprintf(out->name, sizeof out->name, "%s", res->ai_canonname ? res->ai_canonname : name);
@@ -693,7 +694,7 @@ static int resolve_host(const char *name, host_res *out)
         const struct sockaddr_in *sin = (const struct sockaddr_in *)ai->ai_addr;
         memcpy(out->addr[out->naddr++], &sin->sin_addr, 4);
     }
-    freeaddrinfo(res);
+    aw_freeaddrinfo(res);
     return out->naddr ? 0 : WSAHOST_NOT_FOUND;
 }
 
@@ -706,7 +707,7 @@ static int resolve_addr(const char *addr, int len, int type, host_res *out)
     memset(&sin, 0, sizeof sin);
     sin.sin_family = AF_INET;
     memcpy(&sin.sin_addr, addr, 4);
-    int r = getnameinfo((struct sockaddr *)&sin, sizeof sin, host, sizeof host, NULL, 0, NI_NAMEREQD);
+    int r = aw_getnameinfo((struct sockaddr *)&sin, sizeof sin, host, sizeof host, NULL, 0, NI_NAMEREQD);
     if (r && inet_ntop(AF_INET, &sin.sin_addr, host, sizeof host) == NULL)
         return WSAHOST_NOT_FOUND;
     snprintf(out->name, sizeof out->name, "%s", host);
@@ -717,24 +718,22 @@ static int resolve_addr(const char *addr, int len, int type, host_res *out)
 
 static int resolve_serv(const char *name, const char *proto, serv_res *out)
 {
-    struct servent se, *res = NULL;
-    char buf[1024];
-    if (!name || getservbyname_r(name, proto, &se, buf, sizeof buf, &res) || !res)
+    aw_servent se;
+    if (!name || aw_getservbyname(name, proto, &se))
         return WSANO_DATA;
-    snprintf(out->name, sizeof out->name, "%s", se.s_name ? se.s_name : name);
-    snprintf(out->proto, sizeof out->proto, "%s", se.s_proto ? se.s_proto : (proto ? proto : ""));
-    out->port = se.s_port;
+    snprintf(out->name, sizeof out->name, "%s", se.name);
+    snprintf(out->proto, sizeof out->proto, "%s", se.proto);
+    out->port = se.port;
     return 0;
 }
 
 static int resolve_proto(const char *name, proto_res *out)
 {
-    struct protoent pe, *res = NULL;
-    char buf[512];
-    if (!name || getprotobyname_r(name, &pe, buf, sizeof buf, &res) || !res)
+    aw_protoent pe;
+    if (!name || aw_getprotobyname(name, &pe))
         return WSANO_DATA;
-    snprintf(out->name, sizeof out->name, "%s", pe.p_name ? pe.p_name : name);
-    out->proto = pe.p_proto;
+    snprintf(out->name, sizeof out->name, "%s", pe.name);
+    out->proto = pe.number;
     return 0;
 }
 
@@ -793,19 +792,18 @@ API(ws2_32, void *, getservbyname, (const char *name, const char *proto))
 
 API(ws2_32, void *, getservbyport, (int port, const char *proto))
 {
-    struct servent se, *res = NULL;
-    char buf[1024];
-    if (getservbyport_r(port, proto, &se, buf, sizeof buf, &res) || !res) {
+    aw_servent se;
+    if (aw_getservbyport(port, proto, &se)) {
         set_wsa(WSANO_DATA);
         return NULL;
     }
     memset(&hs.se, 0, sizeof hs.se);
-    snprintf(hs.sname, sizeof hs.sname, "%s", se.s_name ? se.s_name : "");
-    snprintf(hs.sproto, sizeof hs.sproto, "%s", se.s_proto ? se.s_proto : "");
+    snprintf(hs.sname, sizeof hs.sname, "%s", se.name);
+    snprintf(hs.sproto, sizeof hs.sproto, "%s", se.proto);
     hs.saliases[0] = NULL;
     hs.se.s_name = hs.sname;
     hs.se.s_aliases = hs.saliases;
-    hs.se.s_port = se.s_port;
+    hs.se.s_port = (short)se.port;
     hs.se.s_proto = hs.sproto;
     return &hs.se;
 }
@@ -829,18 +827,17 @@ API(ws2_32, void *, getprotobyname, (const char *name))
 
 API(ws2_32, void *, getprotobynumber, (int num))
 {
-    struct protoent pe, *res = NULL;
-    char buf[512];
-    if (getprotobynumber_r(num, &pe, buf, sizeof buf, &res) || !res) {
+    aw_protoent pe;
+    if (aw_getprotobynumber(num, &pe)) {
         set_wsa(WSANO_DATA);
         return NULL;
     }
     memset(&hs.pe, 0, sizeof hs.pe);
-    snprintf(hs.pname, sizeof hs.pname, "%s", pe.p_name ? pe.p_name : "");
+    snprintf(hs.pname, sizeof hs.pname, "%s", pe.name);
     hs.paliases[0] = NULL;
     hs.pe.p_name = hs.pname;
     hs.pe.p_aliases = hs.paliases;
-    hs.pe.p_proto = pe.p_proto;
+    hs.pe.p_proto = (short)pe.number;
     return &hs.pe;
 }
 
@@ -1038,7 +1035,7 @@ static int do_getaddrinfo(const char *node, const char *service, const aw_addrin
         set_wsa(WSAEFAULT);
         return WSAEINVAL;
     }
-    int rc = getaddrinfo(node, service, hints ? &h : NULL, &r);
+    int rc = aw_getaddrinfo(node, service, hints ? &h : NULL, &r);
     if (rc) {
         *res = NULL;
         int e = eai_to_wsa(rc);
@@ -1046,7 +1043,7 @@ static int do_getaddrinfo(const char *node, const char *service, const aw_addrin
         return e;
     }
     *res = convert_addrinfo(r, wide);
-    freeaddrinfo(r);
+    aw_freeaddrinfo(r);
     if (!*res) {
         set_wsa(WSAENOBUFS);
         return WSAENOBUFS;
@@ -1084,6 +1081,18 @@ API(ws2_32, void, freeaddrinfo, (aw_addrinfo *ai)) { free_ai_list(ai); }
 API(ws2_32, void, FreeAddrInfoW, (aw_addrinfo * ai)) { free_ai_list(ai); }
 
 /* ---- getnameinfo -------------------------------------------------------- */
+/* Windows NI_* values differ from Linux's (NI_NUMERICHOST is 2 here, 1 there). */
+static int ni_flags_to_linux(int f)
+{
+    int r = 0;
+    if (f & 0x01) r |= NI_NOFQDN;
+    if (f & 0x02) r |= NI_NUMERICHOST;
+    if (f & 0x04) r |= NI_NAMEREQD;
+    if (f & 0x08) r |= NI_NUMERICSERV;
+    if (f & 0x10) r |= NI_DGRAM;
+    return r;
+}
+
 API(ws2_32, int, getnameinfo,
     (const void *sa, int salen, char *host, DWORD hostlen, char *serv, DWORD servlen, int flags))
 {
@@ -1092,8 +1101,8 @@ API(ws2_32, int, getnameinfo,
         set_wsa(WSAEFAULT);
         return WSAEINVAL;
     }
-    int r = getnameinfo((struct sockaddr *)&ss, (socklen_t)salen, host, (socklen_t)hostlen, serv,
-                        (socklen_t)servlen, flags);
+    int r = aw_getnameinfo((struct sockaddr *)&ss, (socklen_t)salen, host, (socklen_t)hostlen, serv,
+                           (socklen_t)servlen, ni_flags_to_linux(flags));
     if (r) {
         int e = eai_to_wsa(r);
         set_wsa(e);
@@ -1111,8 +1120,9 @@ API(ws2_32, int, GetNameInfoW,
         set_wsa(WSAEFAULT);
         return WSAEINVAL;
     }
-    int r = getnameinfo((struct sockaddr *)&ss, (socklen_t)salen, host ? hbuf : NULL,
-                        (socklen_t)sizeof hbuf, serv ? sbuf : NULL, (socklen_t)sizeof sbuf, flags);
+    int r = aw_getnameinfo((struct sockaddr *)&ss, (socklen_t)salen, host ? hbuf : NULL,
+                           (socklen_t)sizeof hbuf, serv ? sbuf : NULL, (socklen_t)sizeof sbuf,
+                           ni_flags_to_linux(flags));
     if (r) {
         int e = eai_to_wsa(r);
         set_wsa(e);
