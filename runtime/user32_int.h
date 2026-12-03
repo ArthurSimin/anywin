@@ -1474,6 +1474,7 @@ typedef struct aw_queue {
     int in_send;
     HCURSOR cursor;        /* the thread's current cursor (SetCursor), shown over its windows whose class */
     int cursor_set;        /* has no cursor of its own; NULL = no cursor drawn */
+    int sleep_state;       /* how the thread sleeps in idle_wait (user32_msg.c QS_*), under aw_wnd_lock */
 } aw_queue;
 
 /* ------------------------------------------------------------------ cross-file internals */

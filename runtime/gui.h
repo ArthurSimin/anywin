@@ -126,7 +126,8 @@ void plat_window_get_pos(uint32_t win, int *x, int *y); /* screen pos of window 
 void plat_put(uint32_t win, const aw_surface *s, const RECT *r); /* copy r (surface==window coords) */
 void plat_flush(void);
 /* Wait for the next event.  timeout_ms: -1 infinite, 0 poll.  Returns 1 with *ev filled, 0 on
- * timeout or when plat_wakeup() was called.  Must only be called from one thread at a time. */
+ * timeout or when plat_wakeup() was called.  Must only be called from one thread at a time
+ * (user32_msg.c: the poller role), the only reader of the wake-ups plat_wakeup() sends. */
 int  plat_poll(aw_plat_event *ev, int timeout_ms);
 void plat_wakeup(void);                              /* thread-safe */
 /* Extra descriptors (Winsock sockets) that the blocking wait in plat_poll must watch too.

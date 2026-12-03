@@ -69,6 +69,7 @@ run ucrt_io       --tool x86_64-w64-mingw32-gcc -- "$root/tests/ucrt_io.sh" "$bu
 run k32_more       --tool x86_64-w64-mingw32-gcc -- "$root/tests/k32_more.sh" "$build"
 run k32_files_time  --tool x86_64-w64-mingw32-gcc -- "$root/tests/k32_files_time.sh" "$build"
 run k32_threadpool --tool x86_64-w64-mingw32-gcc -- "$root/tests/k32_threadpool.sh" "$build"
+run k32_thread_priority --tool x86_64-w64-mingw32-gcc -- "$root/tests/k32_thread_priority.sh" "$build"
 run msvcp_basic     --tool clang -- "$root/tests/msvcp_basic.sh" "$build"
 run msvcp_more      --tool clang -- "$root/tests/msvcp_more.sh" "$build"
 run msvcp_rtti      --tool clang -- "$root/tests/msvcp_rtti.sh" "$build"

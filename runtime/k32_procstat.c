@@ -1,14 +1,11 @@
-/* kernel32: process statistics and scheduling. The numbers come from /proc: statm for the memory
- * sizes, status for the peak working set and committed data, io for the I/O counters and stat for
- * the page-fault count. SetPriorityClass maps the Windows classes onto nice values (what
- * GetPriorityClass in k32_proc.c reads back); lifting a process above normal needs the same
- * privilege as lowering its nice value. */
+/* kernel32: process statistics. The numbers come from /proc: statm for the memory sizes, status
+ * for the peak working set and committed data, io for the I/O counters and stat for the page-fault
+ * count. (Priority classes are in k32_proc.c and sync.c.) */
 #include "aw.h"
 #include "k32.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
-#include <sys/resource.h>
 #include <unistd.h>
 
 #define ERR_INVALID_HANDLE 6
@@ -154,27 +151,5 @@ API(kernel32, BOOL, K32GetProcessMemoryInfo, (HANDLE h, void *counters, DWORD cb
     *(uint64_t *)(p + 64) = data_kb * 1024;                                                 /* PeakPagefileUsage */
     if (cb >= 80)
         *(uint64_t *)(p + 72) = data_kb * 1024;                                             /* PrivateUsage */
-    return TRUE;
-}
-
-API(kernel32, BOOL, SetPriorityClass, (HANDLE h, DWORD cls))
-{
-    int pid = aw_process_pid(h);
-    if (!pid)
-        return fail(ERR_INVALID_HANDLE), FALSE;
-    int nice;
-    switch (cls) {
-    case 0x00000100: nice = -20; break; /* REALTIME_PRIORITY_CLASS */
-    case 0x00000080: nice = -10; break; /* HIGH_PRIORITY_CLASS */
-    case 0x00008000: nice = -5; break;  /* ABOVE_NORMAL_PRIORITY_CLASS */
-    case 0x00000020: nice = 0; break;   /* NORMAL_PRIORITY_CLASS */
-    case 0x00004000: nice = 5; break;   /* BELOW_NORMAL_PRIORITY_CLASS */
-    case 0x00000040: nice = 10; break;  /* IDLE_PRIORITY_CLASS */
-    default:
-        return fail(ERR_INVALID_PARAMETER), FALSE;
-    }
-    if (setpriority(PRIO_PROCESS, (id_t)pid, nice) != 0)
-        return fail(errno == EPERM || errno == EACCES ? ERR_ACCESS_DENIED : aw_errno_to_win(errno)), FALSE;
-    aw_set_last_error(0);
     return TRUE;
 }
