@@ -1638,8 +1638,11 @@ int main(int argc, char **argv)
             fclose(rf);
         if (any) {
             char *oc[] = {"objcopy", "--redefine-syms", renames, (char *)rt, rtsan, NULL};
-            if (run(oc))
+            if (run(oc)) {
+                unlink(rtsan);
+                unlink(renames);
                 die("objcopy of the runtime object failed");
+            }
         }
     }
     char **bins = calloc(nmods, sizeof *bins);
@@ -1717,6 +1720,8 @@ int main(int argc, char **argv)
             unlink(bins[i]);
         unlink(asmf);
         unlink(obj);
+        unlink(rtsan);
+        unlink(renames);
         rmdir(wd);
     } else
         fprintf(stderr, "anywin: intermediate files kept in %s\n", wd);
