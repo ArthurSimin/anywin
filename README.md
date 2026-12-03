@@ -112,9 +112,14 @@ Rules: only general Win32 mechanisms, never application-specific behavior
 
 Steam is opt-in at relink time: `build/anywin --steam game.exe`. The runtime forwards every
 `ISteam*` interface method to the running native Steam client (`steamclient.so`); it does not
-synthesize ownership, identity, language or country. Without `--steam` an import of
-`steam_api64` does not make the program dynamic, and a program already dynamic for OpenGL still
-refuses Steam, so `SteamAPI_Init` fails cleanly with a message naming `--steam`.
+synthesize ownership, identity, language or country. Without `--steam` a reference to
+`steam_api64`/`steam_api` does not make the program dynamic, and a program already dynamic for
+OpenGL still refuses Steam, so `SteamAPI_Init` fails cleanly with a message naming `--steam`.
+
+HTTPS is static too: the Schannel implementation runs on the OpenSSL DLLs the program itself
+ships, embedded in the ELF at relink time (`--bundle libssl-3-x64.dll --bundle libcrypto-3-x64.dll`),
+so no host OpenSSL is involved and the result is still one static ELF. Without those DLLs the
+package reports `SEC_E_SECPKG_NOT_FOUND` and HTTPS fails cleanly.
 `tests/steam_api.sh` checks the forwarding against a fake client that is logged off and owns
 nothing (a hard-coded `true` cannot pass) and, when a client is running, against the real one.
 

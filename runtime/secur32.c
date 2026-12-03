@@ -42,6 +42,7 @@ typedef SecHandle CredHandle, CtxtHandle;
 #define SEC_I_CONTINUE_NEEDED ((LONG)0x00090312)
 #define SEC_I_CONTEXT_EXPIRED ((LONG)0x00090317)
 #define SEC_E_INVALID_HANDLE ((LONG)0x80090301)
+#define SEC_E_INVALID_PARAMETER 0x8009035d
 #define SEC_E_UNSUPPORTED_FUNCTION ((LONG)0x80090302)
 #define SEC_E_INTERNAL_ERROR ((LONG)0x80090304)
 #define SEC_E_SECPKG_NOT_FOUND ((LONG)0x80090305)
@@ -65,7 +66,6 @@ typedef SecHandle CredHandle, CtxtHandle;
 #define SECPKG_ATTR_STREAM_SIZES 4
 #define SECPKG_ATTR_APPLICATION_PROTOCOL 35
 #define SECPKG_ATTR_REMOTE_CERT_CONTEXT 0x53
-#define SECPKG_CRED_OUTBOUND 2
 #define SCHANNEL_SHUTDOWN 1
 
 /* SCH_CREDENTIALS.dwFlags / SCHANNEL_CRED.dwFlags on x64. */
@@ -75,12 +75,21 @@ typedef SecHandle CredHandle, CtxtHandle;
 #define SCH_CREDENTIALS_FLAGS_OFF 52
 /* SCH_CREDENTIALS (version 5) puts its protocol restrictions in a TLS_PARAMETERS array: x64 offsets
  * dwFlags 52, cTlsParameters 56, pTlsParameters 64, consistent with the SDK/wine schannel.h layout
- * the flags offset above comes from. TLS_PARAMETERS: grbitDisabledProtocols 16, size 40. */
+ * the flags offset above comes from. TLS_PARAMETERS: cAlpnIds 0, rgstrAlpnIds 8,
+ * grbitDisabledProtocols 16, cDisabledCrypto 20, size 40. */
 #define SCH_CREDENTIALS_TLSPARAMS_OFF 56
 #define SCH_CREDENTIALS_PTLSPARAMS_OFF 64
+#define TLS_PARAMETERS_ALPN_COUNT_OFF 0
+#define TLS_PARAMETERS_ALPN_PTR_OFF 8
 #define TLS_PARAMETERS_DISABLED_OFF 16
+#define TLS_PARAMETERS_CDISABLEDCRYPTO_OFF 20
 #define TLS_PARAMETERS_SIZE 40
 #define SCH_CRED_MAX_TLS_PARAMETERS 16
+/* Longest stored ALPN protocol ID, including the terminating NUL. */
+#define SCH_CRED_ALPN_NAME 64
+#define SECPKG_NAME_BYTES 16 /* "Schannel" rounded up, room for the name and the comment */
+#define SECPKG_MAX_TOKEN (TLS_MAX_PLAIN + 2048)
+static const char g_pkg_name[] = "Schannel";
 #define SCH_CRED_NO_SERVERNAME_CHECK 0x00000004
 #define SCH_CRED_MANUAL_CRED_VALIDATION 0x00000008
 #define SCHANNEL_CRED_PROTOCOLS_OFF 56
@@ -89,11 +98,6 @@ typedef SecHandle CredHandle, CtxtHandle;
 /* ISC_REQ_ALLOCATE_MEMORY: the provider allocates the output token; without it the caller supplies
  * a buffer and owns it. */
 #define ISC_REQ_ALLOCATE_MEMORY 0x00000100
-/* Largest expansion of plaintext into a record beyond the 5-byte header, for the AEAD suites the
- * cipher list allows: TLS 1.3 adds a content type and a tag (17), TLS 1.2 GCM adds a nonce and a
- * tag (24). */
-#define TLS_RECORD_TRAILER_13 17
-#define TLS_RECORD_TRAILER_12 24
 
 /* ---- OpenSSL ---------------------------------------------------------- */
 typedef struct ssl_ctx_st SSL_CTX;
@@ -106,7 +110,6 @@ typedef struct bio_st BIO;
 #define SSL_ERROR_WANT_WRITE 3
 #define SSL_ERROR_SYSCALL 5
 #define SSL_ERROR_ZERO_RETURN 6
-#define SSL_ERROR_SSL 1
 #define TLS1_2_VERSION 0x0303
 #define TLS1_3_VERSION 0x0304
 #define BIO_CTRL_PENDING 10
@@ -140,6 +143,8 @@ static struct {
     int (OSSL *SSL_shutdown)(void *);
     long (OSSL *SSL_ctrl)(void *, int, long, void *);
     int (OSSL *SSL_set1_host)(void *, const char *);
+    void *(OSSL *SSL_get0_param)(void *);
+    int (OSSL *X509_VERIFY_PARAM_set1_ip_asc)(void *, const char *);
     long (OSSL *SSL_get_verify_result)(void *);
     int (OSSL *SSL_set_alpn_protos)(void *, const unsigned char *, unsigned int);
     void (OSSL *SSL_get0_alpn_selected)(void *, const unsigned char **, unsigned int *);
@@ -153,7 +158,7 @@ static struct {
     int (OSSL *BIO_free)(BIO *);
     int (OSSL *OPENSSL_init_ssl)(uint64_t, const void *);
     unsigned long (OSSL *ERR_get_error)(void);
-    char *(OSSL *ERR_error_string_n)(unsigned long, char *, size_t);
+    void (OSSL *ERR_error_string_n)(unsigned long, char *, size_t);
 } g_ossl;
 
 static int g_ossl_ok;
@@ -209,6 +214,8 @@ static void ossl_once(void)
     REQ(ssl_lib, SSL_shutdown);
     REQ(ssl_lib, SSL_ctrl);
     OPT(ssl_lib, SSL_set1_host);
+    OPT(ssl_lib, SSL_get0_param);
+    OPT(crypto_lib, X509_VERIFY_PARAM_set1_ip_asc);
     REQ(ssl_lib, SSL_get_verify_result);
     OPT(ssl_lib, SSL_set_alpn_protos);
     OPT(ssl_lib, SSL_get0_alpn_selected);
@@ -238,12 +245,8 @@ static int load_ossl(void)
     return g_ossl_ok;
 }
 
-/* A memory BIO reports EOF once its buffer is exhausted, and OpenSSL 3 treats EOF in the middle of
- * a handshake as a fatal error ("unexpected eof while reading"). Here an exhausted buffer always
- * means "the caller has not handed us the rest yet", never end of stream: a TLS 1.2 handshake needs
- * a round trip after the client's flight, and a record may arrive split across reads. Making the BIO
- * retry turns exhaustion into SSL_ERROR_WANT_READ, which the callers already report as "need more
- * data". */
+/* An exhausted memory BIO only means the caller has not supplied the rest yet; return -1 so
+ * OpenSSL reports WANT_READ instead of treating it as a fatal mid-handshake EOF. */
 static void bio_soft_eof(BIO *b)
 {
     if (b)
@@ -262,9 +265,23 @@ static void bio_soft_eof(BIO *b)
 #define TLS_CONTROL_MAX 64
 #define TLS_STAGE_MAX (5 + TLS_MAX_PLAIN + TLS_MAX_TRAILER + TLS_CONTROL_MAX)
 
+/* TLS_PARAMETERS.rgstrAlpnIds points at an array of Windows UNICODE_STRINGs. */
+typedef struct {
+    USHORT Length, MaximumLength;
+    WCHAR *Buffer;
+} aw_unicode_string;
+
+typedef struct {
+    char name[SCH_CRED_ALPN_NAME]; /* ASCII ALPN protocol ID this rule is scoped to */
+    DWORD disabled;                /* versions the rule disables for that ALPN */
+} schannel_alpn_rule;
+
 typedef struct {
     SSL_CTX *ctx;
     int verify_peer, verify_host;
+    DWORD global_disabled;  /* versions disabled for every connection (cAlpnIds == 0) */
+    unsigned alpn_count;    /* number of ALPN-scoped rules */
+    schannel_alpn_rule alpn[SCH_CRED_MAX_TLS_PARAMETERS];
 } schannel_cred;
 
 typedef struct {
@@ -353,15 +370,39 @@ static DWORD cred_flags(void *auth_data)
     return flags;
 }
 
-/* The union of grbitDisabledProtocols across a version-5 credential's TLS_PARAMETERS entries, or 0
- * when there is no such list. Returns -1 for a list this provider cannot read safely, which the
- * caller refuses rather than silently ignoring a restriction. The entries are alternatives (by
- * ALPN), so the union is the conservative reading: a version any entry disables is not offered. */
-static int v5_disabled_protocols(void *auth_data, DWORD *disabled)
+/* Convert one UTF-16 ALPN ID to a NUL-terminated ASCII name. Returns -1 for an empty, odd-length,
+ * oversized or unreadable ID, which the caller refuses rather than matching wrongly. */
+static int alpn_name(const aw_unicode_string *u, char *out)
+{
+    if (!u->Buffer || u->Length == 0 || (u->Length & 1))
+        return -1;
+    int n = aw_w2u_buf(u->Buffer, u->Length / (int)sizeof(WCHAR), out, SCH_CRED_ALPN_NAME);
+    if (n <= 0 || n >= SCH_CRED_ALPN_NAME)
+        return -1;
+    return 0;
+}
+
+/* 1 when every rule scoped to this ALPN forbids the version; 0 when it has no rule, or one allows. */
+static int alpn_forbids(const schannel_cred *cr, const char *name, DWORD bit)
+{
+    int seen = 0;
+    for (unsigned i = 0; i < cr->alpn_count; i++) {
+        if (strcmp(cr->alpn[i].name, name) != 0)
+            continue;
+        if (!(cr->alpn[i].disabled & bit))
+            return 0;
+        seen = 1;
+    }
+    return seen;
+}
+
+/* Split a version-5 credential's TLS_PARAMETERS into the global version mask and per-ALPN rules.
+ * Returns -1 for a list this provider cannot honour or read safely, which the caller refuses. The
+ * per-ALPN rules are stored, not applied: OpenSSL has one version range per connection. */
+static int v5_tls_restrictions(void *auth_data, schannel_cred *cr)
 {
     DWORD ver = 0, count = 0;
     void *list = NULL;
-    *disabled = 0;
     if (!auth_data)
         return 0;
     memcpy(&ver, auth_data, sizeof ver);
@@ -373,15 +414,62 @@ static int v5_disabled_protocols(void *auth_data, DWORD *disabled)
         return 0;
     if (!list || count > SCH_CRED_MAX_TLS_PARAMETERS)
         return -1;
-    DWORD d = 0;
     for (DWORD i = 0; i < count; i++) {
-        DWORD one = 0;
-        memcpy(&one, (char *)list + (size_t)i * TLS_PARAMETERS_SIZE + TLS_PARAMETERS_DISABLED_OFF,
-               sizeof one);
-        d |= one;
+        void *e = (char *)list + (size_t)i * TLS_PARAMETERS_SIZE;
+        DWORD nalpn = 0, disabled = 0, ncrypto = 0;
+        void *alpn_ids = NULL;
+        memcpy(&nalpn, (char *)e + TLS_PARAMETERS_ALPN_COUNT_OFF, sizeof nalpn);
+        memcpy(&alpn_ids, (char *)e + TLS_PARAMETERS_ALPN_PTR_OFF, sizeof alpn_ids);
+        memcpy(&disabled, (char *)e + TLS_PARAMETERS_DISABLED_OFF, sizeof disabled);
+        memcpy(&ncrypto, (char *)e + TLS_PARAMETERS_CDISABLEDCRYPTO_OFF, sizeof ncrypto);
+        /* cDisabledCrypto names CNG algorithms this provider cannot map to OpenSSL ciphers, so any
+         * such restriction is refused, never ignored. */
+        if (ncrypto)
+            return -1;
+        if (!nalpn) {
+            cr->global_disabled |= disabled;
+            continue;
+        }
+        if (!alpn_ids)
+            return -1;
+        for (DWORD k = 0; k < nalpn; k++) {
+            aw_unicode_string id;
+            if (cr->alpn_count >= SCH_CRED_MAX_TLS_PARAMETERS)
+                return -1;
+            memcpy(&id, (char *)alpn_ids + (size_t)k * sizeof id, sizeof id);
+            schannel_alpn_rule *r = &cr->alpn[cr->alpn_count];
+            if (alpn_name(&id, r->name) < 0)
+                return -1;
+            r->disabled = disabled;
+            cr->alpn_count++;
+        }
     }
-    *disabled = d;
     return 0;
+}
+
+/* A version survives when the global entry allows it and, if an ALPN was offered, at least one
+ * offered ALPN allows it. With no ALPN offered only the global entry applies. */
+static int conn_version_ok(const schannel_cred *cr, const unsigned char *alpn, unsigned int alpn_len,
+                           DWORD bit)
+{
+    if (cr->global_disabled & bit)
+        return 0;
+    int offered = 0;
+    for (unsigned int off = 0; alpn && off < alpn_len;) {
+        unsigned int n = alpn[off++];
+        if (n == 0 || n > alpn_len - off)
+            break;
+        offered = 1;
+        if (n >= SCH_CRED_ALPN_NAME)
+            return 1; /* no stored rule can name a protocol this long */
+        char name[SCH_CRED_ALPN_NAME];
+        memcpy(name, alpn + off, n);
+        name[n] = 0;
+        if (!alpn_forbids(cr, name, bit))
+            return 1;
+        off += n;
+    }
+    return !offered;
 }
 
 static void load_ca(SSL_CTX *ctx)
@@ -397,13 +485,14 @@ static void load_ca(SSL_CTX *ctx)
         g_ossl.SSL_CTX_set_default_verify_paths(ctx);
 }
 
-/* True only for a dotted-quad IPv4 literal. A DNS name must reach SSL_set1_host, or a hostname made
- * of hex digits and dots would silently skip certificate name checking. */
+/* True only for a dotted-quad IPv4 literal (and any IPv6 literal). An IP literal is not a valid SNI
+ * host_name, so SNI is skipped for it; identity is still checked, because SSL_set1_host matches SAN
+ * iPAddress entries as well as DNS names. */
 static int looks_like_ip(const char *h)
 {
     int parts = 0, digits = 0, value = 0;
     if (strchr(h, ':'))
-        return 1; /* IPv6 literal: SSL_set1_host only expresses DNS names */
+        return 1; /* IPv6 literal: any name containing ':' is not an SNI DNS name */
     for (const char *p = h; *p; p++) {
         if (*p >= '0' && *p <= '9') {
             value = value * 10 + (*p - '0');
@@ -421,11 +510,9 @@ static int looks_like_ip(const char *h)
     return parts == 3 && digits > 0;
 }
 
-/* Number of leading bytes in [p, p+n) that form complete TLS records: the offset of the first
- * incomplete record, n when the whole buffer is complete, and -1 when the bytes are not TLS
- * records. A memory BIO reports EOF at the end of the buffer, and OpenSSL treats EOF in the middle
- * of a record as a fatal error, so only the complete prefix may reach it; a partial trailing record
- * is left for the caller. */
+/* Length of the complete-record prefix of [p, p+n): the offset of the first partial record, n
+ * when all are complete, -1 when not TLS. Only that prefix may reach OpenSSL, which treats EOF
+ * mid-record as fatal. */
 static int records_prefix(const unsigned char *p, int n)
 {
     int off = 0;
@@ -446,14 +533,15 @@ static int records_prefix(const unsigned char *p, int n)
 }
 
 static schannel_ctx *new_context(schannel_cred *cr, const char *host, int verify_host,
-                                 const unsigned char *alpn, unsigned int alpn_len)
+                                 const unsigned char *alpn, unsigned int alpn_len, int *unsupported)
 {
     TRACE("schannel: new_context host=%s verify_host=%d alpn=%u", host ? host : "(null)", verify_host,
           alpn_len);
+    if (unsupported)
+        *unsupported = 0;
     schannel_ctx *c = calloc(1, sizeof *c);
     if (!c)
         return NULL;
-    c->cred = cr;
     if (pthread_mutex_init(&c->lock, NULL) != 0) {
         free(c);
         return NULL;
@@ -482,15 +570,44 @@ static schannel_ctx *new_context(schannel_cred *cr, const char *host, int verify
     }
     g_ossl.SSL_set0_rbio(c->ssl, c->rbio);
     g_ossl.SSL_set_connect_state(c->ssl);
+    /* A v5 credential's per-ALPN rules resolve to one range for this connection: a version
+     * survives when the global entry allows it and an offered ALPN allows it. OpenSSL has one range
+     * per connection, so the selected ALPN is re-checked after the handshake. */
+    if (cr->global_disabled || cr->alpn_count) {
+        int ok12 = conn_version_ok(cr, alpn, alpn_len, SP_PROT_TLS1_2_CLIENT);
+        int ok13 = conn_version_ok(cr, alpn, alpn_len, SP_PROT_TLS1_3_CLIENT);
+        if (!ok12 && !ok13) {
+            if (unsupported)
+                *unsupported = 1;
+            g_ossl.SSL_free(c->ssl);
+            pthread_mutex_destroy(&c->lock);
+            free(c);
+            return NULL;
+        }
+        g_ossl.SSL_ctrl(c->ssl, SSL_CTRL_SET_MIN_PROTO_VERSION,
+                        ok12 ? TLS1_2_VERSION : TLS1_3_VERSION, NULL);
+        g_ossl.SSL_ctrl(c->ssl, SSL_CTRL_SET_MAX_PROTO_VERSION,
+                        ok13 ? TLS1_3_VERSION : TLS1_2_VERSION, NULL);
+    }
     if (host && *host) {
+        /* SNI carries a DNS name only, so an IP literal is not sent. */
         if (!looks_like_ip(host))
             g_ossl.SSL_ctrl(c->ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, (void *)host);
-        /* Chain validation alone accepts a trusted certificate for any name, so a requested name
-         * check that cannot be installed is a failure, not a fallback. An IP literal has no DNS
-         * name to check (OpenSSL's SSL_set1_host only expresses DNS names). */
-        if (cr->verify_peer && verify_host && !looks_like_ip(host)) {
-            if (!g_ossl.SSL_set1_host || g_ossl.SSL_set1_host(c->ssl, host) != 1) {
-                TRACE("schannel: cannot check the peer name for %s", host);
+        /* Chain validation alone accepts a trusted certificate for any name, so a requested
+         * identity check that cannot be installed is a failure, not a fallback. A DNS name is checked
+         * by SSL_set1_host; an IP literal against the certificate's iPAddress SAN, which
+         * SSL_set1_host does not match (X509_VERIFY_PARAM_set1_ip_asc does). */
+        if (cr->verify_peer && verify_host) {
+            int ok;
+            if (looks_like_ip(host)) {
+                void *param = g_ossl.SSL_get0_param ? g_ossl.SSL_get0_param(c->ssl) : NULL;
+                ok = param && g_ossl.X509_VERIFY_PARAM_set1_ip_asc &&
+                     g_ossl.X509_VERIFY_PARAM_set1_ip_asc(param, host) == 1;
+            } else {
+                ok = g_ossl.SSL_set1_host && g_ossl.SSL_set1_host(c->ssl, host) == 1;
+            }
+            if (!ok) {
+                TRACE("schannel: cannot check the peer identity for %s", host);
                 g_ossl.SSL_free(c->ssl);
                 pthread_mutex_destroy(&c->lock);
                 free(c);
@@ -581,15 +698,10 @@ API(secur32, LONG, AcquireCredentialsHandleA,
     if (!cr)
         return SEC_E_INTERNAL_ERROR;
     DWORD flags = cred_flags(auth_data);
-    /* The caller's verification flags are honoured, as Schannel does: SCH_CRED_MANUAL_CRED_VALIDATION
-     * says the caller validates the peer, so Schannel performs no chain validation, and
-     * SCH_CRED_NO_SERVERNAME_CHECK says it does not compare the target name either. curl asks for
-     * exactly this pair when CURLOPT_SSL_VERIFYPEER and CURLOPT_SSL_VERIFYHOST are off, so refusing
-     * the credential would make every such HTTPS request fail before the handshake. Both are applied
-     * here by leaving OpenSSL's peer verification (and, with it, the name check) off.
-     * SECPKG_ATTR_REMOTE_CERT_CONTEXT is not implemented, so a caller that asks for manual validation
-     * and then tries to validate the peer itself gets SEC_E_UNSUPPORTED_FUNCTION from that query and
-     * fails the connection: a certificate the caller wanted checked is never silently accepted. */
+    /* Honour the caller's flags: MANUAL_CRED_VALIDATION and NO_SERVERNAME_CHECK each turn the
+     * matching OpenSSL check off. curl sends this pair when CURLOPT_SSL_VERIFYPEER/HOST are off.
+     * A caller that asked for manual validation gets SEC_E_UNSUPPORTED_FUNCTION from
+     * SECPKG_ATTR_REMOTE_CERT_CONTEXT, so an unchecked certificate is never silently accepted. */
     cr->verify_host = (flags & SCH_CRED_NO_SERVERNAME_CHECK) == 0;
     cr->verify_peer = (flags & SCH_CRED_MANUAL_CRED_VALIDATION) == 0;
     /* SCHANNEL_CRED.grbitEnabledProtocols restricts the versions the credential may use. Only the
@@ -608,23 +720,11 @@ API(secur32, LONG, AcquireCredentialsHandleA,
             min_ver = TLS1_3_VERSION;
     }
     /* A version-5 credential restricts versions through TLS_PARAMETERS, not grbitEnabledProtocols.
-     * Honour the restriction instead of leaving the default range installed. */
-    DWORD v5_disabled = 0;
-    if (v5_disabled_protocols(auth_data, &v5_disabled) < 0) {
+     * Keep the global mask and the per-ALPN rules on the credential; they are applied per connection,
+     * where the client's ALPN offer is known. */
+    if (v5_tls_restrictions(auth_data, cr) < 0) {
         free(cr);
         return SEC_E_UNSUPPORTED_FUNCTION;
-    }
-    if (v5_disabled) {
-        int no12 = (v5_disabled & SP_PROT_TLS1_2_CLIENT) != 0;
-        int no13 = (v5_disabled & SP_PROT_TLS1_3_CLIENT) != 0;
-        if (no12 && no13) {
-            free(cr);
-            return SEC_E_UNSUPPORTED_FUNCTION;
-        }
-        if (no12)
-            min_ver = TLS1_3_VERSION;
-        if (no13)
-            max_ver = TLS1_2_VERSION;
     }
     cr->ctx = g_ossl.SSL_CTX_new(g_ossl.TLS_client_method());
     if (!cr->ctx) {
@@ -701,9 +801,10 @@ API(secur32, LONG, InitializeSecurityContextA,
                 alpn_len = list_len;
             }
         }
-        c = new_context(cr, target, cr->verify_host, alpn, alpn_len);
+        int unsupported = 0;
+        c = new_context(cr, target, cr->verify_host, alpn, alpn_len, &unsupported);
         if (!c)
-            return SEC_E_INTERNAL_ERROR;
+            return unsupported ? SEC_E_UNSUPPORTED_FUNCTION : SEC_E_INTERNAL_ERROR;
         set_handle(ctx_out, c, CTX_MAGIC);
     }
 
@@ -753,6 +854,25 @@ API(secur32, LONG, InitializeSecurityContextA,
     if (r == 1) {
         c->handshake_done = 1;
         rc = SEC_E_OK;
+        /* OpenSSL has one version range per connection, so a per-ALPN restriction is only knowable
+         * once the server has selected an ALPN: reject a negotiated version that the selected
+         * ALPN's rules (or the global entry) forbid. With no ALPN only the global entries applied. */
+        if (g_ossl.SSL_get0_alpn_selected && g_ossl.SSL_version) {
+            const unsigned char *sel = NULL;
+            unsigned int sel_len = 0;
+            g_ossl.SSL_get0_alpn_selected(c->ssl, &sel, &sel_len);
+            int ver = g_ossl.SSL_version(c->ssl);
+            DWORD bit = ver == TLS1_3_VERSION  ? SP_PROT_TLS1_3_CLIENT
+                        : ver == TLS1_2_VERSION ? SP_PROT_TLS1_2_CLIENT
+                                                : 0;
+            if (sel && sel_len && sel_len < SCH_CRED_ALPN_NAME && bit) {
+                char name[SCH_CRED_ALPN_NAME];
+                memcpy(name, sel, sel_len);
+                name[sel_len] = 0;
+                if ((cr->global_disabled & bit) || alpn_forbids(cr, name, bit))
+                    rc = SEC_E_ILLEGAL_MESSAGE;
+            }
+        }
     } else {
         int e = g_ossl.SSL_get_error(c->ssl, r);
         char ebuf[256] = {0};
@@ -817,6 +937,7 @@ API(secur32, LONG, DeleteSecurityContext, (void *ctx))
         return SEC_E_INVALID_HANDLE;
     ULONG_PTR *h = ctx;
     h[0] = h[1] = 0;
+    /* Acquire to wait for any in-flight operation before freeing the SSL object. */
     pthread_mutex_lock(&c->lock);
     pthread_mutex_unlock(&c->lock);
     free_context(c);
@@ -891,8 +1012,7 @@ API(secur32, LONG, QueryContextAttributesA, (void *ctx, DWORD attr, void *out))
         TRACE("schannel: QueryContextAttributes done");
         return SEC_E_OK;
     }
-    if (attr == SECPKG_ATTR_REMOTE_CERT_CONTEXT)
-        return SEC_E_UNSUPPORTED_FUNCTION;
+    /* SECPKG_ATTR_REMOTE_CERT_CONTEXT and every other unimplemented attribute. */
     return SEC_E_UNSUPPORTED_FUNCTION;
 }
 
@@ -955,11 +1075,8 @@ API(secur32, LONG, EncryptMessage, (void *ctx, DWORD qop, void *message, DWORD s
         pthread_mutex_unlock(&c->lock);
         return rc;
     }
-    /* The capacity contract: EncryptMessage needs the full buffer set a caller gets from
-     * SECPKG_ATTR_STREAM_SIZES, so the trailer holds the application record's AEAD tag and the
-     * staged record has room for a TLS 1.3 control record (a KeyUpdate) OpenSSL may emit before the
-     * application record. Validate before SSL_write: a record written and then rejected would still
-     * have advanced the TLS 1.3 sequence number and the peer would never see it. */
+    /* Validate before SSL_write: a record written and then rejected would advance the TLS sequence
+     * number with the peer never seeing it. The caller must supply the STREAM_SIZES buffer set. */
     if (!h->pvBuffer || h->cbBuffer < 5 || !d->pvBuffer || !t->pvBuffer || t->cbBuffer < TLS_MAX_TRAILER) {
         pthread_mutex_unlock(&c->lock);
         return SEC_E_BUFFER_TOO_SMALL;
@@ -1031,8 +1148,10 @@ API(secur32, LONG, DecryptMessage, (void *ctx, void *message, DWORD seq, DWORD *
     SecBufferDesc *m = message;
     /* Schannel's contract: DATA in, then DATA out, an EMPTY and an EXTRA slot. Requiring four avoids
      * writing the EXTRA buffer past the caller's array. */
-    if (!c || !m || m->cBuffers < 4)
+    if (!c)
         return SEC_E_INVALID_HANDLE;
+    if (!m || m->cBuffers < 4)
+        return SEC_E_INVALID_PARAMETER;
     if (qop)
         *qop = 0;
     SecBuffer *in = &m->pBuffers[0];
@@ -1128,32 +1247,32 @@ static LONG make_pkg_info(void **out, int wide)
     if (!out)
         return SEC_E_INVALID_HANDLE;
     if (!wide) {
-        size_t n = sizeof(SecPkgInfoA) + 2 * 16;
+        size_t n = sizeof(SecPkgInfoA) + 2 * SECPKG_NAME_BYTES;
         SecPkgInfoA *p = calloc(1, n);
         if (!p)
             return SEC_E_INTERNAL_ERROR;
         p->fCapabilities = 1;
         p->wVersion = 1;
-        p->cbMaxToken = TLS_MAX_PLAIN + 2048;
+        p->cbMaxToken = SECPKG_MAX_TOKEN;
         p->Name = (char *)(p + 1);
-        strcpy(p->Name, "Schannel");
-        p->Comment = p->Name + 16;
-        strcpy(p->Comment, "Schannel");
+        strcpy(p->Name, g_pkg_name);
+        p->Comment = p->Name + SECPKG_NAME_BYTES;
+        strcpy(p->Comment, g_pkg_name);
         *out = p;
     } else {
-        size_t n = sizeof(SecPkgInfoW) + 2 * 16 * sizeof(WCHAR);
+        size_t n = sizeof(SecPkgInfoW) + 2 * SECPKG_NAME_BYTES * sizeof(WCHAR);
         SecPkgInfoW *p = calloc(1, n);
         if (!p)
             return SEC_E_INTERNAL_ERROR;
         p->fCapabilities = 1;
         p->wVersion = 1;
-        p->cbMaxToken = TLS_MAX_PLAIN + 2048;
+        p->cbMaxToken = SECPKG_MAX_TOKEN;
         p->Name = (WCHAR *)(p + 1);
-        for (int i = 0; i < 8; i++)
-            p->Name[i] = "Schannel"[i];
+        for (int i = 0; g_pkg_name[i]; i++)
+            p->Name[i] = (WCHAR)(unsigned char)g_pkg_name[i];
         p->Comment = p->Name + 16;
-        for (int i = 0; i < 8; i++)
-            p->Comment[i] = "Schannel"[i];
+        for (int i = 0; g_pkg_name[i]; i++)
+            p->Comment[i] = (WCHAR)(unsigned char)g_pkg_name[i];
         *out = p;
     }
     return SEC_E_OK;

@@ -23,10 +23,10 @@ work=$build/schannel
 rm -rf "$work"
 mkdir -p "$work"
 
-x86_64-w64-mingw32-gcc -O1 -Wall -shared -o "$work/libssl-3-x64.dll" "$root/tests/schannel_fake_openssl.c" \
-    || { echo "schannel: mingw failed (libssl stub)"; exit 1; }
-x86_64-w64-mingw32-gcc -O1 -Wall -shared -o "$work/libcrypto-3-x64.dll" "$root/tests/schannel_fake_openssl.c" \
-    || { echo "schannel: mingw failed (libcrypto stub)"; exit 1; }
+for lib in libssl-3-x64 libcrypto-3-x64; do
+    x86_64-w64-mingw32-gcc -O1 -Wall -shared -o "$work/$lib.dll" "$root/tests/schannel_fake_openssl.c" \
+        || { echo "schannel: mingw failed ($lib stub)"; exit 1; }
+done
 x86_64-w64-mingw32-gcc -O1 -Wall -o "$work/schannel_probe.exe" "$root/tests/schannel_probe.c" -lsecur32 \
     || { echo "schannel: mingw failed (probe)"; exit 1; }
 
@@ -34,6 +34,8 @@ x86_64-w64-mingw32-gcc -O1 -Wall -o "$work/schannel_probe.exe" "$root/tests/scha
     --bundle "$work/libssl-3-x64.dll" --bundle "$work/libcrypto-3-x64.dll" \
     >"$work/relink.log" 2>&1 || { echo "schannel: relink failed (log: $work/relink.log)"; exit 1; }
 
+file "$work/schannel_probe" | grep -q "statically linked" \
+    || { echo "schannel: the probe is not a static ELF"; exit 1; }
 timeout 60 "$work/schannel_probe" >"$work/run.log" 2>&1
 rc=$?
 cat "$work/run.log"

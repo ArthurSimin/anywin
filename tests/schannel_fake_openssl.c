@@ -32,8 +32,14 @@ typedef struct {
  * recorded ALPN offers carried "http/1.1". */
 EXPORT int fake_writes;
 /* The mode the runtime last passed to SSL_CTX_set_verify, so the probe can check that a credential
- * which asks for manual validation really leaves OpenSSL's peer verification off. */
+ * which asks for manual validation really leaves OpenSSL's peer verification off, and a counter that
+ * advances on every call so a later credential cannot pass on a stale mode. */
 EXPORT int fake_ctx_verify;
+EXPORT int fake_verify_calls;
+/* The last name SSL_set1_host was given (DNS) and the last address X509_VERIFY_PARAM_set1_ip_asc
+ * was given (IP literal), so the probe can check which identity check an IP target gets. */
+EXPORT char fake_last_host[64];
+EXPORT char fake_last_ip[64];
 static int fake_alpn_h11_offers;
 
 EXPORT int WINAPI fake_alpn_offered(void)
@@ -161,6 +167,7 @@ EXPORT int WINAPI SSL_CTX_set_verify(ctx_t *c, int mode, void *cb)
     (void)c;
     (void)cb;
     fake_ctx_verify = mode;
+    fake_verify_calls++;
     return 1;
 }
 
@@ -348,16 +355,37 @@ EXPORT int WINAPI SSL_shutdown(ssl_t *s)
 EXPORT long WINAPI SSL_ctrl(ssl_t *s, int cmd, long num, void *ptr)
 {
     (void)s;
-    (void)cmd;
-    (void)num;
     (void)ptr;
+    /* The runtime sets the per-connection version range on the SSL object, not the ctx. */
+    if (cmd == SSL_CTRL_SET_MIN_PROTO_VERSION)
+        fake_min_version = num;
+    else if (cmd == SSL_CTRL_SET_MAX_PROTO_VERSION)
+        fake_max_version = num;
+    return 1;
+}
+
+EXPORT void *WINAPI SSL_get0_param(ssl_t *s)
+{
+    return s; /* the runtime only passes it back to X509_VERIFY_PARAM_set1_ip_asc */
+}
+
+EXPORT int WINAPI X509_VERIFY_PARAM_set1_ip_asc(void *param, const char *ip)
+{
+    (void)param;
+    if (ip) {
+        strncpy(fake_last_ip, ip, sizeof fake_last_ip - 1);
+        fake_last_ip[sizeof fake_last_ip - 1] = 0;
+    }
     return 1;
 }
 
 EXPORT int WINAPI SSL_set1_host(ssl_t *s, const char *host)
 {
     (void)s;
-    (void)host;
+    if (host) {
+        strncpy(fake_last_host, host, sizeof fake_last_host - 1);
+        fake_last_host[sizeof fake_last_host - 1] = 0;
+    }
     return 1;
 }
 

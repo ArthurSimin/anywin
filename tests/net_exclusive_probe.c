@@ -103,6 +103,12 @@ int main(void)
     int rv = -1, rl = sizeof rv;
     check(getsockopt(a2, SOL_SOCKET, SO_REUSEADDR, (char *)&rv, &rl) == 0 && rv == 0,
           "the refused reuse option did not stick");
+    /* Windows cannot clear SO_EXCLUSIVEADDRUSE once set: a later FALSE is accepted and ignored. */
+    int zero3 = 0, ev = 0, el = sizeof ev;
+    check(setsockopt(a2, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&zero3, sizeof zero3) == 0,
+          "a FALSE after TRUE is accepted");
+    check(getsockopt(a2, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&ev, &el) == 0 && ev == 1,
+          "the FALSE did not clear exclusivity");
     closesocket(a2);
 
     /* Distinct descriptors must keep independent state: the old fixed-slot table aliased

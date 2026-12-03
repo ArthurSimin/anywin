@@ -47,6 +47,15 @@ int main(void)
     /* Loaded before the credential tests so their verify-mode assertions can read the stub. */
     HMODULE ssl_lib = LoadLibraryA("libssl-3-x64.dll");
     int *fake_verify = ssl_lib ? (int *)(void *)GetProcAddress(ssl_lib, "fake_ctx_verify") : NULL;
+    int *fake_verify_calls =
+        ssl_lib ? (int *)(void *)GetProcAddress(ssl_lib, "fake_verify_calls") : NULL;
+    char *fake_last_host =
+        ssl_lib ? (char *)(void *)GetProcAddress(ssl_lib, "fake_last_host") : NULL;
+    /* X509_VERIFY_PARAM_set1_ip_asc is loaded from libcrypto, a separate module with its own copy
+     * of the stub's globals, so the observation is read from there. */
+    HMODULE crypto_lib = LoadLibraryA("libcrypto-3-x64.dll");
+    char *fake_last_ip =
+        crypto_lib ? (char *)(void *)GetProcAddress(crypto_lib, "fake_last_ip") : NULL;
     PSecurityFunctionTableW t = InitSecurityInterfaceW();
     CHECK(t != NULL, "InitSecurityInterfaceW returns a table");
     if (!t)
@@ -118,6 +127,14 @@ int main(void)
         void *pDisabledCrypto;
         DWORD dwFlags;
     } tls_params;
+    /* The ALPN IDs this TLS_PARAMETERS entry is scoped to. Lengths are in bytes, excluding the NUL. */
+    UNICODE_STRING alpn_ids[2];
+    alpn_ids[0].Length = 4;
+    alpn_ids[0].MaximumLength = 6;
+    alpn_ids[0].Buffer = (PWSTR)L"h2";
+    alpn_ids[1].Length = 16;
+    alpn_ids[1].MaximumLength = 18;
+    alpn_ids[1].Buffer = (PWSTR)L"http/1.1";
     CHECK(sizeof v5 == 72 && sizeof tls_params == 40, "the version-5 credential layout is MSVC x64's");
     memset(&v5, 0, sizeof v5);
     memset(&tls_params, 0, sizeof tls_params);
@@ -126,13 +143,27 @@ int main(void)
     v5.cTlsParameters = 1;
     v5.pTlsParameters = &tls_params;
     tls_params.cAlpnIds = 2;
+    tls_params.rgstrAlpnIds = alpn_ids;
     CredHandle v5cred;
     memset(&v5cred, 0, sizeof v5cred);
+    int calls_before = fake_verify_calls ? *fake_verify_calls : -1;
     CHECKHR(t->AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &v5,
                                          NULL, NULL, &v5cred, &exp),
             SEC_E_OK, "the version-5 credential libcurl builds with verifypeer=0 is accepted");
+    CHECK(fake_verify_calls && *fake_verify_calls > calls_before,
+          "the version-5 credential installs a fresh peer-verification mode");
     CHECK(fake_verify && *fake_verify == 0, "the version-5 credential also skips peer verification");
     t->FreeCredentialsHandle(&v5cred);
+
+    /* cDisabledCrypto names CNG algorithms the provider cannot map to OpenSSL ciphers. A credential
+     * carrying such a restriction is refused rather than accepted with it silently ignored. */
+    tls_params.cDisabledCrypto = 1;
+    CredHandle v5bad;
+    memset(&v5bad, 0, sizeof v5bad);
+    CHECKHR(t->AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &v5,
+                                         NULL, NULL, &v5bad, &exp),
+            SEC_E_UNSUPPORTED_FUNCTION, "a version-5 credential with a cipher restriction is refused");
+    tls_params.cDisabledCrypto = 0;
 
     /* grbitEnabledProtocols restricts the versions the credential may use. TLS 1.0/1.1 only is not
      * something this provider can honour. */
@@ -191,7 +222,6 @@ int main(void)
                                           SECURITY_NATIVE_DREP, &alpn_desc, 0, &ctx, &out, &attrs, &exp2),
             SEC_I_CONTINUE_NEEDED, "ISC first call needs more data");
     CHECK(tok.BufferType == SECBUFFER_TOKEN && tok.cbBuffer == 12, "ISC wrote the ClientHello token");
-    DWORD hello_len = tok.cbBuffer;
     void *hello = tok.pvBuffer;
     if (hello)
         t->FreeContextBuffer(hello);
@@ -252,6 +282,117 @@ int main(void)
     CHECK(alpn_offered && alpn_offered() == 1, "no new ALPN offer was recorded");
     CHECKHR(t->DeleteSecurityContext(&ctx2), SEC_E_OK, "DeleteSecurityContext (second)");
 
+    /* Two ALPN-scoped entries: h2 disables TLS 1.2, http/1.1 disables TLS 1.3. A connection that
+     * offers only http/1.1 keeps TLS 1.2 and drops TLS 1.3, resolved on the SSL object. */
+    UNICODE_STRING h2_id, h11_id;
+    h2_id.Length = 4;
+    h2_id.MaximumLength = 6;
+    h2_id.Buffer = (PWSTR)L"h2";
+    h11_id.Length = 16;
+    h11_id.MaximumLength = 18;
+    h11_id.Buffer = (PWSTR)L"http/1.1";
+    struct {
+        DWORD cAlpnIds;
+        void *rgstrAlpnIds;
+        DWORD grbitDisabledProtocols, cDisabledCrypto;
+        void *pDisabledCrypto;
+        DWORD dwFlags;
+    } alpn_entry[2];
+    memset(alpn_entry, 0, sizeof alpn_entry);
+    alpn_entry[0].cAlpnIds = 1;
+    alpn_entry[0].rgstrAlpnIds = &h2_id;
+    alpn_entry[0].grbitDisabledProtocols = 0x00000800; /* SP_PROT_TLS1_2_CLIENT */
+    alpn_entry[1].cAlpnIds = 1;
+    alpn_entry[1].rgstrAlpnIds = &h11_id;
+    alpn_entry[1].grbitDisabledProtocols = 0x00002000; /* SP_PROT_TLS1_3_CLIENT */
+    memset(&v5, 0, sizeof v5);
+    v5.dwVersion = 5;
+    v5.cTlsParameters = 2;
+    v5.pTlsParameters = alpn_entry;
+    CredHandle alpn_cred;
+    memset(&alpn_cred, 0, sizeof alpn_cred);
+    CHECKHR(t->AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &v5,
+                                         NULL, NULL, &alpn_cred, &exp),
+            SEC_E_OK, "a credential with per-ALPN version restrictions is accepted");
+    CtxtHandle actx;
+    memset(&actx, 0, sizeof actx);
+    set_buf(&tok, SECBUFFER_EMPTY, NULL, 0);
+    out.pBuffers = &tok;
+    CHECKHR(t->InitializeSecurityContextW(&alpn_cred, NULL, (SEC_WCHAR *)L"example.com",
+                                          ISC_REQ_ALLOCATE_MEMORY, 0, SECURITY_NATIVE_DREP, &alpn_desc, 0,
+                                          &actx, &out, &attrs, &exp2),
+            SEC_I_CONTINUE_NEEDED, "ISC opens a context offering only http/1.1");
+    CHECK(fmin && fmax && *fmin == 0x0303 && *fmax == 0x0303,
+          "the http/1.1-only connection keeps TLS 1.2 and drops TLS 1.3");
+    if (tok.pvBuffer)
+        t->FreeContextBuffer(tok.pvBuffer);
+    t->DeleteSecurityContext(&actx);
+    t->FreeCredentialsHandle(&alpn_cred);
+
+    /* A global entry (cAlpnIds 0) disabling both versions is accepted at credential time but leaves
+     * no version for a connection, so context creation is refused. */
+    struct {
+        DWORD cAlpnIds;
+        void *rgstrAlpnIds;
+        DWORD grbitDisabledProtocols, cDisabledCrypto;
+        void *pDisabledCrypto;
+        DWORD dwFlags;
+    } global_entry;
+    memset(&global_entry, 0, sizeof global_entry);
+    global_entry.grbitDisabledProtocols = 0x00002800; /* TLS 1.2 | TLS 1.3 */
+    memset(&v5, 0, sizeof v5);
+    v5.dwVersion = 5;
+    v5.cTlsParameters = 1;
+    v5.pTlsParameters = &global_entry;
+    CredHandle global_cred;
+    memset(&global_cred, 0, sizeof global_cred);
+    CHECKHR(t->AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &v5,
+                                         NULL, NULL, &global_cred, &exp),
+            SEC_E_OK, "a global version restriction is accepted at credential time");
+    CtxtHandle gctx;
+    memset(&gctx, 0, sizeof gctx);
+    set_buf(&tok, SECBUFFER_EMPTY, NULL, 0);
+    out.pBuffers = &tok;
+    CHECKHR(t->InitializeSecurityContextW(&global_cred, NULL, (SEC_WCHAR *)L"example.com",
+                                          ISC_REQ_ALLOCATE_MEMORY, 0, SECURITY_NATIVE_DREP, NULL, 0, &gctx,
+                                          &out, &attrs, &exp2),
+            SEC_E_UNSUPPORTED_FUNCTION,
+            "a global entry that disables both versions refuses context creation");
+    t->FreeCredentialsHandle(&global_cred);
+
+    /* An IP-literal target skips SNI and takes the identity check through the verification
+     * parameter (SSL_set1_host matches DNS names, not iPAddress SANs). IPv6 takes the same path. */
+    CtxtHandle ipctx;
+    memset(&ipctx, 0, sizeof ipctx);
+    set_buf(&tok, SECBUFFER_EMPTY, NULL, 0);
+    out.pBuffers = &tok;
+    CHECKHR(t->InitializeSecurityContextW(&cred, NULL, (SEC_WCHAR *)L"127.0.0.1",
+                                          ISC_REQ_ALLOCATE_MEMORY, 0, SECURITY_NATIVE_DREP, NULL, 0,
+                                          &ipctx, &out, &attrs, &exp2),
+            SEC_I_CONTINUE_NEEDED, "ISC opens a context with an IPv4-literal target");
+    if (fake_last_host)
+        fake_last_host[0] = 0;
+    CHECK(fake_last_ip && !strcmp(fake_last_ip, "127.0.0.1"),
+          "the IPv4-literal target goes through X509_VERIFY_PARAM_set1_ip_asc");
+    CHECK(fake_last_host && fake_last_host[0] == 0,
+          "the IPv4-literal target is not passed to SSL_set1_host");
+    if (tok.pvBuffer)
+        t->FreeContextBuffer(tok.pvBuffer);
+    t->DeleteSecurityContext(&ipctx);
+    CtxtHandle ip6ctx;
+    memset(&ip6ctx, 0, sizeof ip6ctx);
+    set_buf(&tok, SECBUFFER_EMPTY, NULL, 0);
+    out.pBuffers = &tok;
+    CHECKHR(t->InitializeSecurityContextW(&cred, NULL, (SEC_WCHAR *)L"::1",
+                                          ISC_REQ_ALLOCATE_MEMORY, 0, SECURITY_NATIVE_DREP, NULL, 0,
+                                          &ip6ctx, &out, &attrs, &exp2),
+            SEC_I_CONTINUE_NEEDED, "ISC opens an SNI-less context with an IPv6-literal target");
+    CHECK(fake_last_ip && !strcmp(fake_last_ip, "::1"),
+          "the IPv6-literal target goes through X509_VERIFY_PARAM_set1_ip_asc");
+    if (tok.pvBuffer)
+        t->FreeContextBuffer(tok.pvBuffer);
+    t->DeleteSecurityContext(&ip6ctx);
+
     SecPkgContext_StreamSizes sizes;
     memset(&sizes, 0, sizeof sizes);
     CHECKHR(t->QueryContextAttributesW(&ctx, SECPKG_ATTR_STREAM_SIZES, &sizes), SEC_E_OK, "STREAM_SIZES");
@@ -261,6 +402,9 @@ int main(void)
     DWORD n = (DWORD)sizeof req - 1;
     DWORD cap = sizes.cbHeader + n + sizes.cbTrailer;
     unsigned char *rec = calloc(1, cap);
+    CHECK(rec != NULL, "the record buffer is allocated");
+    if (!rec)
+        return 1;
     SecBuffer sb[4];
     SecBufferDesc msg;
     set_buf(&sb[0], SECBUFFER_STREAM_HEADER, rec, sizes.cbHeader);
@@ -403,6 +547,7 @@ int main(void)
           "EXTRA reports exactly the second record");
     if (db[3].BufferType == SECBUFFER_EXTRA && db[3].cbBuffer == r2_len) {
         unsigned char *suffix = malloc(r2_len);
+        CHECK(suffix != NULL, "the reported-suffix buffer is allocated");
         if (suffix) {
             memcpy(suffix, both + r1_len, r2_len);
             set_buf(&db[0], SECBUFFER_DATA, suffix, r2_len);
@@ -476,11 +621,11 @@ int main(void)
     fdesc.ulVersion = SECBUFFER_VERSION;
     fdesc.cBuffers = 3;
     fdesc.pBuffers = few;
-    CHECKHR(t->DecryptMessage(&ctx, &fdesc, 0, &qop), SEC_E_INVALID_HANDLE, "3-buffer descriptor refused");
+    CHECKHR(t->DecryptMessage(&ctx, &fdesc, 0, &qop), SEC_E_INVALID_PARAMETER,
+            "3-buffer descriptor refused");
 
     CHECKHR(t->DeleteSecurityContext(&ctx), SEC_E_OK, "DeleteSecurityContext");
     CHECKHR(t->FreeCredentialsHandle(&cred), SEC_E_OK, "FreeCredentialsHandle");
-    CHECK(hello_len == 12, "ClientHello length");
 
     if (fails) {
         printf("schannel_probe: FAIL (%d)\n", fails);

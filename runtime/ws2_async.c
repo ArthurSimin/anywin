@@ -13,8 +13,9 @@
  *   FD_ACCEPT  once per pending connection until accept is called
  *   FD_CONNECT once, with the connect error (if any) in the high word of lParam
  *   FD_CLOSE   once, when the peer closed (no data left) or the connection failed
- * The socket is switched to non-blocking mode while it is registered, as on Windows, and back
- * to blocking mode when the registration is cancelled with lEvent 0. */
+ * The socket is switched to non-blocking mode while it is registered, as on Windows. Cancelling
+ * the registration with lEvent 0 clears the interest but leaves the mode alone: like Windows,
+ * only ioctlsocket(FIONBIO) changes it. */
 #include "aw_api.h"
 #include "gui.h"
 #include "ws2_int.h"
