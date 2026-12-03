@@ -198,3 +198,12 @@ small process. Plain compute is the same (native x86-64 code either way). `mallo
 allocator directly, and `snprintf` formats `%f` with exact integer arithmetic instead of two glibc
 passes. Caveats: one machine, GUI startup polled with `xdotool` (accurate to ~10-20 ms), and only
 one small GUI program and one synthetic CRT test were measured.
+
+## License
+
+anywin is licensed under the [Apache License, Version 2.0](LICENSE). You may use, modify and
+redistribute it, including commercially, as long as you keep the copyright and license notices and
+the attribution in [`NOTICE`](NOTICE): a work that contains or is derived from anywin's code must
+show that notice. Every program relinked with anywin contains its runtime, so distributing a relinked
+program also means including `NOTICE`. The license covers anywin's own code only; the Windows
+programs and DLLs you relink keep their own licenses.
