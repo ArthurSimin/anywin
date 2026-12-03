@@ -148,3 +148,11 @@ runtime/user32_display.c
 runtime/user32_rawinput.c
 runtime/secur32.c
 runtime/k32_appmodel.c
+# GDI+: image decoders (PNG, BMP, JPEG, GIF, ICO), bitmaps, LockBits, Graphics and DrawImage
+runtime/gdiplus.c
+runtime/gdiplus_codec.c
+runtime/gdiplus_png.c
+runtime/gdiplus_bmp.c
+runtime/gdiplus_jpeg.c
+runtime/gdiplus_gif.c
+runtime/gdiplus_ico.c

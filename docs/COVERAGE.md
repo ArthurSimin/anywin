@@ -6,10 +6,10 @@ Inventory: **Microsoft.Windows.SDK.Win32Metadata 71.0.45-preview** ([release](ht
 
 | Metric | Implemented | Total | Coverage |
 |---|---:|---:|---:|
-| Windows APIs | 1,767 | 18,319 | 9.65% |
-| Windows APIs in started modules | 1,767 | 8,890 | 19.88% |
-| Sample-program imports | 1,766 | 1,767 | 99.94% |
-| Runtime exports (including C runtime) | 2,899 | 2,899 | 100.00% |
+| Windows APIs | 1,850 | 18,319 | 10.10% |
+| Windows APIs in started modules | 1,850 | 8,890 | 20.81% |
+| Sample-program imports | 1,842 | 1,843 | 99.95% |
+| Runtime exports (including C runtime) | 2,987 | 2,987 | 100.00% |
 
 The first map section is the full Win32 inventory. The second zooms in on the modules where anywin has started. Green means an implementation exists in the runtime; grey means the function is known but not implemented. The third section is the union of imports across the sample programs, so it answers a different question: whether those particular programs can resolve everything they import.
 
@@ -22,6 +22,7 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `opengl32` | 355 | 355 | 100.0% |
 | `gdi32` | 431 | 98 | 22.7% |
 | `advapi32` | 624 | 92 | 14.7% |
+| `gdiplus` | 629 | 91 | 14.5% |
 | `ws2_32` | 160 | 72 | 45.0% |
 | `winmm` | 176 | 62 | 35.2% |
 | `crypt32` | 229 | 28 | 12.2% |
@@ -33,7 +34,6 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `setupapi` | 334 | 11 | 3.3% |
 | `imm32` | 82 | 11 | 13.4% |
 | `dbghelp` | 217 | 10 | 4.6% |
-| `gdiplus` | 629 | 8 | 1.3% |
 | `rpcrt4` | 447 | 8 | 1.8% |
 | `oleaut32` | 405 | 7 | 1.7% |
 | `iphlpapi` | 207 | 7 | 3.4% |
@@ -346,6 +346,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `dbghelp` | 2 | `SymFromAddr.part.0`, `SymGetSymFromAddr64.part.0` |
 | `dnsapi` | 1 | `DnsQuery_W.part.0.constprop.0` |
 | `gdi32` | 1 | `AddFontResourceW.part.0` |
+| `gdiplus` | 5 | `GdipCreateBitmapFromGdiDib.part.0`, `GdipCreateBitmapFromResource.part.0`, `GdipGet##Name`, `GdipInitializePalette.cold`, `GdipSet##Name` |
 | `iphlpapi` | 1 | `GetIfTable2Ex.part.0` |
 | `kernel32` | 11 | `DelayLoadFailureHook`, `FindFirstFileExA.part.0`, `FreeEnvironmentStrings`, `GetComputerNameExW.part.0`, `GetEnvironmentStringsA`, `GetFullPathNameA.part.0`, `GetVolumePathNameW.part.0`, `K32GetModuleBaseNameW.part.0` … (+3) |
 | `msvcp140` | 244 | `??0" IOSN "IEAA@XZ`, `??0" SBN "IEAA@XZ`, `??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ`, `??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z`, `??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z`, `??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z`, `??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ`, `??0_Lockit@std@@QEAA@H@Z` … (+236) |
@@ -409,6 +410,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/dll_wrong_arch/game_mix/app.exe` | 45 | 45 | 100.0% |
 | `build/dll_wrong_arch/game_ok/app.exe` | 48 | 48 | 100.0% |
 | `build/exitprobe/p.exe` | 57 | 57 | 100.0% |
+| `build/gdiplus_probe.exe` | 148 | 148 | 100.0% |
 | `build/hello_console.exe` | 46 | 46 | 100.0% |
 | `build/hello_gui.exe` | 68 | 68 | 100.0% |
 | `build/k32_files_time_probe.exe` | 68 | 68 | 100.0% |

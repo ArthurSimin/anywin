@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-03T00:35:36Z",
+ "generated": "2026-12-03T01:28:35Z",
  "inventory": {
   "source": "Microsoft.Windows.SDK.Win32Metadata",
   "version": "71.0.45-preview",
@@ -10,27 +10,27 @@
   "functions": 18319
  },
  "win32_coverage": {
-  "implemented": 1767,
+  "implemented": 1850,
   "total": 18319,
-  "pct": 9.65
+  "pct": 10.1
  },
  "started_modules": {
-  "implemented": 1767,
+  "implemented": 1850,
   "total": 8890,
-  "pct": 19.88
+  "pct": 20.81
  },
  "runtime": {
-  "exports": 2899,
+  "exports": 2987,
   "modules": 41,
-  "matched": 1767,
-  "outside_inventory": 1132
+  "matched": 1850,
+  "outside_inventory": 1137
  },
  "sample_imports": {
-  "covered": 1766,
-  "total": 1767,
-  "pct": 99.94
+  "covered": 1842,
+  "total": 1843,
+  "pct": 99.95
  },
- "sample_programs": 72,
+ "sample_programs": 73,
  "module_rows": [
   {
    "module": "kernel32",
@@ -65,6 +65,13 @@
    "apis": 624,
    "implemented": 92,
    "pct": 14.74,
+   "started": true
+  },
+  {
+   "module": "gdiplus",
+   "apis": 629,
+   "implemented": 91,
+   "pct": 14.47,
    "started": true
   },
   {
@@ -142,13 +149,6 @@
    "apis": 217,
    "implemented": 10,
    "pct": 4.61,
-   "started": true
-  },
-  {
-   "module": "gdiplus",
-   "apis": 629,
-   "implemented": 8,
-   "pct": 1.27,
    "started": true
   },
   {
@@ -2499,6 +2499,12 @@
    "pct": 100.0
   },
   {
+   "program": "build/gdiplus_probe.exe",
+   "imports": 148,
+   "covered": 148,
+   "pct": 100.0
+  },
+  {
    "program": "build/hello_console.exe",
    "imports": 46,
    "covered": 46,
@@ -2703,6 +2709,13 @@
   ],
   "gdi32": [
    "AddFontResourceW.part.0"
+  ],
+  "gdiplus": [
+   "GdipCreateBitmapFromGdiDib.part.0",
+   "GdipCreateBitmapFromResource.part.0",
+   "GdipGet##Name",
+   "GdipInitializePalette.cold",
+   "GdipSet##Name"
   ],
   "iphlpapi": [
    "GetIfTable2Ex.part.0"

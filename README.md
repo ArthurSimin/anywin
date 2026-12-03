@@ -68,15 +68,15 @@ copy of the program with function names for the exe and DLLs, taken from their P
 
 ## Progress
 
-[![Windows APIs implemented](docs/img/badge-api-092cb6665e.svg)](docs/COVERAGE.md)
-[![sample imports](docs/img/badge-imports-092cb6665e.svg)](docs/COVERAGE.md)
-[![sample programs](docs/img/badge-programs-092cb6665e.svg)](docs/COVERAGE.md)
-[![runtime exports](docs/img/badge-apis-092cb6665e.svg)](docs/COVERAGE.md)
+[![Windows APIs implemented](docs/img/badge-api-02779fdb53.svg)](docs/COVERAGE.md)
+[![sample imports](docs/img/badge-imports-02779fdb53.svg)](docs/COVERAGE.md)
+[![sample programs](docs/img/badge-programs-02779fdb53.svg)](docs/COVERAGE.md)
+[![runtime exports](docs/img/badge-apis-02779fdb53.svg)](docs/COVERAGE.md)
 
-[![coverage map](docs/img/progress-092cb6665e.svg)](docs/COVERAGE.md)
+[![coverage map](docs/img/progress-02779fdb53.svg)](docs/COVERAGE.md)
 
 <!-- coverage-text:start -->
-**Windows APIs implemented: 1,767 / 18,319 (9.65%).** Started modules: 1,767 / 8,890 (19.88%). Sample-program imports: 1,766 / 1,767 (99.94%). Runtime exports: 2,899.
+**Windows APIs implemented: 1,850 / 18,319 (10.10%).** Started modules: 1,850 / 8,890 (20.81%). Sample-program imports: 1,842 / 1,843 (99.95%). Runtime exports: 2,987.
 <!-- coverage-text:end -->
 
 <sub>One square per API. The denominator is Microsoft's Win32 metadata
