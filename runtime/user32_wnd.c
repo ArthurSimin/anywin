@@ -4,8 +4,9 @@
 #include "user32_int.h"
 #include <unistd.h>
 
-/* opengl32.c: drops the GL child X window of a destroyed HWND (weak: absent without opengl32) */
+/* opengl32.c / vulkan_1.c: drop the GL / Vulkan child X window of a destroyed HWND (weak) */
 extern void aw_gl_window_free(HWND h) __attribute__((weak));
+extern void aw_vk_window_free(HWND h) __attribute__((weak));
 
 
 pthread_mutex_t aw_wnd_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -110,6 +111,8 @@ void aw_win_free(aw_win *w)
         surface_free(w->surf);
     if (aw_gl_window_free)
         aw_gl_window_free(w->hwnd);
+    if (aw_vk_window_free)
+        aw_vk_window_free(w->hwnd);
     if (w->xwin)
         plat_window_destroy(w->xwin);
     uint16_t gen = w->gen;

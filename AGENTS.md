@@ -51,6 +51,7 @@ alternative was tried and is unsuitable for performance.
 | Exception | What is dynamic | Why | Status |
 |---|---|---|---|
 | OpenGL programs | libc (glibc), libGL, libX11, libpulse-simple via `dlopen` at run time | The GPU driver exists only as a host shared library. `--static` makes GL fail cleanly. | Open. See below. |
+| Vulkan programs, incl. Direct3D through DXVK's DLLs (any module that refers to `vulkan-1.dll`) | libc (glibc), `libvulkan.so.1` and `libxcb.so.1` via `dlopen` at run time; the host loader then loads the host's Vulkan drivers | The GPU driver exists only as a host shared library (a Vulkan ICD behind the host loader). The static alternative was tried: a `--static` relink has no Vulkan at all (`VK_ERROR_INITIALIZATION_FAILED`, D3D11 device creation fails, 0 frames; checked by `tests/vulkan_1.sh`). Measured cost of the dynamic part (glibc, ld.so, libm, libvulkan, libxcb + libXau/libXdmcp): 3.4 MB RSS, 0.8 MB PSS; `tests/bench_d3d11.py` shows the whole program still below Wine on memory, CPU, size and startup. | Open. See below. |
 
 Known work to keep the exception minimal:
 - Find out whether GL programs can be linked against a static libc without a second libc in the
@@ -61,6 +62,9 @@ Known work to keep the exception minimal:
   dynamic by themselves: a static program has no audio device.
 - Measure GL programs against Wine. No GL benchmark exists yet, so the GL performance goal is
   unverified.
+- Vulkan: the same libc question as for GL (the host's Vulkan drivers link against the host libc).
+  `libxcb` is only the connection the driver presents through; it could go if the drivers accepted the
+  runtime's own X11 wire client, which they do not.
 
 ## Build, test and measure
 

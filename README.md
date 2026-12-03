@@ -25,8 +25,8 @@ build/anywin --bundle-all app.exe      # also every .dll/.pyd in the exe's folde
    `GetModuleFileName` see the same files as on Windows.
 2. The runtime (`runtime/`) implements Win32 in C, using the Windows calling convention
    (`ms_abi`) at the boundary. It covers kernel32, msvcrt/UCRT, user32, gdi32, advapi32 (a
-   file-backed registry), ws2_32, shell32, winmm, setupapi, opengl32 (WGL over GLX) and
-   Windows x64 SEH, including C++ exception unwinding.
+   file-backed registry), ws2_32, shell32, winmm, setupapi, opengl32 (WGL over GLX), vulkan-1
+   and Windows x64 SEH, including C++ exception unwinding.
 3. Windows, input, clipboard and the system tray go through a hand-written X11 wire-protocol
    client, and text through a small TrueType rasterizer, so ordinary programs need no X11 or
    font libraries and the output is a static ELF.
@@ -36,6 +36,13 @@ build/anywin --bundle-all app.exe      # also every .dll/.pyd in the exe's folde
    `--static` forces a static link (then OpenGL fails cleanly). Sound (winmm `waveOut` and Core
    Audio/WASAPI) goes through that `libpulse-simple` and so exists only in a dynamically linked
    program; a static one sees no audio device.
+5. Vulkan is the same kind of exception. The runtime's `vulkan-1.dll` hands every Vulkan command
+   to the host's `libvulkan.so.1` through generated ms_abi → SysV thunks (`tools/gen_vk_thunks.py`
+   from the Khronos registry; Vulkan structures have the same layout on both sides).
+   `VK_KHR_win32_surface` is offered to the program and backed by the host's xcb surface: the
+   HWND gets an X child window over its client area that follows moves, resizes and show/hide.
+   So Direct3D 9/10/11 programs run with DXVK's unmodified `d3d11.dll` / `dxgi.dll` (etc.) next
+   to the exe: they are bundled like any DLL, and DXVK renders on the host GPU.
 
 Rules: only general Win32 mechanisms, never application-specific behavior
 (`tests/no_overfit.sh` checks this); each new capability gets a regression test.
@@ -51,9 +58,12 @@ Rules: only general Win32 mechanisms, never application-specific behavior
 | `todo.exe` | MinGW Win32 GUI app | fully working: ListView, menus, dialogs, tray icon, persistence |
 | `StartupSentinel.exe` | Rust GUI app | runs: registry, services backed by systemd, shell folders, COM basics |
 | `Calculator.exe`, `hello_*`, `nethello`, `winsocktest` | console and small GUI samples | run |
+| D3D11 probe (`tests/d3d11_dxvk_probe.c`) with **DXVK 3.2** | D3D11 device, flip-model DXGI swap chain, shaders, vertex/constant buffers, `ResizeBuffers` | renders and presents into its window on the host GPU (NVIDIA, Intel) and on lavapipe: `tests/d3d11_dxvk.sh` |
 
-Not there yet: COM beyond the basics, joysticks and haptics, IME, overlapped I/O, Direct3D,
-catch blocks in MSVC-compiled C++ (`__CxxFrameHandler3/4` let exceptions pass; MinGW C++ is fine).
+Not there yet: COM beyond the basics, joysticks and haptics, IME, overlapped I/O, Direct3D
+without DXVK's DLLs (and with them only D3D11 is tested; D3D shared resources, GDI interop on DXGI
+surfaces and exclusive fullscreen are not there), catch blocks in MSVC-compiled C++
+(`__CxxFrameHandler3/4` let exceptions pass; MinGW C++ is fine).
 
 ## Profiling
 
@@ -70,15 +80,15 @@ copy of the program with function names for the exe and DLLs, taken from their P
 
 ## Progress
 
-[![Windows APIs implemented](docs/img/badge-api-ba595557cb.svg)](docs/COVERAGE.md)
-[![sample imports](docs/img/badge-imports-ba595557cb.svg)](docs/COVERAGE.md)
-[![sample programs](docs/img/badge-programs-ba595557cb.svg)](docs/COVERAGE.md)
-[![runtime exports](docs/img/badge-apis-ba595557cb.svg)](docs/COVERAGE.md)
+[![Windows APIs implemented](docs/img/badge-api-f6af591acf.svg)](docs/COVERAGE.md)
+[![sample imports](docs/img/badge-imports-f6af591acf.svg)](docs/COVERAGE.md)
+[![sample programs](docs/img/badge-programs-f6af591acf.svg)](docs/COVERAGE.md)
+[![runtime exports](docs/img/badge-apis-f6af591acf.svg)](docs/COVERAGE.md)
 
-[![coverage map](docs/img/progress-ba595557cb.svg)](docs/COVERAGE.md)
+[![coverage map](docs/img/progress-f6af591acf.svg)](docs/COVERAGE.md)
 
 <!-- coverage-text:start -->
-**Windows APIs implemented: 1,850 / 18,319 (10.10%).** Started modules: 1,850 / 8,890 (20.81%). Sample-program imports: 1,842 / 1,843 (99.95%). Runtime exports: 2,987.
+**Windows APIs implemented: 1,856 / 18,319 (10.13%).** Started modules: 1,856 / 8,890 (20.88%). Sample-program imports: 1,873 / 1,874 (99.95%). Runtime exports: 3,296.
 <!-- coverage-text:end -->
 
 <sub>One square per API. The denominator is Microsoft's Win32 metadata
@@ -87,6 +97,37 @@ implemented, grey is known but not implemented. The second section zooms in on m
 has started; the third is the union of imports across the sample programs (SuperTuxKart counted
 with all its DLLs). C runtime names and COM methods are outside the Win32 denominator.
 Regenerate with `make coverage`; the per-module table is in [`docs/COVERAGE.md`](docs/COVERAGE.md).</sub>
+
+## Benchmark: D3D11 through DXVK 3.2, anywin vs Wine 11.23 (Staging)
+
+Reproduce with `tests/d3d11_dxvk.sh` (builds the probe, fetches DXVK 3.2) and then
+`DISPLAY=:0 python3 -I tests/bench_d3d11.py 5` (GPU) or `python3 -I tests/bench_d3d11.py 5 --xvfb`
+(lavapipe on a private Xvfb). The same `d3d11_dxvk.exe`, `d3d11.dll` and `dxgi.dll` run under both;
+Wine loads DXVK as native `d3d11`/`dxgi` from a fresh prefix, every run starting with no wineserver.
+Per run: time to the first presented frame; 600 frames of 1000 constant-buffer updates and draws at
+sync interval 0 (CPU of all processes per frame); then 6 s of single-draw frames with vsync (CPU and
+memory of all processes). Medians of 5 runs, 2026-12-02, commit `874cc6a` plus this change: i5-11400H
+(12 threads), GeForce GTX 1650 (driver 620.73.04, picked by DXVK on both sides), Cinnamon desktop.
+
+| | anywin | Wine 11.23 |
+|---|---|---|
+| Time to first frame | **242 ms** | 987 ms |
+| CPU per frame (1000 draws), all processes | **0.82 ms** | 0.97 ms |
+| CPU at vsync (one draw per frame) | **3.2 %** | 5.5 % |
+| Memory, RSS (all processes) | **276 MB** | 714 MB |
+| Memory, PSS (all processes) | **186 MB** | 359 MB |
+| Processes | **1** | 9 |
+| On disk | **16.6 MB**, one ELF (exe and DLLs inside) | exe + DLLs (13.5 MB) + Wine (560 MB) + 395 MB prefix |
+| Frame rate (sync interval 0) | 120 | 120 |
+
+The frame rate is capped by the display (FIFO presentation on this PRIME setup) on both sides, so
+the CPU columns are the comparison. Most of anywin's memory is the host GPU stack Wine maps too
+(NVIDIA driver ~180 MB RSS, libLLVM 34 MB pulled in by the loader's other ICDs); anywin's own part is
+the 10 MB ELF image and ~20 MB of heap, and the dynamic exception (glibc, libvulkan, libxcb)
+3.4 MB RSS. On lavapipe (`--xvfb`, the CPU does the rendering) anywin is again far ahead on startup
+(33 vs 489 ms), PSS (75 vs 255 MB) and processes (1 vs 9), while CPU per frame is the same within
+noise (median 92 vs 90 ms, per-run ranges 89-96 and 90-103 ms): the software rasterizer dominates.
+Not measured: a real game, D3D9/D3D10, other GPUs and drivers.
 
 ## Benchmark: Geometry Dash 2.2, anywin vs Wine 11.23 (Staging)
 

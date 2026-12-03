@@ -600,3 +600,23 @@ API(msvcrt, int, _get_fmode, (int *mode))
     *mode = __aw_msvcrt__fmode;
     return 0;
 }
+
+/* _wfopen_s: fopen_s with a wide name and mode */
+API(msvcrt, int, _wfopen_s, (aw_file * *pf, const WCHAR *path, const WCHAR *mode))
+{
+    if (!pf || !path || !mode) {
+        if (pf)
+            *pf = NULL;
+        errno = EINVAL;
+        aw_invalid_parameter_soft();
+        return EINVAL;
+    }
+    *pf = NULL;
+    char *p = aw_w2u(path, -1), *m = aw_w2u(mode, -1);
+    aw_file *f = p && m ? __aw_msvcrt_fopen(p, m) : NULL;
+    int e = f ? 0 : errno ? errno : EINVAL;
+    free(p);
+    free(m);
+    *pf = f;
+    return e;
+}

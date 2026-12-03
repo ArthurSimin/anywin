@@ -2457,3 +2457,65 @@ void plat_set_cursor_id(uint32_t win, uint32_t cid) {
     w32(cid);
     rq_end();
 }
+
+/* ======================================================================
+ * Child windows for GPU presentation (vulkan_1.c): an InputOutput child of a top-level window,
+ * default visual, background None and no event mask, so input still goes to the parent and the
+ * runtime's own drawing of the parent is clipped around it.  plat_sync() makes sure the server has
+ * created it before another X connection (the Vulkan driver's) refers to it.
+ * ====================================================================== */
+uint32_t plat_child_create(uint32_t parent, int x, int y, int w, int h, int visible) {
+    X_GUARD();
+    if (X.state != 2 || !parent) return 0;
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    uint32_t id = rid_alloc();
+    rq_begin(OP_CreateWindow, 0);
+    w32(id);
+    w32(parent);
+    w16((uint32_t)(int16_t)x);
+    w16((uint32_t)(int16_t)y);
+    w16((uint32_t)w);
+    w16((uint32_t)h);
+    w16(0);
+    w16(1); /* InputOutput */
+    w32(0); /* CopyFromParent visual */
+    w32(CW_BackPixmap | CW_EventMask);
+    w32(0); /* background None */
+    w32(0); /* no events: they propagate to the parent */
+    rq_end();
+    if (visible) {
+        rq_begin(OP_MapWindow, 0);
+        w32(id);
+        rq_end();
+    }
+    return id;
+}
+
+void plat_child_configure(uint32_t win, int x, int y, int w, int h, int visible) {
+    X_GUARD();
+    if (X.state != 2 || !win) return;
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    rq_begin(OP_ConfigureWindow, 0);
+    w32(win);
+    w16(CFG_X | CFG_Y | CFG_W | CFG_H);
+    w16(0);
+    w32((uint32_t)x);
+    w32((uint32_t)y);
+    w32((uint32_t)w);
+    w32((uint32_t)h);
+    rq_end();
+    rq_begin(visible ? OP_MapWindow : OP_UnmapWindow, 0);
+    w32(win);
+    rq_end();
+    x_sync(); /* the driver reads the new size on its own connection */
+}
+
+void plat_sync(void) {
+    X_GUARD();
+    if (X.state != 2) return;
+    x_sync();
+}
+
+uint32_t plat_root_visual(void) { return plat_init() ? X.root_visual : 0; }

@@ -256,3 +256,16 @@ API(setupapi, BOOL, SetupDiGetDeviceInterfaceAlias, (HANDLE set, void *info, con
     aw_set_last_error(E_NO_SUCH_DEVINST);
     return FALSE;
 }
+
+API(setupapi, HKEY, SetupDiOpenDevRegKey, (HANDLE set, void *info, DWORD scope, DWORD profile, DWORD keytype, DWORD sam))
+{
+    (void)info;
+    (void)scope;
+    (void)profile;
+    (void)keytype;
+    (void)sam;
+    if (!devset_get(set))
+        return INVALID_HANDLE_VALUE;
+    aw_set_last_error(E_NO_SUCH_DEVINST);
+    return INVALID_HANDLE_VALUE;
+}

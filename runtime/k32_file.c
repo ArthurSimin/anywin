@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 
 #define ERR_FILE_NOT_FOUND 2
 #define ERR_ACCESS_DENIED 5
@@ -382,5 +383,84 @@ API(kernel32, DWORD, GetTempPathA, (DWORD len, char *buf))
     char *u = aw_w2u(wbuf, -1);
     DWORD r = copy_ansi(u ? u : "", len, buf);
     free(u);
+    return r;
+}
+
+/* GetTempFileName: path\<up to 3 prefix chars><hex>.tmp.  unique == 0: a free number is chosen and the
+ * file is created (empty); otherwise only the name is built.  Returns the number used, 0 on failure. */
+HANDLE WINAPI __aw_kernel32_CreateFileW(const WCHAR *name, DWORD access, DWORD share, void *sa, DWORD disp,
+                                        DWORD flags, HANDLE tmpl);
+BOOL WINAPI __aw_kernel32_CloseHandle(HANDLE h);
+DWORD WINAPI __aw_kernel32_GetLastError(void);
+
+API(kernel32, UINT, GetTempFileNameW, (const WCHAR *path, const WCHAR *prefix, UINT unique, WCHAR *out))
+{
+    if (!path || !out) {
+        aw_set_last_error(87);
+        return 0;
+    }
+    size_t pl = 0;
+    while (path[pl])
+        pl++;
+    if (pl + 1 + 3 + 4 + 4 + 1 > MAX_PATH) {
+        aw_set_last_error(206); /* ERROR_FILENAME_EXCED_RANGE */
+        return 0;
+    }
+    WCHAR base[MAX_PATH];
+    memcpy(base, path, pl * sizeof(WCHAR));
+    if (pl && base[pl - 1] != '\\' && base[pl - 1] != '/')
+        base[pl++] = '\\';
+    for (int i = 0; prefix && i < 3 && prefix[i]; i++)
+        base[pl++] = prefix[i];
+    UINT start = unique ? unique & 0xffff : ((UINT)getpid() ^ (UINT)time(NULL)) & 0xffff;
+    if (!start)
+        start = 1;
+    UINT num = start;
+    for (;;) {
+        size_t k = pl;
+        char hex[8];
+        int hn = snprintf(hex, sizeof hex, "%X", num);
+        for (int i = 0; i < hn; i++)
+            base[k++] = (WCHAR)hex[i];
+        static const char ext[] = ".tmp";
+        for (int i = 0; i < 4; i++)
+            base[k++] = (WCHAR)ext[i];
+        base[k] = 0;
+        if (unique) {
+            memcpy(out, base, (k + 1) * sizeof(WCHAR));
+            return unique;
+        }
+        HANDLE h = __aw_kernel32_CreateFileW(base, 0x40000000 /* GENERIC_WRITE */, 0, NULL, 1 /* CREATE_NEW */,
+                                             0x80, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            __aw_kernel32_CloseHandle(h);
+            memcpy(out, base, (k + 1) * sizeof(WCHAR));
+            return num;
+        }
+        DWORD e = __aw_kernel32_GetLastError();
+        if (e != 80 && e != 183) /* ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS */
+            return 0;
+        num = (num + 1) & 0xffff;
+        if (!num)
+            num = 1;
+        if (num == start) {
+            aw_set_last_error(80);
+            return 0;
+        }
+    }
+}
+
+API(kernel32, UINT, GetTempFileNameA, (const char *path, const char *prefix, UINT unique, char *out))
+{
+    if (!path || !out) {
+        aw_set_last_error(87);
+        return 0;
+    }
+    WCHAR *wp = aw_u2w(path, -1), *wx = prefix ? aw_u2w(prefix, -1) : NULL, wout[MAX_PATH];
+    UINT r = wp ? __aw_kernel32_GetTempFileNameW(wp, wx, unique, wout) : 0;
+    if (r)
+        aw_w2u_buf(wout, -1, out, MAX_PATH);
+    free(wp);
+    free(wx);
     return r;
 }

@@ -150,6 +150,11 @@ void plat_window_set_opacity(uint32_t win, int alpha);/* 0..255, _NET_WM_WINDOW_
 uint32_t plat_cursor_create_argb(const uint32_t *argb, int w, int h, int hotx, int hoty); /* 2-colour X cursor */
 void plat_cursor_free(uint32_t cid);
 void plat_set_cursor_id(uint32_t win, uint32_t cid);  /* cid from plat_cursor_create_argb (0: inherit) */
+/* child windows for GPU presentation (Vulkan swap chains): no events, background None */
+uint32_t plat_child_create(uint32_t parent, int x, int y, int w, int h, int visible);
+void plat_child_configure(uint32_t win, int x, int y, int w, int h, int visible); /* parent coords */
+void plat_sync(void);                                 /* round trip: the server has run every request */
+uint32_t plat_root_visual(void);                      /* default visual id (0: no display) */
 
 /* ======================================================================
  * Fonts (font.c): TrueType (glyf) rasterizer with antialiasing, fonts

@@ -396,3 +396,28 @@ APIV(advapi32, ULONG, TraceMessage, (uint64_t logger, ULONG flags, const void *g
     (void)number;
     return ERR_INVALID_HANDLE;
 }
+
+/* LUIDs unique for the life of the process (above the privilege LUIDs) */
+API(advapi32, BOOL, AllocateLocallyUniqueId, (uint64_t *luid))
+{
+    static uint64_t next = 0x10000;
+    if (!luid) {
+        aw_set_last_error(998); /* ERROR_NOACCESS */
+        return FALSE;
+    }
+    *luid = __atomic_fetch_add(&next, 1, __ATOMIC_SEQ_CST);
+    return TRUE;
+}
+
+/* registry change notification: the file-backed registry has no other writers than this process, so
+ * the key never changes behind the caller's back; an asynchronous request leaves the event unsignaled */
+API(advapi32, LONG, RegNotifyChangeKeyValue, (HKEY key, BOOL subtree, DWORD filter, HANDLE event, BOOL async))
+{
+    (void)subtree;
+    (void)filter;
+    if (!key)
+        return 6; /* ERROR_INVALID_HANDLE */
+    if (async && !event)
+        return 87; /* ERROR_INVALID_PARAMETER */
+    return 0;
+}

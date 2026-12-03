@@ -876,3 +876,53 @@ API(msvcrt, size_t, _Wcsftime, (WCHAR *buf, size_t max, const WCHAR *fmt, const 
         return 0;
     return __aw_msvcrt_wcsftime(buf, max, fmt, tm);
 }
+
+/* mbsrtowcs: converts until the terminator (then *src = NULL) or until n wide characters were
+ * stored (*src points past the last one converted); without dst nothing is stored and *src is kept */
+API(msvcrt, size_t, mbsrtowcs, (WCHAR *dst, const char **src, size_t n, void *ps))
+{
+    if (!src || !*src) {
+        errno = EINVAL;
+        return (size_t)-1;
+    }
+    mbst *st = ps ? (mbst *)ps : &mb_static;
+    const char *s = *src;
+    size_t out = 0;
+    while (!dst || out < n) {
+        WCHAR w;
+        size_t r = mbrtowc_impl(&w, s, 4, st);
+        if (r == (size_t)-1) {
+            if (dst)
+                *src = s;
+            errno = EILSEQ;
+            return (size_t)-1;
+        }
+        if (r == (size_t)-2) /* cannot happen with a terminated string */
+            break;
+        if (dst)
+            dst[out] = w;
+        if (!w) {
+            if (dst)
+                *src = NULL;
+            return out;
+        }
+        s += r == (size_t)-3 ? 0 : r;
+        out++;
+    }
+    if (dst)
+        *src = s;
+    return out;
+}
+
+/* wctype: the mask iswctype() takes for a character class name, 0 for an unknown name */
+API(msvcrt, unsigned short, wctype, (const char *name))
+{
+    static const struct { const char *n; unsigned short m; } cls[] = {
+        {"alnum", 0x107 /* _ALPHA | _DIGIT */}, {"alpha", 0x103 /* _ALPHA */}, {"cntrl", 0x20},
+        {"digit", 0x4}, {"graph", 0x117}, {"lower", 0x2}, {"print", 0x157}, {"punct", 0x10},
+        {"space", 0x8}, {"upper", 0x1}, {"xdigit", 0x80}, {"blank", 0x40}};
+    for (size_t i = 0; name && i < sizeof cls / sizeof cls[0]; i++)
+        if (!strcmp(name, cls[i].n))
+            return cls[i].m;
+    return 0;
+}

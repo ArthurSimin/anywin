@@ -80,6 +80,9 @@ runtime/setupapi.c
 runtime/opengl32.c
 runtime/opengl32_thunks.c
 runtime/gl_glue.c
+runtime/vulkan_1.c
+runtime/vulkan_thunks.c
+runtime/gdi_d3dkmt.c
 runtime/callcount.c
 runtime/cxx_eh.c
 runtime/ucrt_math.c

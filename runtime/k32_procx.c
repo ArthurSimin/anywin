@@ -163,3 +163,16 @@ API(kernel32, BOOL, ReadConsoleA, (HANDLE h, char *buf, DWORD n, DWORD *nread, v
         *nread = got;
     return TRUE;
 }
+
+/* one interactive session: every live process is in session 1 */
+API(kernel32, BOOL, ProcessIdToSessionId, (DWORD pid, DWORD *session))
+{
+    char p[32];
+    snprintf(p, sizeof p, "/proc/%u", pid);
+    if (!session || access(p, F_OK)) {
+        aw_set_last_error(87);
+        return FALSE;
+    }
+    *session = 1;
+    return TRUE;
+}

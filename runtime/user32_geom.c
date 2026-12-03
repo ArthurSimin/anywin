@@ -7,8 +7,9 @@
  *   - "surface" coords: top-level back-buffer pixels; every drawing region is in these. */
 #include "user32_int.h"
 
-/* opengl32.c: keeps the GL child X windows in step with the window tree (weak: absent without opengl32) */
+/* opengl32.c / vulkan_1.c: keep the GL / Vulkan child X windows in step with the window tree (weak) */
 extern void aw_gl_sync(HWND any) __attribute__((weak));
+extern void aw_vk_sync(HWND any) __attribute__((weak));
 
 
 #define ERR_INVALID_WINDOW 1400
@@ -215,6 +216,8 @@ void aw_on_wm_state(aw_win *w, int state)
     }
     if (aw_gl_sync)
         aw_gl_sync(w->hwnd);
+    if (aw_vk_sync)
+        aw_vk_sync(w->hwnd);
 }
 
 /* A frameless top-level (WS_POPUP without a caption) has no window-manager decorations; one that
@@ -336,6 +339,8 @@ static BOOL aw_show_window_impl(aw_win *w, int cmd)
     }
     if (aw_gl_sync)
         aw_gl_sync(w->hwnd);
+    if (aw_vk_sync)
+        aw_vk_sync(w->hwnd);
     return was ? TRUE : FALSE;
 }
 
@@ -464,6 +469,8 @@ static void apply_geometry_impl(aw_win *w, int x, int y, int cx, int cy, UINT fl
     }
     if (aw_gl_sync)
         aw_gl_sync(cur->hwnd);
+    if (aw_vk_sync)
+        aw_vk_sync(cur->hwnd);
 }
 
 void aw_set_pos(aw_win *w, int x, int y, int cx, int cy, UINT flags)

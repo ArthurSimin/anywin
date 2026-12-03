@@ -666,8 +666,9 @@ static int lookup_dep(int from, const char *dll, char **pathp)
 static int want_dll(int from, const char *dll, int why)
 {
     /* DLLs implemented on top of system shared libraries (dlopen): a static glibc
-     * executable cannot dlopen them reliably, so their users are linked dynamically */
-    static const char *dyn_ns[] = {"opengl32", NULL};
+     * executable cannot dlopen them reliably, so their users are linked dynamically (opengl32 -> libGL,
+     * vulkan-1 -> libvulkan; see the dynamic exceptions in AGENTS.md) */
+    static const char *dyn_ns[] = {"opengl32", "vulkan_1", NULL};
     const char *ns = aw_normalize_module(dll);
     for (int k = 0; dyn_ns[k]; k++)
         if (!strcmp(ns, dyn_ns[k]) && !needs_dynamic) {
@@ -1415,7 +1416,8 @@ static void usage(void)
             "                  subfolders (for programs that LoadLibrary modules by computed path)\n"
             "  --static        always link a static ELF\n"
             "  --dynamic       always link a dynamic ELF (libc.so); by default only programs that use\n"
-            "                  a DLL backed by a system library (opengl32 -> libGL) are linked dynamically\n"
+            "                  a DLL backed by a system library (opengl32 -> libGL, vulkan-1 -> libvulkan)\n"
+            "                  are linked dynamically\n"
             "  -v              verbose\n");
     exit(2);
 }

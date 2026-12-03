@@ -478,6 +478,10 @@ void aw_modules_process_detach(void)
     pthread_mutex_unlock(&loader_lock);
 }
 
+/* TRUE once the process is terminating (DLL_PROCESS_DETACH from ExitProcess has started): DLLs ask it
+ * in their detach code to skip work that needs other threads, which are gone by then */
+API(ntdll, BYTE, RtlDllShutdownInProgress, (void)) { return __atomic_load_n(&process_detached, __ATOMIC_SEQ_CST) != 0; }
+
 /* DLL_THREAD_ATTACH (2) / DLL_THREAD_DETACH (3) for every attached module: TLS callbacks, then
  * DllMain. Modules with DisableThreadLibraryCalls are skipped. Attach runs in attach order,
  * detach in reverse. */
