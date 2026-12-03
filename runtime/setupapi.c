@@ -256,3 +256,33 @@ API(setupapi, BOOL, SetupDiGetDeviceInterfaceAlias, (HANDLE set, void *info, con
     aw_set_last_error(E_NO_SUCH_DEVINST);
     return FALSE;
 }
+
+/* Setting usages needs a parsed report descriptor, and no preparsed data can be produced here
+ * (there are no HID device nodes), so both calls report the documented "not parsed" status. */
+API(hid, LONG, HidP_SetUsages,
+    (int type, USHORT page, USHORT link, USHORT *usages, ULONG *n, void *pp, void *report, ULONG rlen))
+{
+    (void)type;
+    (void)page;
+    (void)link;
+    (void)usages;
+    (void)n;
+    (void)pp;
+    (void)report;
+    (void)rlen;
+    return HIDP_STATUS_INVALID_PREPARSED_DATA;
+}
+
+API(hid, LONG, HidP_SetUsageValue,
+    (int type, USHORT page, USHORT link, USHORT usage, ULONG value, void *pp, void *report, ULONG rlen))
+{
+    (void)type;
+    (void)page;
+    (void)link;
+    (void)usage;
+    (void)value;
+    (void)pp;
+    (void)report;
+    (void)rlen;
+    return HIDP_STATUS_INVALID_PREPARSED_DATA;
+}

@@ -384,3 +384,117 @@ API(kernel32, DWORD, GetTempPathA, (DWORD len, char *buf))
     free(u);
     return r;
 }
+
+/* ---- windows directory (wide) and temporary names --------------------------------------- */
+API(kernel32, UINT, GetWindowsDirectoryW, (WCHAR *buf, UINT len))
+{
+    static const char dir[] = "C:\\Windows";
+    UINT need = (UINT)sizeof dir; /* with the terminating NUL */
+    if (!buf || len < need)
+        return need;
+    for (UINT i = 0; i < need; i++)
+        buf[i] = (WCHAR)(unsigned char)dir[i];
+    return need - 1;
+}
+
+/* GetTempFileNameW: "tmp" + a 4-digit hex number + ".tmp" in the given directory (or the
+ * temporary directory).  The file is created, and an explicit `unique` value that is taken fails
+ * as on Windows. */
+API(kernel32, UINT, GetTempFileNameW, (const WCHAR *path, const WCHAR *prefix, UINT unique, WCHAR *out))
+{
+    WCHAR dir[MAX_PATH];
+    if (!out || !prefix) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (path && *path) {
+        if (aw_wcslen(path) >= MAX_PATH - 14) {
+            aw_set_last_error(123 /* ERROR_INVALID_NAME */);
+            return 0;
+        }
+        memcpy(dir, path, (aw_wcslen(path) + 1) * sizeof(WCHAR));
+    } else if (!__aw_kernel32_GetTempPathW(MAX_PATH, dir)) {
+        return 0;
+    }
+    size_t dl = aw_wcslen(dir);
+    int need_sep = dl && dir[dl - 1] != '\\' && dir[dl - 1] != '/';
+    char pfx[4] = {'t', 'm', 'p', 0};
+    for (int i = 0; i < 3 && prefix[i]; i++)
+        pfx[i] = (char)(prefix[i] < 128 ? prefix[i] : 'x');
+    for (UINT attempt = 0; attempt < 0x10000; attempt++) {
+        UINT n = unique ? unique : (UINT)((aw_tick_ms() + attempt) & 0xFFFF);
+        WCHAR cand[MAX_PATH];
+        int pos = 0;
+        for (size_t i = 0; i < dl && pos < MAX_PATH - 1; i++)
+            cand[pos++] = dir[i];
+        if (need_sep)
+            cand[pos++] = '\\';
+        for (int i = 0; i < 3 && pos < MAX_PATH - 1; i++)
+            cand[pos++] = (WCHAR)(unsigned char)pfx[i];
+        for (int i = 12; i >= 0 && pos < MAX_PATH - 1; i -= 4)
+            cand[pos++] = (WCHAR)((n >> i) & 0xF) < 10 ? (WCHAR)('0' + ((n >> i) & 0xF))
+                                                       : (WCHAR)('A' + ((n >> i) & 0xF) - 10);
+        cand[pos++] = '.';
+        cand[pos++] = 't';
+        cand[pos++] = 'm';
+        cand[pos++] = 'p';
+        cand[pos] = 0;
+        char *upath = aw_unix_pathW(cand);
+        if (!upath)
+            continue;
+        int fd = open(upath, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        free(upath);
+        if (fd >= 0) {
+            close(fd);
+            memcpy(out, cand, (size_t)(pos + 1) * sizeof(WCHAR));
+            return n;
+        }
+        if (errno != EEXIST) {
+            aw_set_last_error(aw_errno_to_win(errno));
+            return 0;
+        }
+        if (unique)
+            break; /* an explicitly requested name must fail when it is taken */
+    }
+    aw_set_last_error(183 /* ERROR_ALREADY_EXISTS */);
+    return 0;
+}
+
+/* ReplaceFileW: the replacement takes the place of the replaced file; with a backup name the old
+ * file is renamed to it first, and if the replacement cannot be moved the original is restored. */
+API(kernel32, BOOL, ReplaceFileW,
+    (const WCHAR *replaced, const WCHAR *replacement, const WCHAR *backup, DWORD flags, void *exclude,
+     void *reserved))
+{
+    (void)flags;
+    (void)exclude;
+    (void)reserved;
+    if (!replaced || !replacement) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    char *from = aw_unix_pathW(replaced), *to = aw_unix_pathW(replacement);
+    char *bak = backup ? aw_unix_pathW(backup) : NULL;
+    BOOL ok = FALSE;
+    if (!from || !to) {
+        aw_set_last_error(8);
+        goto out;
+    }
+    if (bak && rename(from, bak) != 0 && errno != ENOENT) {
+        aw_set_last_error(aw_errno_to_win(errno));
+        goto out;
+    }
+    if (rename(to, from) != 0) {
+        int e = errno;
+        if (bak)
+            rename(bak, from); /* the replace did not happen: put the original back */
+        aw_set_last_error(aw_errno_to_win(e));
+        goto out;
+    }
+    ok = TRUE;
+out:
+    free(from);
+    free(to);
+    free(bak);
+    return ok;
+}

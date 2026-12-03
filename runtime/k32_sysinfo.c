@@ -307,3 +307,9 @@ API(kernel32, BOOL, GetComputerNameExW, (DWORD type, WCHAR *buf, DWORD *size))
     free(w);
     return ok;
 }
+
+/* GetComputerNameW is the NetBIOS form of GetComputerNameEx */
+API(kernel32, BOOL, GetComputerNameW, (WCHAR *buf, DWORD *size))
+{
+    return __aw_kernel32_GetComputerNameExW(0 /* ComputerNameNetBIOS */, buf, size);
+}

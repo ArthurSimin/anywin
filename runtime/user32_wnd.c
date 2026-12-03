@@ -1096,3 +1096,22 @@ void aw_user_init(void)
     aw_gui_atexit = aw_atexit_gui;
     g_init_state = 2;
 }
+
+/* ---- EnumWindows ------------------------------------------------------------------------- */
+/* Top-level windows in table order (creation order): the desktop's own window object, message-only
+ * windows and children are not enumerated, as on Windows. */
+API(user32, BOOL, EnumWindows, (ENUMWINDOWSPROC proc, LPARAM lp))
+{
+    if (!proc) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    for (int i = 0; i < aw_win_limit; i++) {
+        aw_win *w = aw_win_slot(i);
+        if (!w || !w->used || w->destroyed || w->is_desktop || w->is_message || w->parent)
+            continue;
+        if (!proc(w->hwnd, lp))
+            return FALSE;
+    }
+    return TRUE;
+}

@@ -17,6 +17,8 @@
 
 const char *aw_clip_registered_name(UINT id);                       /* user32_clip.c */
 int WINAPI __aw_msvcrt_vsnprintf(char *buf, size_t cap, const char *fmt, char *ap);
+int WINAPI __aw_msvcrt___stdio_common_vswprintf(uint64_t options, WCHAR *buf, size_t count, const WCHAR *fmt,
+                                               void *locale, char *ap);
 
 API(user32, HANDLE, GetProcessWindowStation, (void)) { return WINSTA_HANDLE; }
 API(user32, HANDLE, GetThreadDesktop, (DWORD tid))
@@ -93,4 +95,51 @@ APIV(user32, int, wsprintfA, (char *out, const char *fmt, ...))
     memcpy(out, tmp, (size_t)n);
     out[n] = 0;
     return n;
+}
+
+/* wsprintfW: the same 1024-character limit as wsprintfA, formatted by the same engine with the
+ * wide conversions (%s is a wide string). */
+APIV(user32, int, wsprintfW, (WCHAR *out, const WCHAR *fmt, ...))
+{
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    WCHAR tmp[1024];
+    int n = __aw_msvcrt___stdio_common_vswprintf(2 /* STANDARD_SNPRINTF */, tmp, 1024, fmt, NULL, (char *)ap);
+    __builtin_ms_va_end(ap);
+    if (n < 0)
+        n = 0;
+    if (n > 1023)
+        n = 1023;
+    memcpy(out, tmp, ((size_t)n + 1) * sizeof(WCHAR));
+    return n;
+}
+
+/* ANSI form of the window-station query: the names are the same, converted. */
+static void wtoa(char *dst, DWORD cap, const WCHAR *src)
+{
+    DWORD i = 0;
+    for (; src[i] && i + 1 < cap; i++)
+        dst[i] = src[i] < 0x80 ? (char)src[i] : '?';
+    dst[i] = 0;
+}
+
+API(user32, BOOL, GetUserObjectInformationA, (HANDLE h, int index, void *info, DWORD len, DWORD *needed))
+{
+    uint8_t wbuf[512];
+    DWORD wlen = 0;
+    if (!__aw_user32_GetUserObjectInformationW(h, index, wbuf, sizeof wbuf, &wlen))
+        return FALSE;
+    DWORD need = index == UOI_FLAGS ? wlen : (DWORD)(aw_wcslen((const WCHAR *)wbuf) + 1);
+    if (needed)
+        *needed = need;
+    if (!info || len < need) {
+        aw_set_last_error(ERR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (index == UOI_FLAGS) { /* USEROBJECTFLAGS carries no strings */
+        memcpy(info, wbuf, need);
+        return TRUE;
+    }
+    wtoa(info, len, (const WCHAR *)wbuf);
+    return TRUE;
 }

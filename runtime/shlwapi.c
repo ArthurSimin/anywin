@@ -129,3 +129,72 @@ API(shlwapi, BOOL, PathCanonicalizeA, (char *out, const char *path))
     aw_w2u_term(r, -1, out, MAX_PATH);
     return TRUE;
 }
+
+/* ---- SHDeleteKeyW: remove a registry subtree ------------------------------------------- */
+#define ERR_SUCCESS 0
+#define ERR_ACCESS_DENIED 5
+#define ERR_INVALID_PARAMETER 87
+#define ERR_BAD_PATHNAME 161
+#define ERR_NO_MORE_ITEMS 259
+
+extern LONG WINAPI __aw_advapi32_RegOpenKeyExW(HKEY, const WCHAR *, DWORD, DWORD, HKEY *);
+extern LONG WINAPI __aw_advapi32_RegEnumKeyExW(HKEY, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *,
+                                               FILETIME *);
+extern LONG WINAPI __aw_advapi32_RegDeleteKeyW(HKEY, const WCHAR *);
+extern LONG WINAPI __aw_advapi32_RegCloseKey(HKEY);
+
+/* RegDeleteKey only removes a key with no subkeys, so the tree is removed depth first. */
+static LONG delete_tree(HKEY root, const WCHAR *path, int depth)
+{
+    if (depth > 32)
+        return ERR_ACCESS_DENIED;
+    HKEY key = NULL;
+    LONG rc = __aw_advapi32_RegOpenKeyExW(root, path, 0, 0x20006 /* READ | WRITE */, &key);
+    if (rc != ERR_SUCCESS)
+        return rc;
+    for (;;) {
+        WCHAR name[256];
+        DWORD cch = (DWORD)(sizeof name / sizeof *name);
+        rc = __aw_advapi32_RegEnumKeyExW(key, 0, name, &cch, NULL, NULL, NULL, NULL);
+        if (rc == ERR_NO_MORE_ITEMS)
+            break;
+        if (rc != ERR_SUCCESS) {
+            __aw_advapi32_RegCloseKey(key);
+            return rc;
+        }
+        size_t pl = aw_wcslen(path), nl = aw_wcslen(name);
+        if (pl + 1 + nl + 1 > MAX_PATH) {
+            __aw_advapi32_RegCloseKey(key);
+            return ERR_BAD_PATHNAME;
+        }
+        WCHAR joined[MAX_PATH + 2];
+        memcpy(joined, path, pl * sizeof(WCHAR));
+        if (pl && joined[pl - 1] != '\\')
+            joined[pl++] = '\\';
+        memcpy(joined + pl, name, (nl + 1) * sizeof(WCHAR));
+        rc = delete_tree(root, joined, depth + 1);
+        if (rc != ERR_SUCCESS) {
+            __aw_advapi32_RegCloseKey(key);
+            return rc;
+        }
+    }
+    __aw_advapi32_RegCloseKey(key);
+    return __aw_advapi32_RegDeleteKeyW(root, path);
+}
+
+API(shlwapi, LONG, SHDeleteKeyW, (HKEY root, const WCHAR *sub))
+{
+    if (!sub || !*sub) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return ERR_INVALID_PARAMETER;
+    }
+    HKEY key = NULL;
+    LONG rc = __aw_advapi32_RegOpenKeyExW(root, sub, 0, 0x20006, &key);
+    if (rc != ERR_SUCCESS)
+        return rc;
+    __aw_advapi32_RegCloseKey(key);
+    rc = delete_tree(root, sub, 0);
+    if (rc != ERR_SUCCESS)
+        aw_set_last_error(rc);
+    return rc;
+}

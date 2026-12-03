@@ -519,3 +519,159 @@ API(userenv, BOOL, GetUserProfileDirectoryW, (HANDLE token, WCHAR *path, DWORD *
     aw_set_last_error(5);
     return FALSE;
 }
+
+/* ======================================================================== */
+/* oleaut32: VariantChangeType (ordinal 12)                                  */
+/* ======================================================================== */
+#define DISP_E_OVERFLOW ((HRESULT)0x8002000Au)
+
+extern WCHAR *WINAPI __aw_oleaut32_SysAllocStringLen(const WCHAR *s, UINT n);
+
+static HRESULT vct_to_ld(const uint8_t *p, unsigned vt, long double *out)
+{
+    switch (vt) {
+    case VT_I1: *out = *(const int8_t *)(p + 8); return S_OK;
+    case VT_UI1: *out = *(const uint8_t *)(p + 8); return S_OK;
+    case VT_I2: *out = *(const int16_t *)(p + 8); return S_OK;
+    case VT_UI2: *out = *(const uint16_t *)(p + 8); return S_OK;
+    case VT_I4: case VT_INT: case VT_ERROR: *out = *(const int32_t *)(p + 8); return S_OK;
+    case VT_UI4: case VT_UINT: *out = *(const uint32_t *)(p + 8); return S_OK;
+    case VT_I8: *out = (long double)*(const int64_t *)(p + 8); return S_OK;
+    case VT_UI8: *out = (long double)*(const uint64_t *)(p + 8); return S_OK;
+    case VT_R4: *out = *(const float *)(p + 8); return S_OK;
+    case VT_R8: case VT_DATE: *out = *(const double *)(p + 8); return S_OK;
+    case VT_CY: *out = (long double)*(const int64_t *)(p + 8) / 10000.0L; return S_OK;
+    case VT_BOOL: *out = *(const int16_t *)(p + 8) ? -1 : 0; return S_OK;
+    case VT_BSTR: {
+        const WCHAR *s = *(const WCHAR *const *)(p + 8);
+        if (!s)
+            return DISP_E_TYPEMISMATCH;
+        char *u = aw_w2u(s, -1);
+        if (!u)
+            return E_OUTOFMEMORY;
+        char *end = NULL;
+        long double v = strtold(u, &end);
+        HRESULT hr = (end && end != u && !*end) ? S_OK : DISP_E_TYPEMISMATCH;
+        free(u);
+        if (hr == S_OK)
+            *out = v;
+        return hr;
+    }
+    default:
+        return DISP_E_TYPEMISMATCH;
+    }
+}
+
+static HRESULT vct_store_ld(uint8_t *p, unsigned vt, long double v)
+{
+    switch (vt) {
+    case VT_I1:
+        if (v < -128 || v > 127) return DISP_E_OVERFLOW;
+        *(int8_t *)(p + 8) = (int8_t)v;
+        return S_OK;
+    case VT_UI1:
+        if (v < 0 || v > 255) return DISP_E_OVERFLOW;
+        *(uint8_t *)(p + 8) = (uint8_t)v;
+        return S_OK;
+    case VT_I2:
+        if (v < -32768 || v > 32767) return DISP_E_OVERFLOW;
+        *(int16_t *)(p + 8) = (int16_t)v;
+        return S_OK;
+    case VT_UI2:
+        if (v < 0 || v > 65535) return DISP_E_OVERFLOW;
+        *(uint16_t *)(p + 8) = (uint16_t)v;
+        return S_OK;
+    case VT_I4: case VT_INT:
+        if (v < -2147483648.0L || v > 2147483647.0L) return DISP_E_OVERFLOW;
+        *(int32_t *)(p + 8) = (int32_t)v;
+        return S_OK;
+    case VT_UI4: case VT_UINT:
+        if (v < 0 || v > 4294967295.0L) return DISP_E_OVERFLOW;
+        *(uint32_t *)(p + 8) = (uint32_t)v;
+        return S_OK;
+    case VT_I8:
+        if (v < -9223372036854775808.0L || v >= 9223372036854775808.0L) return DISP_E_OVERFLOW;
+        *(int64_t *)(p + 8) = (int64_t)v;
+        return S_OK;
+    case VT_UI8:
+        if (v < 0 || v >= 18446744073709551616.0L) return DISP_E_OVERFLOW;
+        *(uint64_t *)(p + 8) = (uint64_t)v;
+        return S_OK;
+    case VT_R4:
+        if (v > 3.402823e38L || v < -3.402823e38L) return DISP_E_OVERFLOW;
+        *(float *)(p + 8) = (float)v;
+        return S_OK;
+    case VT_R8: case VT_DATE:
+        *(double *)(p + 8) = (double)v;
+        return S_OK;
+    case VT_BOOL:
+        *(int16_t *)(p + 8) = v != 0 ? -1 : 0; /* VARIANT_TRUE */
+        return S_OK;
+    default:
+        return DISP_E_TYPEMISMATCH;
+    }
+}
+
+static HRESULT vct_store_bstr(uint8_t *p, long double v)
+{
+    char tmp[64];
+    if (v == (long double)(int64_t)v && v > -9223372036854775808.0L && v < 9223372036854775808.0L)
+        snprintf(tmp, sizeof tmp, "%lld", (long long)v);
+    else
+        snprintf(tmp, sizeof tmp, "%.15g", (double)v);
+    WCHAR *w = aw_u2w(tmp, -1);
+    if (!w)
+        return E_OUTOFMEMORY;
+    WCHAR *b = __aw_oleaut32_SysAllocStringLen(w, (UINT)aw_wcslen(w));
+    free(w);
+    if (!b)
+        return E_OUTOFMEMORY;
+    *(WCHAR **)(p + 8) = b;
+    return S_OK;
+}
+
+API(oleaut32, HRESULT, VariantChangeType, (void *dest, const void *src, WORD flags, WORD vt))
+{
+    if (!dest || !src)
+        return E_INVALIDARG;
+    if (flags & ~0x2 /* VARIANT_NOUSEROVERRIDE is the only flag that applies here */)
+        return DISP_E_BADVARTYPE;
+    uint8_t *d = dest;
+    const uint8_t *s = src;
+    unsigned st = *(const uint16_t *)s & 0xFFF;
+    if (st & (VT_BYREF | VT_ARRAY | VT_VECTOR))
+        return DISP_E_TYPEMISMATCH;
+    uint8_t out[24];
+    memset(out, 0, sizeof out);
+    HRESULT hr = S_OK;
+    if ((unsigned)vt == st) {
+        memcpy(out, s, sizeof out); /* a same-type change copies the value */
+    } else if (vt == VT_EMPTY) {
+        ; /* dropping the value leaves an empty VARIANT */
+    } else if (st == VT_EMPTY) {
+        if (vt == VT_BSTR) {
+            WCHAR *b = __aw_oleaut32_SysAllocStringLen(NULL, 0);
+            if (!b)
+                return E_OUTOFMEMORY;
+            *(uint16_t *)out = VT_BSTR;
+            *(WCHAR **)(out + 8) = b;
+        } else {
+            long double zero = 0;
+            hr = vct_store_ld(out, vt, zero);
+        }
+    } else {
+        long double v;
+        hr = vct_to_ld(s, st, &v);
+        if (hr == S_OK) {
+            if (vt == VT_BSTR)
+                hr = vct_store_bstr(out, v);
+            else
+                hr = vct_store_ld(out, vt, v);
+        }
+    }
+    if (hr != S_OK)
+        return hr;
+    *(uint16_t *)out = (uint16_t)vt;
+    memcpy(d, out, sizeof out);
+    return S_OK;
+}

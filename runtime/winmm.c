@@ -734,3 +734,45 @@ API(winmm, UINT, waveInGetErrorTextW, (UINT err, WCHAR *text, UINT cch))
 {
     return __aw_winmm_waveOutGetErrorTextW(err, text, cch);
 }
+
+/* WAVEOUTCAPSA: the same record as the wide one with a 32-byte ANSI product name. */
+typedef struct {
+    WORD wMid, wPid;
+    UINT vDriverVersion;
+    char szPname[32];
+    DWORD dwFormats;
+    WORD wChannels, wReserved1;
+    DWORD dwSupport;
+} WAVEOUTCAPSA_;
+
+API(winmm, UINT, waveOutGetDevCapsA, (UINT_PTR id, WAVEOUTCAPSA_ *caps, UINT size))
+{
+    if (!caps || !size)
+        return MMSYSERR_INVALPARAM;
+    WAVEOUTCAPSW_ w;
+    UINT rc = __aw_winmm_waveOutGetDevCapsW(id, &w, sizeof w);
+    if (rc)
+        return rc;
+    WAVEOUTCAPSA_ a;
+    memset(&a, 0, sizeof a);
+    a.wMid = w.wMid;
+    a.wPid = w.wPid;
+    a.vDriverVersion = w.vDriverVersion;
+    for (int i = 0; i < 31 && w.szPname[i]; i++)
+        a.szPname[i] = (char)(w.szPname[i] < 0x80 ? w.szPname[i] : '?');
+    a.dwFormats = w.dwFormats;
+    a.wChannels = w.wChannels;
+    a.wReserved1 = w.wReserved1;
+    a.dwSupport = w.dwSupport;
+    memcpy(caps, &a, size < sizeof a ? size : sizeof a);
+    return MMSYSERR_NOERROR;
+}
+
+/* waveInGetNumDevs() is 0, so the ANSI form reports the same bad device id as the wide one. */
+API(winmm, UINT, waveInGetDevCapsA, (UINT_PTR id, void *caps, UINT size))
+{
+    (void)id;
+    (void)caps;
+    (void)size;
+    return MMSYSERR_BADDEVICEID;
+}

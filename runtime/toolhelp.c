@@ -10,6 +10,7 @@
 
 #define TH32CS_SNAPPROCESS 0x00000002u
 #define TH32CS_SNAPMODULE 0x00000008u
+#define TH32CS_SNAPTHREAD 0x00000004u
 #define ERR_INVALID_HANDLE 6
 #define ERR_NO_MORE_FILES 18
 #define ERR_INSUFFICIENT_BUFFER 122
@@ -83,6 +84,55 @@ static void read_name(struct procinfo *pi)
     fclose(f);
 }
 
+/* ---- thread snapshots: the threads the kernel has for each process ---------------------- */
+/* One allocation holds the cursor and the entries, so the H_SNAP close path (free of *ext)
+ * releases everything. */
+struct thsnap {
+    DWORD n, pos;
+    struct {
+        DWORD tid, pid;
+    } v[];
+};
+
+static struct thsnap *thread_snapshot(void)
+{
+    struct thsnap *s = calloc(1, sizeof *s);
+    if (!s)
+        return NULL;
+    DIR *d = opendir("/proc");
+    if (!d)
+        return s;
+    struct dirent *pe;
+    while ((pe = readdir(d))) {
+        if (!numeric(pe->d_name))
+            continue;
+        char path[300];
+        snprintf(path, sizeof path, "/proc/%s/task", pe->d_name);
+        DIR *td = opendir(path);
+        if (!td)
+            continue;
+        DWORD pid = (DWORD)strtoul(pe->d_name, NULL, 10);
+        struct dirent *te;
+        while ((te = readdir(td))) {
+            if (!numeric(te->d_name))
+                continue;
+            struct thsnap *n = realloc(s, sizeof *s + (s->n + 1) * sizeof s->v[0]);
+            if (!n) {
+                closedir(td);
+                closedir(d);
+                return s;
+            }
+            s = n;
+            s->v[s->n].tid = (DWORD)strtoul(te->d_name, NULL, 10);
+            s->v[s->n].pid = pid;
+            s->n++;
+        }
+        closedir(td);
+    }
+    closedir(d);
+    return s;
+}
+
 static struct procsnap *process_snapshot(void)
 {
     struct procsnap *s = calloc(1, sizeof *s);
@@ -125,6 +175,23 @@ API(kernel32, HANDLE, CreateToolhelp32Snapshot, (DWORD flags, DWORD pid))
         HANDLE h = aw_handle_alloc(H_SNAP, o);
         if (!h) {
             free(s->v);
+            free(s);
+            free(o);
+            return INVALID_HANDLE_VALUE;
+        }
+        aw_set_last_error(0);
+        return h;
+    }
+    if (flags & TH32CS_SNAPTHREAD) {
+        struct thsnap *s = thread_snapshot();
+        if (!s) {
+            aw_set_last_error(8);
+            return INVALID_HANDLE_VALUE;
+        }
+        aw_object *o = aw_object_new(H_SNAP);
+        *aw_obj_ext(o) = s;
+        HANDLE h = aw_handle_alloc(H_SNAP, o);
+        if (!h) {
             free(s);
             free(o);
             return INVALID_HANDLE_VALUE;
@@ -297,4 +364,61 @@ API(kernel32, BOOL, Process32FirstW, (HANDLE snap, PROCESSENTRY32W_L2 *e))
 API(kernel32, BOOL, Process32NextW, (HANDLE snap, PROCESSENTRY32W_L2 *e))
 {
     return proc_next(snap, e ? e->dwSize : 0, sizeof(PROCESSENTRY32W_L2), e, e ? e->szExeFile : NULL, NULL);
+}
+
+/* ---- THREADENTRY32 --------------------------------------------------------------------- */
+typedef struct {
+    DWORD dwSize, cntUsage, th32ThreadID, th32OwnerProcessID;
+    LONG tpBasePri, tpDeltaPri, dwFlags;
+} THREADENTRY32_L;
+_Static_assert(sizeof(THREADENTRY32_L) == 28, "THREADENTRY32 layout");
+
+static struct thsnap *thr_snap_get(HANDLE h)
+{
+    aw_object *o = aw_handle_get(h, H_SNAP);
+    return o ? *aw_obj_ext(o) : NULL;
+}
+
+/* Both calls walk the same list; `pos` is the cursor the caller advances by iterating. */
+static BOOL thread_next(struct thsnap *s, DWORD size, THREADENTRY32_L *e)
+{
+    if (size < sizeof *e || !e) {
+        aw_set_last_error(ERR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (s->pos >= s->n) {
+        aw_set_last_error(ERR_NO_MORE_FILES);
+        return FALSE;
+    }
+    DWORD tid = s->v[s->pos].tid, pid = s->v[s->pos].pid;
+    s->pos++;
+    DWORD keep = e->dwSize;
+    memset(e, 0, sizeof *e);
+    e->dwSize = keep;
+    e->cntUsage = 1;
+    e->th32ThreadID = tid;
+    e->th32OwnerProcessID = pid;
+    e->tpBasePri = 8; /* NORMAL_PRIORITY_CLASS base priority, as the process entries report */
+    return TRUE;
+}
+
+API(kernel32, BOOL, Thread32First, (HANDLE snap, THREADENTRY32_L *e))
+{
+    struct thsnap *s = thr_snap_get(snap);
+    if (!s) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return FALSE;
+    }
+    s->pos = 0;
+    return thread_next(s, e ? e->dwSize : 0, e);
+}
+
+API(kernel32, BOOL, Thread32Next, (HANDLE snap, THREADENTRY32_L *e))
+{
+    struct thsnap *s = thr_snap_get(snap);
+    if (!s) {
+        aw_set_last_error(ERR_INVALID_HANDLE);
+        return FALSE;
+    }
+    return thread_next(s, e ? e->dwSize : 0, e);
 }

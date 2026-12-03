@@ -357,3 +357,43 @@ API(crypt32, BOOL, CryptDecodeObjectEx,
     aw_set_last_error(50); /* ERROR_NOT_SUPPORTED: no ASN.1 decoder */
     return FALSE;
 }
+
+/* ---- adding encoded certificates and verifying a chain policy ---------------------------- */
+/* Certificates are never parsed (no ASN.1 decoder here), so an encoded certificate cannot be
+ * turned into a context and put in the store: the call fails with the documented "not supported"
+ * error instead of accepting data it would then not hand back. */
+#define E_NOT_SUPPORTED_HR ((HRESULT)0x80070032u) /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) */
+
+API(crypt32, BOOL, CertAddEncodedCertificateToStore,
+    (void *store, DWORD type, const BYTE *data, DWORD cb, DWORD disposition, void **out))
+{
+    (void)type;
+    (void)data;
+    (void)cb;
+    (void)disposition;
+    if (out)
+        *out = NULL;
+    if (!store || !data || !cb) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    aw_set_last_error(E_NOT_SUPPORTED_HR);
+    return FALSE;
+}
+
+/* CERT_CHAIN_POLICY_STATUS is {DWORD cbSize; DWORD dwError; LPVOID pChainContext; ...}; the
+ * documented failure for a chain that could not be built leaves it zeroed. */
+API(crypt32, BOOL, CertVerifyCertificateChainPolicy, (const char *policy, void *chain, const void *params,
+                                                     void *status))
+{
+    (void)chain;
+    (void)params;
+    if (status)
+        memset(status, 0, 8 + 2 * sizeof(void *));
+    if (!policy) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    aw_set_last_error(CRYPT_E_NOT_FOUND); /* no chain exists to verify a policy against */
+    return FALSE;
+}

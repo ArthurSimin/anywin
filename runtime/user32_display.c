@@ -3,6 +3,7 @@
  * The X11 screen is reported as one active display path: a source (the desktop) and one target
  * (the monitor) at the current root-window size and 60 Hz. The alternate-mode and clone arrays are
  * empty. Device-info queries answer with the same single display's names and preferred mode. */
+#include "user32_int.h"
 #include "aw.h"
 #include "gui.h"
 
@@ -216,4 +217,69 @@ API(user32, LONG, DisplayConfigGetDeviceInfo, (void *info))
     default:
         return (aw_set_last_error(ERR_INVALID_PARAMETER), ERR_INVALID_PARAMETER);
     }
+}
+
+/* ====================================================================== */
+/* ANSI forms of the display enumeration                                  */
+/* ====================================================================== */
+extern BOOL WINAPI __aw_user32_EnumDisplaySettingsW(const WCHAR *dev, DWORD mode, DEVMODEW *dm);
+
+static void ws_to_a(char *dst, size_t cap, const WCHAR *src)
+{
+    size_t i = 0;
+    for (; src[i] && i + 1 < cap; i++)
+        dst[i] = src[i] < 0x80 ? (char)src[i] : '?';
+    dst[i] = 0;
+}
+
+API(user32, BOOL, EnumDisplaySettingsA, (const char *dev, DWORD mode, DEVMODEA *dm))
+{
+    if (!dm) {
+        aw_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    WCHAR wdev[64];
+    const WCHAR *wd = NULL;
+    if (dev && *dev) {
+        int n = aw_u2w_buf(dev, -1, wdev, 63);
+        wdev[n] = 0;
+        wd = wdev;
+    }
+    DEVMODEW w;
+    memset(&w, 0, sizeof w);
+    w.dmSize = sizeof w;
+    if (!__aw_user32_EnumDisplaySettingsW(wd, mode, &w))
+        return FALSE;
+    memset(dm, 0, sizeof *dm);
+    ws_to_a((char *)dm->dmDeviceName, sizeof dm->dmDeviceName, w.dmDeviceName);
+    dm->dmSpecVersion = w.dmSpecVersion;
+    dm->dmDriverVersion = w.dmDriverVersion;
+    dm->dmSize = sizeof *dm;
+    dm->dmDriverExtra = w.dmDriverExtra;
+    dm->dmFields = w.dmFields;
+    dm->dmPositionX = w.dmPositionX;
+    dm->dmPositionY = w.dmPositionY;
+    dm->dmDisplayOrientation = w.dmDisplayOrientation;
+    dm->dmDisplayFixedOutput = w.dmDisplayFixedOutput;
+    dm->dmColor = w.dmColor;
+    dm->dmDuplex = w.dmDuplex;
+    dm->dmYResolution = w.dmYResolution;
+    dm->dmTTOption = w.dmTTOption;
+    dm->dmCollate = w.dmCollate;
+    ws_to_a((char *)dm->dmFormName, sizeof dm->dmFormName, w.dmFormName);
+    dm->dmLogPixels = w.dmLogPixels;
+    dm->dmBitsPerPel = w.dmBitsPerPel;
+    dm->dmPelsWidth = w.dmPelsWidth;
+    dm->dmPelsHeight = w.dmPelsHeight;
+    dm->dmDisplayFlags = w.dmDisplayFlags;
+    dm->dmDisplayFrequency = w.dmDisplayFrequency;
+    dm->dmICMMethod = w.dmICMMethod;
+    dm->dmICMIntent = w.dmICMIntent;
+    dm->dmMediaType = w.dmMediaType;
+    dm->dmDitherType = w.dmDitherType;
+    dm->dmReserved1 = w.dmReserved1;
+    dm->dmReserved2 = w.dmReserved2;
+    dm->dmPanningWidth = w.dmPanningWidth;
+    dm->dmPanningHeight = w.dmPanningHeight;
+    return TRUE;
 }
