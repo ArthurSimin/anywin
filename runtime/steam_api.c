@@ -324,10 +324,12 @@ static unsigned int read_appid(char *err, size_t errlen)
         unsigned int v = (unsigned int)strtoul(buf, NULL, 10);
         if (v)
             return v;
-        snprintf(err, errlen, "steam_appid.txt does not contain an app id");
+        if (err)
+            snprintf(err, errlen, "steam_appid.txt does not contain an app id");
         return 0;
     }
-    snprintf(err, errlen, "steam_appid.txt is missing and SteamAppId is not set");
+    if (err)
+        snprintf(err, errlen, "steam_appid.txt is missing and SteamAppId is not set");
     return 0;
 }
 

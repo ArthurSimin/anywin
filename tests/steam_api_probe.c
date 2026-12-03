@@ -109,6 +109,8 @@ int main(int argc, char **argv)
         return fails ? 1 : 0;
     }
     if (!strcmp(mode, "noappid")) {
+        /* The real DLL accepts a NULL error buffer; GD passes one, and writing through it crashed. */
+        check("a NULL error buffer is accepted", init(gd_versions, NULL) == 1);
         check("a missing app id fails init", rc == 1);
         check("the error names steam_appid.txt", strstr(err, "steam_appid.txt") != NULL);
         return fails ? 1 : 0;
