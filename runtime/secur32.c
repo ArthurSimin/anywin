@@ -218,8 +218,10 @@ static void ossl_once(void)
     OPT(crypto_lib, X509_VERIFY_PARAM_set1_ip_asc);
     REQ(ssl_lib, SSL_get_verify_result);
     OPT(ssl_lib, SSL_set_alpn_protos);
-    OPT(ssl_lib, SSL_get0_alpn_selected);
-    OPT(ssl_lib, SSL_version);
+    /* Required, not optional: the post-handshake per-ALPN version check must always run, so a
+     * missing getter leaves TLS unavailable instead of silently skipping a scoped rule. */
+    REQ(ssl_lib, SSL_get0_alpn_selected);
+    REQ(ssl_lib, SSL_version);
     REQ(crypto_lib, BIO_new);
     REQ(crypto_lib, BIO_s_mem);
     REQ(crypto_lib, BIO_new_mem_buf);
@@ -296,7 +298,6 @@ typedef struct {
      * sequence numbers. */
     unsigned char *pending;
     int pending_len, pending_data_len;
-    unsigned char plain[TLS_MAX_PLAIN + 64];
 } schannel_ctx;
 
 /* Full-string equality, case-insensitively (ASCII). A package name is matched whole: a name that
@@ -546,6 +547,7 @@ static schannel_ctx *new_context(schannel_cred *cr, const char *host, int verify
         free(c);
         return NULL;
     }
+    c->cred = cr;
     c->ssl = g_ossl.SSL_new(cr->ctx);
     c->wbio = g_ossl.BIO_new(g_ossl.BIO_s_mem());
     if (!c->ssl || !c->wbio) {
@@ -595,8 +597,8 @@ static schannel_ctx *new_context(schannel_cred *cr, const char *host, int verify
             g_ossl.SSL_ctrl(c->ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, (void *)host);
         /* Chain validation alone accepts a trusted certificate for any name, so a requested
          * identity check that cannot be installed is a failure, not a fallback. A DNS name is checked
-         * by SSL_set1_host; an IP literal against the certificate's iPAddress SAN, which
-         * SSL_set1_host does not match (X509_VERIFY_PARAM_set1_ip_asc does). */
+         * by SSL_set1_host; an IP literal against the certificate's iPAddress SAN through
+         * X509_VERIFY_PARAM_set1_ip_asc on the verify parameter. */
         if (cr->verify_peer && verify_host) {
             int ok;
             if (looks_like_ip(host)) {
@@ -778,13 +780,11 @@ API(secur32, LONG, InitializeSecurityContextA,
     (void)target_data_rep;
     (void)reserved2;
     schannel_cred *cr = cred_from(cred);
-    if (!cr)
-        return SEC_E_INVALID_HANDLE;
-
     schannel_ctx *c = ctx_from(ctx_in);
+
     SecBufferDesc *in = input, *out = output;
     if (!c) {
-        if (!ctx_out)
+        if (!cr || !ctx_out)
             return SEC_E_INVALID_HANDLE;
         const unsigned char *alpn = NULL;
         unsigned int alpn_len = 0;
@@ -806,6 +806,10 @@ API(secur32, LONG, InitializeSecurityContextA,
         if (!c)
             return unsupported ? SEC_E_UNSUPPORTED_FUNCTION : SEC_E_INTERNAL_ERROR;
         set_handle(ctx_out, c, CTX_MAGIC);
+    } else if (!cr) {
+        /* Schannel permits a NULL phCredential once the context exists: the continuation uses the
+         * credential the context was created with. */
+        cr = c->cred;
     }
 
     int allocate = (req_flags & ISC_REQ_ALLOCATE_MEMORY) != 0;
@@ -857,21 +861,19 @@ API(secur32, LONG, InitializeSecurityContextA,
         /* OpenSSL has one version range per connection, so a per-ALPN restriction is only knowable
          * once the server has selected an ALPN: reject a negotiated version that the selected
          * ALPN's rules (or the global entry) forbid. With no ALPN only the global entries applied. */
-        if (g_ossl.SSL_get0_alpn_selected && g_ossl.SSL_version) {
-            const unsigned char *sel = NULL;
-            unsigned int sel_len = 0;
-            g_ossl.SSL_get0_alpn_selected(c->ssl, &sel, &sel_len);
-            int ver = g_ossl.SSL_version(c->ssl);
-            DWORD bit = ver == TLS1_3_VERSION  ? SP_PROT_TLS1_3_CLIENT
-                        : ver == TLS1_2_VERSION ? SP_PROT_TLS1_2_CLIENT
-                                                : 0;
-            if (sel && sel_len && sel_len < SCH_CRED_ALPN_NAME && bit) {
-                char name[SCH_CRED_ALPN_NAME];
-                memcpy(name, sel, sel_len);
-                name[sel_len] = 0;
-                if ((cr->global_disabled & bit) || alpn_forbids(cr, name, bit))
-                    rc = SEC_E_ILLEGAL_MESSAGE;
-            }
+        const unsigned char *sel = NULL;
+        unsigned int sel_len = 0;
+        g_ossl.SSL_get0_alpn_selected(c->ssl, &sel, &sel_len);
+        int ver = g_ossl.SSL_version(c->ssl);
+        DWORD bit = ver == TLS1_3_VERSION  ? SP_PROT_TLS1_3_CLIENT
+                    : ver == TLS1_2_VERSION ? SP_PROT_TLS1_2_CLIENT
+                                            : 0;
+        if (sel && sel_len && sel_len < SCH_CRED_ALPN_NAME && bit) {
+            char name[SCH_CRED_ALPN_NAME];
+            memcpy(name, sel, sel_len);
+            name[sel_len] = 0;
+            if ((cr->global_disabled & bit) || alpn_forbids(cr, name, bit))
+                rc = SEC_E_ILLEGAL_MESSAGE;
         }
     } else {
         int e = g_ossl.SSL_get_error(c->ssl, r);
@@ -1181,13 +1183,16 @@ API(secur32, LONG, DecryptMessage, (void *ctx, void *message, DWORD seq, DWORD *
     bio_soft_eof(rbio);
     g_ossl.SSL_set0_rbio(c->ssl, rbio);
     c->rbio = rbio;
-    int n = g_ossl.SSL_read(c->ssl, c->plain, sizeof c->plain);
+    /* Schannel decrypts in place: the plaintext goes into the caller's input buffer, so a caller
+     * that keeps the returned DATA pointer keeps its own copy rather than a shared scratch buffer.
+     * new_len is the room from base to the end of the input buffer, so OpenSSL cannot overrun it. */
+    int n = g_ossl.SSL_read(c->ssl, base, new_len);
     int pending = (int)g_ossl.BIO_ctrl(rbio, BIO_CTRL_PENDING, 0, NULL);
     int consumed = c->fed + (usable - pending);
 
     if (n > 0) {
         m->pBuffers[1].BufferType = SECBUFFER_DATA;
-        m->pBuffers[1].pvBuffer = c->plain;
+        m->pBuffers[1].pvBuffer = base;
         m->pBuffers[1].cbBuffer = (DWORD)n;
         int extra = (int)in_len - consumed;
         if (extra > 0) {

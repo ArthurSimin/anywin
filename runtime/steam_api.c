@@ -193,7 +193,7 @@ static unsigned char *emit_sret_thunk(unsigned char *p, unsigned slot)
     EMIT(0x48, 0x81, 0xec, 0xb8, 0x00, 0x00, 0x00); /* sub rsp,0xb8 */
     EMIT(0x48, 0x89, 0x14, 0x24);                   /* mov [rsp],rdx      hidden result pointer */
     EMIT(0x48, 0x89, 0x7c, 0x24, 0x08);             /* mov [rsp+8],rdi    Windows callee-saved */
-    EMIT(0x48, 0x89, 0x74, 0x24, 0xb0);             /* mov [rsp+0xb0],rsi Windows callee-saved */
+    EMIT(0x48, 0x89, 0xb4, 0x24, 0xb0, 0x00, 0x00, 0x00); /* mov [rsp+0xb0],rsi Windows callee-saved */
     for (int r = 6; r < 16; r++)
         p = emit_xmm_mem(p, 1, r, 0x10 + 16 * (uint32_t)(r - 6)); /* movdqu [rsp+..],xmm */
     /* The shim holds the native object at +8; its own vtable at +0 is the wrapped table this thunk
@@ -210,7 +210,7 @@ static unsigned char *emit_sret_thunk(unsigned char *p, unsigned slot)
     EMIT(0x48, 0x89, 0xd0);       /* mov rax,rdx       return the buffer, as MSVC does */
     for (int r = 6; r < 16; r++)
         p = emit_xmm_mem(p, 0, r, 0x10 + 16 * (uint32_t)(r - 6)); /* movdqu xmm,[rsp+..] */
-    EMIT(0x48, 0x8b, 0x74, 0x24, 0xb0);             /* mov rsi,[rsp+0xb0] */
+    EMIT(0x48, 0x8b, 0xb4, 0x24, 0xb0, 0x00, 0x00, 0x00); /* mov rsi,[rsp+0xb0] */
     EMIT(0x48, 0x8b, 0x7c, 0x24, 0x08);             /* mov rdi,[rsp+8] */
     EMIT(0x48, 0x81, 0xc4, 0xb8, 0x00, 0x00, 0x00); /* add rsp,0xb8 */
     EMIT(0xc3);                   /* ret */

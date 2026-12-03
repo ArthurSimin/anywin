@@ -34,7 +34,7 @@ x86_64-w64-mingw32-gcc -O1 -Wall -o "$work/schannel_probe.exe" "$root/tests/scha
     --bundle "$work/libssl-3-x64.dll" --bundle "$work/libcrypto-3-x64.dll" \
     >"$work/relink.log" 2>&1 || { echo "schannel: relink failed (log: $work/relink.log)"; exit 1; }
 
-file "$work/schannel_probe" | grep -q "statically linked" \
+file -b "$work/schannel_probe" | grep -q "statically linked" \
     || { echo "schannel: the probe is not a static ELF"; exit 1; }
 timeout 60 "$work/schannel_probe" >"$work/run.log" 2>&1
 rc=$?

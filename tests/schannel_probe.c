@@ -253,6 +253,34 @@ int main(void)
               !memcmp(alpn.ProtocolId, "http/1.1", 8),
           "ALPN reports http/1.1");
 
+    /* Schannel allows phCredential to be NULL on a continuation call: the provider must reuse the
+     * credential the context was created with. A NULL credential with no context is still refused. */
+    CtxtHandle nctx;
+    memset(&nctx, 0, sizeof nctx);
+    set_buf(&tok, SECBUFFER_EMPTY, NULL, 0);
+    out.pBuffers = &tok;
+    CHECKHR(t->InitializeSecurityContextW(&cred, NULL, (SEC_WCHAR *)L"example.com",
+                                          ISC_REQ_ALLOCATE_MEMORY, 0, SECURITY_NATIVE_DREP, NULL, 0, &nctx,
+                                          &out, &attrs, &exp2),
+            SEC_I_CONTINUE_NEEDED, "ISC opens a context for the null-credential continuation");
+    if (tok.pvBuffer)
+        t->FreeContextBuffer(tok.pvBuffer);
+    set_buf(&tok, SECBUFFER_EMPTY, NULL, 0);
+    out.pBuffers = &tok;
+    CHECKHR(t->InitializeSecurityContextW(NULL, &nctx, (SEC_WCHAR *)L"example.com",
+                                          ISC_REQ_ALLOCATE_MEMORY, 0, SECURITY_NATIVE_DREP, &in_desc, 0, &nctx,
+                                          &out, &attrs, &exp2),
+            SEC_E_OK, "ISC continues the handshake with a NULL credential");
+    if (tok.pvBuffer)
+        t->FreeContextBuffer(tok.pvBuffer);
+    CtxtHandle nullctx;
+    memset(&nullctx, 0, sizeof nullctx);
+    CHECKHR(t->InitializeSecurityContextW(NULL, NULL, (SEC_WCHAR *)L"example.com",
+                                          ISC_REQ_ALLOCATE_MEMORY, 0, SECURITY_NATIVE_DREP, NULL, 0, &nullctx,
+                                          &out, &attrs, &exp2),
+            SEC_E_INVALID_HANDLE, "a NULL credential with no context is refused");
+    CHECKHR(t->DeleteSecurityContext(&nctx), SEC_E_OK, "DeleteSecurityContext (null continuation)");
+
     int (*alpn_offered)(void) = (int (*)(void))(void *)GetProcAddress(ssl_lib, "fake_alpn_offered");
     CHECK(alpn_offered && alpn_offered() == 1, "the fake recorded one http/1.1 ALPN offer");
 
@@ -361,17 +389,18 @@ int main(void)
     t->FreeCredentialsHandle(&global_cred);
 
     /* An IP-literal target skips SNI and takes the identity check through the verification
-     * parameter (SSL_set1_host matches DNS names, not iPAddress SANs). IPv6 takes the same path. */
+     * parameter (X509_VERIFY_PARAM_set1_ip_asc), not SSL_set1_host. IPv6 takes the same path. */
     CtxtHandle ipctx;
     memset(&ipctx, 0, sizeof ipctx);
     set_buf(&tok, SECBUFFER_EMPTY, NULL, 0);
     out.pBuffers = &tok;
+    /* Cleared before the call so the assertion measures this call's setter use, not an earlier one. */
+    if (fake_last_host)
+        fake_last_host[0] = 0;
     CHECKHR(t->InitializeSecurityContextW(&cred, NULL, (SEC_WCHAR *)L"127.0.0.1",
                                           ISC_REQ_ALLOCATE_MEMORY, 0, SECURITY_NATIVE_DREP, NULL, 0,
                                           &ipctx, &out, &attrs, &exp2),
             SEC_I_CONTINUE_NEEDED, "ISC opens a context with an IPv4-literal target");
-    if (fake_last_host)
-        fake_last_host[0] = 0;
     CHECK(fake_last_ip && !strcmp(fake_last_ip, "127.0.0.1"),
           "the IPv4-literal target goes through X509_VERIFY_PARAM_set1_ip_asc");
     CHECK(fake_last_host && fake_last_host[0] == 0,

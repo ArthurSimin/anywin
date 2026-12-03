@@ -217,6 +217,22 @@ static void flags_forget(SOCKET s)
     pthread_mutex_unlock(&g_sock_flags_lock);
 }
 
+/* The socket accept returns has the listening socket's properties, SO_EXCLUSIVEADDRUSE included:
+ * Windows keeps the port reserved while the accepted connection is alive. Copy the tracked flag to
+ * the new descriptor. The entries stay independently owned (closesocket drops each), and the
+ * accepted socket is already bound, so no kernel option changes. */
+static void flags_inherit_exclusive(SOCKET dst, SOCKET src)
+{
+    pthread_mutex_lock(&g_sock_flags_lock);
+    sock_flags *se = flags_find_locked(src, 0, NULL);
+    if (se && se->excl) {
+        sock_flags *de = flags_find_locked(dst, 1, NULL);
+        if (de)
+            de->excl = 1;
+    }
+    pthread_mutex_unlock(&g_sock_flags_lock);
+}
+
 API(ws2_32, int, closesocket, (SOCKET s))
 {
     ws_async_forget((int)s);
@@ -267,6 +283,7 @@ API(ws2_32, SOCKET, accept, (SOCKET s, void *addr, int *addrlen))
     /* as on Windows, the accepted socket starts non-blocking when the listener is */
     if (fcntl((int)s, F_GETFL) & O_NONBLOCK)
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    flags_inherit_exclusive((SOCKET)fd, s);
     ws_async_accepted((int)s);
     if (addr && addrlen) {
         int n = (int)sl < *addrlen ? (int)sl : *addrlen;

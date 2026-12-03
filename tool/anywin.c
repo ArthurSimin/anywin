@@ -663,6 +663,25 @@ static int lookup_dep(int from, const char *dll, char **pathp)
     return find_loaded(dll); /* e.g. --bundle FILE from outside the search folders */
 }
 
+/* Steam is opt-in: steamclient.so exists only as a host shared library, so reaching the running
+ * client needs a dynamic ELF, but a reference to steam_api64 must not force that by itself.
+ * Without --steam the bridge reports that Steam is unavailable and the rest of the program keeps
+ * working in a static ELF. Called for a dependency name and for a resolved forwarder target, so a
+ * DLL that forwards to steam_api64 arms the bridge too. */
+static void note_steam(const char *name)
+{
+    if (!opt_steam)
+        return;
+    const char *ns = aw_normalize_module(name);
+    if (strcmp(ns, "steam_api64") && strcmp(ns, "steam_api"))
+        return;
+    saw_steam = 1;
+    if (!needs_dynamic) {
+        needs_dynamic = 1;
+        needs_dynamic_why = strdup("--steam");
+    }
+}
+
 /* embedded module for an import/reference of module `from` by name, or -1 when it is
  * system or unknown */
 static int want_dll(int from, const char *dll, int why)
@@ -677,17 +696,7 @@ static int want_dll(int from, const char *dll, int why)
             needs_dynamic = 1;
             needs_dynamic_why = strdup(dll);
         }
-    /* Steam is opt-in: steamclient.so exists only as a host shared library, so reaching the
-     * running client needs a dynamic ELF, but an import of steam_api64 must not force that by
-     * itself. Without --steam the bridge reports that Steam is unavailable and the rest of the
-     * program keeps working in a static ELF. */
-    if (opt_steam && (!strcmp(ns, "steam_api64") || !strcmp(ns, "steam_api"))) {
-        saw_steam = 1;
-        if (!needs_dynamic) {
-            needs_dynamic = 1;
-            needs_dynamic_why = strdup("--steam");
-        }
-    }
+    note_steam(dll);
     char *path;
     int i = lookup_dep(from, dll, &path);
     if (i >= 0)
@@ -888,6 +897,7 @@ static void chase(int t, const char *fname, int ord, Import *out, int depth)
             return;
         }
         if (is_system_dll(dll)) {
+            note_steam(dll); /* a forwarder to steam_api64 arms the bridge; it has no ".dll" text */
             char ns[256];
             snprintf(ns, sizeof ns, "%s", aw_normalize_module(dll));
             const char *name = fn ? fn : aw_ordinal_name(ns, fo);
@@ -1589,6 +1599,11 @@ int main(int argc, char **argv)
                         left);
         }
     } else {
+        /* --no-dlls skips dependency discovery, but the bridge must still arm when the EXE
+         * itself imports steam_api64; its import table is already parsed, so record it here
+         * instead of pulling in every dependency. */
+        for (int k = 0; k < mods[0].ndlls; k++)
+            note_steam(mods[0].dlls[k]);
         resolve_all();
     }
     compute_deps(); /* module indices only: the static set guides plan_bases */

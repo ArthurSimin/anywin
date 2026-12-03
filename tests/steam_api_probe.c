@@ -85,6 +85,28 @@ static void test_cb_shutdown(void *self, void *param)
 static void *test_cb_vt[3] = {(void *)test_cb_run, 0, 0};
 static void *test_cb_shutdown_vt[3] = {(void *)test_cb_shutdown, 0, 0};
 
+/* The bridge's CSteamID hidden-return thunk must preserve RSI, which the Windows x64 ABI makes
+ * callee-saved. A sentinel loaded into RSI around the GetSteamID call catches a thunk that saves it
+ * to the wrong frame slot, where the native method overwrites it. The asm supplies the MSVC member
+ * register state (this in rcx, result buffer in rdx), exactly as the direct call below does. */
+static int getsteamid_preserves_rsi(void *iface, unsigned long long *out)
+{
+    void *fnv = (void *)(*(void ***)iface)[2];
+    unsigned char ok;
+    __asm__ volatile("movq %[fn], %%r11\n\t"
+                     "movq %[iface], %%rcx\n\t"
+                     "movq %[out], %%rdx\n\t"
+                     "movl $0x1234abcd, %%esi\n\t"
+                     "callq *%%r11\n\t"
+                     "cmpl $0x1234abcd, %%esi\n\t"
+                     "sete %[ok]\n\t"
+                     : [ok] "=q"(ok)
+                     : [fn] "m"(fnv), [iface] "m"(iface), [out] "m"(out)
+                     : "rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "xmm0", "xmm1",
+                       "xmm2", "xmm3", "xmm4", "xmm5", "memory");
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "fake";
@@ -177,6 +199,7 @@ int main(int argc, char **argv)
      * MSVC-compiled game produces. */
     unsigned long long steamid = 0;
     ((void (*)(void *, unsigned long long *))(*(void ***)user)[2])(user, &steamid);
+    int rsi_ok = getsteamid_preserves_rsi(user, &steamid);
     int subscribed = ((unsigned char (*)(void *))(*(void ***)apps)[0])(apps);
     int subscribed_app = ((unsigned char (*)(void *, unsigned int))(*(void ***)apps)[6])(apps, 322170);
     int dlc = ((unsigned char (*)(void *, unsigned int))(*(void ***)apps)[7])(apps, 322170);
@@ -186,6 +209,7 @@ int main(int argc, char **argv)
            "logged_on=%d\nsteamid=%llu\nsubscribed=%d\nsubscribed_app=%d\ndlc=%d\ninstalled=%d\n",
            appid, server_time, universe, country ? country : "(null)", language ? language : "(null)",
            persona ? persona : "(null)", logged_on, steamid, subscribed, subscribed_app, dlc, installed);
+    check("GetSteamID preserves RSI across the hidden-return thunk", rsi_ok);
 
     if (!strcmp(mode, "fake")) {
         unsigned int fake_want = argc > 2 ? (unsigned int)strtoul(argv[2], NULL, 10) : 424242;
