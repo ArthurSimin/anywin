@@ -36,6 +36,7 @@ int aw_apc_run(DWORD tid);                /* run queued APCs; none can be queued
 
 /* ---- kernel32.c services --------------------------------------------- */
 extern char aw_exe_unix[4096], aw_exe_win[4096];
+char *aw_exe_unix_path(const char *win);  /* Unix path to exec; the own exe's Windows name -> aw_exe_unix */
 extern char aw_curdir_win[4096];          /* current directory as a Windows path, taken at startup */
 void aw_init_environment(void);
 HANDLE aw_std_handle(int which);          /* 0 in, 1 out, 2 err */
@@ -47,6 +48,32 @@ void aw_obj_set_finished(aw_object *o, DWORD code);
 DWORD aw_obj_exit_code(aw_object *o);
 int aw_obj_finished(aw_object *o);
 HANDLE aw_current_thread_handle(void);
+
+/* ---- sync.c: priority classes and levels as nice values (see "priorities" there) ---- */
+#define AW_IDLE_PRIORITY_CLASS 0x00000040u
+#define AW_BELOW_NORMAL_PRIORITY_CLASS 0x00004000u
+#define AW_NORMAL_PRIORITY_CLASS 0x00000020u
+#define AW_ABOVE_NORMAL_PRIORITY_CLASS 0x00008000u
+#define AW_HIGH_PRIORITY_CLASS 0x00000080u
+#define AW_REALTIME_PRIORITY_CLASS 0x00000100u
+#define AW_PROCESS_MODE_BACKGROUND_BEGIN 0x00100000u
+#define AW_PROCESS_MODE_BACKGROUND_END 0x00200000u
+#define AW_THREAD_MODE_BACKGROUND_BEGIN 0x00010000
+#define AW_THREAD_MODE_BACKGROUND_END 0x00020000
+int aw_priority_class_nice(DWORD cls);      /* a class's nice; INT_MIN when cls is not a class */
+DWORD aw_priority_class_of_nice(int nice);  /* the class a nice value falls in */
+int aw_priority_level_delta(int level);     /* a thread level's offset from its class's nice */
+int aw_nice_floor(int pid);                 /* the lowest nice pid's threads may get (0: this process) */
+int aw_nice_allowed(int want, int home, int floor); /* the nice to set for a wanted one */
+DWORD aw_priority_class(void);              /* this process's class */
+DWORD aw_set_priority_class(DWORD cls);     /* SetPriorityClass on this process: 0 or an error */
+int aw_child_nice(DWORD flags, DWORD *cls); /* a new child's nice (INT_MIN: inherited) and class */
+
+/* ---- k32_proc.c: process handles ---- */
+int aw_process_pid(HANDLE h); /* this process for (HANDLE)-1; 0 when h is not a live process */
+/* Get/SetThreadPriority on a process handle (CreateProcess's primary-thread handle is one) */
+BOOL aw_process_set_thread_priority(HANDLE h, int level);
+int aw_process_get_thread_priority(HANDLE h);
 /* ---- kernel32.c: replaces the std handle (SetStdHandle) ---- */
 void aw_set_std_handle(int which, HANDLE h);
 /* ---- k32_pipe.c: named pipes (\\.\pipe\name) ---- */

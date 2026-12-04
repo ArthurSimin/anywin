@@ -10,8 +10,10 @@
  * kill(0) and reports 0 when the process has gone. */
 #include "aw.h"
 #include "k32.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/resource.h>
@@ -38,6 +40,12 @@ struct child {
     int reaped;
     int is_child;
     DWORD code;
+    /* priorities given through the record (under child_lock): the class SetPriorityClass or the
+     * creation flags set (0: none), the level set on the primary-thread handle, and the nice the
+     * process's threads started at (read when first needed, unless CreateProcess set it) */
+    DWORD prio_class;
+    int prio_level;
+    int prio_home, prio_home_known;
 };
 
 static pthread_mutex_t child_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -250,7 +258,7 @@ typedef struct {
 
 /* Forks, redirects the standard handles, and execs. Returns 0 or a Windows error code. */
 static DWORD spawn(const char *app, char *cmdline, const char *cwd, const void *env, int env_wide, DWORD flags,
-                   const STARTUPINFO_A *si, pid_t *pid_out)
+                   int nice, const STARTUPINFO_A *si, pid_t *pid_out)
 {
     int argc = 0;
     char **argv = cmdline ? split_command(cmdline, &argc) : NULL;
@@ -258,7 +266,8 @@ static DWORD spawn(const char *app, char *cmdline, const char *cwd, const void *
         free_strings(argv);
         return ERR_INVALID_PARAMETER;
     }
-    char *prog = app ? aw_unix_path(app) : strdup(argv[0]);
+    char *prog = app ? aw_exe_unix_path(app)
+                     : !strcasecmp(argv[0], aw_exe_win) ? strdup(aw_exe_unix) : strdup(argv[0]);
     char *dir = cwd ? aw_unix_path(cwd) : NULL;
     char **envp = env ? env_from_block(env, env_wide) : NULL;
     if (!argv || !argv[0]) {
@@ -298,6 +307,8 @@ static DWORD spawn(const char *app, char *cmdline, const char *cwd, const void *
         close(pfd[0]);
         if (flags & DETACHED_PROCESS)
             setsid();
+        if (nice != INT_MIN) /* not the forking thread's nice, which its level may have moved */
+            setpriority(PRIO_PROCESS, 0, nice);
         if (inh[0] >= 0 || inh[1] >= 0 || inh[2] >= 0) {
             /* duplicate every source first: a source may be one of the target fds */
             int src[3];
@@ -355,10 +366,19 @@ API(kernel32, BOOL, CreateProcessA, (const char *app, char *cmdline, void *pattr
     if (!app && !cmdline)
         return fail(ERR_INVALID_PARAMETER), FALSE;
     pid_t pid = 0;
-    DWORD e = spawn(app, cmdline, cwd, env, (flags & CREATE_UNICODE_ENVIRONMENT) ? 1 : 0, flags, si, &pid);
+    DWORD cls = 0;
+    int nice = aw_child_nice(flags, &cls);
+    DWORD e = spawn(app, cmdline, cwd, env, (flags & CREATE_UNICODE_ENVIRONMENT) ? 1 : 0, flags, nice, si, &pid);
     if (e)
         return fail(e), FALSE;
     struct child *c = new_record(pid, 1);
+    if (c) {
+        c->prio_class = cls;
+        if (nice != INT_MIN) {
+            c->prio_home = nice;
+            c->prio_home_known = 1;
+        }
+    }
     HANDLE hp = c ? make_handle(c, 0) : NULL;
     HANDLE ht = hp ? make_handle(c, 1) : NULL;
     if (!ht) {
@@ -423,28 +443,148 @@ int aw_process_pid(HANDLE h)
     return c && !c->reaped ? (int)c->pid : 0; /* a reaped child's pid may belong to another process now */
 }
 
-/* The priority class is read back from the process's nice value (what Windows priority classes
- * map to on Linux); nothing in anywin changes it, so a fresh process reports NORMAL. */
+/* ---- priority classes ----------------------------------------------------------------
+ * This process's class and its threads' levels are kept in sync.c ("priorities"). For another
+ * process the record keeps what was set through it; a class nobody set is read from the nice of
+ * the process's main thread. */
+
+/* the record of a process handle, or NULL */
+static struct child *record_of(HANDLE h)
+{
+    aw_object *o = aw_handle_get(h, H_PROCESS);
+    return o ? *aw_obj_ext(o) : NULL;
+}
+
+static int child_home_locked(struct child *c)
+{
+    if (!c->prio_home_known) {
+        errno = 0;
+        int n = getpriority(PRIO_PROCESS, (id_t)c->pid);
+        c->prio_home = n == -1 && errno ? 0 : n;
+        c->prio_home_known = 1;
+    }
+    return c->prio_home;
+}
+
+/* the nice of a NORMAL-level thread of the record's process */
+static int child_class_nice_locked(struct child *c)
+{
+    return c->prio_class ? aw_priority_class_nice(c->prio_class) : child_home_locked(c);
+}
+
+/* Moves the nice of every thread of pid by `by`, so the levels its threads have among themselves
+ * stay (within the nice range). */
+static void shift_threads(pid_t pid, int by, int home, int floor)
+{
+    if (!by)
+        return;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/task", (int)pid);
+    DIR *d = opendir(path);
+    if (!d)
+        return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        char *end;
+        unsigned long tid = strtoul(e->d_name, &end, 10);
+        if (!tid || *end)
+            continue;
+        errno = 0;
+        int n = getpriority(PRIO_PROCESS, (id_t)tid);
+        if (n == -1 && errno)
+            continue;
+        setpriority(PRIO_PROCESS, (id_t)tid, aw_nice_allowed(n + by, home, floor));
+    }
+    closedir(d);
+}
+
 API(kernel32, DWORD, GetPriorityClass, (HANDLE h))
 {
     int pid = aw_process_pid(h);
     if (!pid)
         return fail(ERR_INVALID_HANDLE);
+    if (pid == (int)getpid())
+        return aw_priority_class();
+    struct child *c = record_of(h);
+    pthread_mutex_lock(&child_lock);
+    DWORD cls = c ? c->prio_class : 0;
+    pthread_mutex_unlock(&child_lock);
+    if (cls)
+        return cls;
     errno = 0;
     int nice = getpriority(PRIO_PROCESS, (id_t)pid);
     if (nice == -1 && errno)
         return fail(map_errno(errno));
-    if (nice <= -15)
-        return 0x00000100; /* REALTIME_PRIORITY_CLASS */
-    if (nice <= -8)
-        return 0x00000080; /* HIGH_PRIORITY_CLASS */
-    if (nice < 0)
-        return 0x00008000; /* ABOVE_NORMAL_PRIORITY_CLASS */
-    if (nice == 0)
-        return 0x00000020; /* NORMAL_PRIORITY_CLASS */
-    if (nice < 10)
-        return 0x00004000; /* BELOW_NORMAL_PRIORITY_CLASS */
-    return 0x00000040;     /* IDLE_PRIORITY_CLASS */
+    return aw_priority_class_of_nice(nice);
+}
+
+/* Background mode (PROCESS_MODE_BACKGROUND_BEGIN / END) is for the current process only. Without the
+ * right to reach nice -20, REALTIME becomes HIGH (see aw_set_priority_class). */
+API(kernel32, BOOL, SetPriorityClass, (HANDLE h, DWORD cls))
+{
+    int pid = aw_process_pid(h);
+    if (!pid)
+        return fail(ERR_INVALID_HANDLE), FALSE;
+    if (pid == (int)getpid()) {
+        DWORD e = aw_set_priority_class(cls);
+        if (e)
+            return fail(e), FALSE;
+        aw_set_last_error(0);
+        return TRUE;
+    }
+    int nice = aw_priority_class_nice(cls);
+    struct child *c = record_of(h);
+    if (nice == INT_MIN)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    if (!c)
+        return fail(ERR_INVALID_HANDLE), FALSE;
+    int floor = aw_nice_floor(pid);
+    if (cls == AW_REALTIME_PRIORITY_CLASS && floor > -20) {
+        cls = AW_HIGH_PRIORITY_CLASS;
+        nice = aw_priority_class_nice(cls);
+    }
+    pthread_mutex_lock(&child_lock);
+    if (c->reaped) { /* its pid may name another process now */
+        pthread_mutex_unlock(&child_lock);
+        return fail(ERR_INVALID_HANDLE), FALSE;
+    }
+    int home = child_home_locked(c);
+    shift_threads(c->pid, nice - child_class_nice_locked(c), home, floor);
+    c->prio_class = cls;
+    pthread_mutex_unlock(&child_lock);
+    aw_set_last_error(0);
+    return TRUE;
+}
+
+/* SetThreadPriority on a process handle: the primary-thread handle CreateProcess returns is the
+ * process record, so the level goes to the process's main thread (whose tid is the pid). */
+BOOL aw_process_set_thread_priority(HANDLE h, int level)
+{
+    struct child *c = record_of(h);
+    int pid = aw_process_pid(h);
+    if (!c || !pid)
+        return fail(ERR_INVALID_HANDLE), FALSE;
+    int floor = aw_nice_floor(pid);
+    pthread_mutex_lock(&child_lock);
+    if (!c->reaped) {
+        int home = child_home_locked(c);
+        int want = child_class_nice_locked(c) + aw_priority_level_delta(level);
+        setpriority(PRIO_PROCESS, (id_t)c->pid, aw_nice_allowed(want, home, floor));
+    }
+    c->prio_level = level;
+    pthread_mutex_unlock(&child_lock);
+    return TRUE;
+}
+
+int aw_process_get_thread_priority(HANDLE h)
+{
+    struct child *c = record_of(h);
+    if (!c)
+        return fail(ERR_INVALID_HANDLE), 0x7fffffff; /* THREAD_PRIORITY_ERROR_RETURN */
+    pthread_mutex_lock(&child_lock);
+    int level = c->prio_level;
+    pthread_mutex_unlock(&child_lock);
+    return level;
 }
 
 /* ---- times ---------------------------------------------------------------------------- */

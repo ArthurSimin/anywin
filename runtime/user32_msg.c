@@ -17,16 +17,45 @@
 static aw_queue *g_queues;
 static __thread aw_queue *tls_queue;
 static pthread_cond_t g_wake_cond = PTHREAD_COND_INITIALIZER;
-static int g_poller_busy; /* a thread is inside plat_poll; guarded by aw_wnd_lock */
+/* The poller role: the one thread that may read the X connection and the wake pipe (plat_poll),
+ * blocking in idle_wait or looking for waiting events in get_message_core. A wake-up byte is
+ * consumed by whichever thread reads it, so a second reader could take a wake-up meant for the
+ * poller, which would then sleep through it. Under aw_wnd_lock. */
+static int g_poller_busy;
+static int g_cond_sleepers; /* threads asleep on g_wake_cond; under aw_wnd_lock */
+
+/* aw_queue.sleep_state: how the queue's thread sleeps in idle_wait, so a post wakes it only when it
+ * has to, and the right way. */
+enum { QS_AWAKE, QS_POLL /* in plat_poll: the wake pipe */, QS_COND /* on g_wake_cond */ };
 
 static aw_win *from(HWND h) { return aw_win_from_hwnd(h); }
 
+/* Wakes every sleeping message loop, e.g. so the poller rebuilds its poll set (Winsock). Cross-thread
+ * SendMessage completion has its own signal (pump_sent), so aw_send_cond is not touched here. */
 void aw_wake(void)
 {
     if (aw_display)
         plat_wakeup();
     pthread_cond_broadcast(&g_wake_cond);
-    pthread_cond_broadcast(&aw_send_cond);
+}
+
+/* After a message or a SendMessage request was added to q (under aw_wnd_lock): how its thread must
+ * be woken. A thread that is not asleep looks at its queue again before it sleeps (idle_wait checks
+ * it under the same lock), so it needs nothing; that includes the posting thread itself. */
+static int queue_sleep_locked(aw_queue *q)
+{
+    return q == tls_queue ? QS_AWAKE : q->sleep_state;
+}
+
+/* Wakes a thread whose sleep state queue_sleep_locked returned; called after aw_wnd_lock is released.
+ * The thread may have woken meanwhile: the wake-up is then spurious, never lost, because the state
+ * was set before it slept, in the critical section that checked the queue. */
+static void queue_wake(int state)
+{
+    if (state == QS_POLL)
+        plat_wakeup();
+    else if (state == QS_COND)
+        pthread_cond_broadcast(&g_wake_cond);
 }
 
 static aw_queue *queue_find_locked(DWORD tid)
@@ -236,8 +265,9 @@ BOOL aw_post_input_text(aw_win *w, UINT msg, WPARAM wp, LPARAM lp, DWORD time, i
     }
     pthread_mutex_lock(&aw_wnd_lock);
     queue_append_locked(q, m);
+    int wake = queue_sleep_locked(q);
     pthread_mutex_unlock(&aw_wnd_lock);
-    aw_wake();
+    queue_wake(wake);
     return TRUE;
 }
 
@@ -264,8 +294,9 @@ static BOOL post_to_window(HWND h, UINT msg, WPARAM wp, LPARAM lp, int unicode)
     m->time = aw_tick_ms();
     pthread_mutex_lock(&aw_wnd_lock);
     queue_append_locked(q, m);
+    int wake = queue_sleep_locked(q);
     pthread_mutex_unlock(&aw_wnd_lock);
-    aw_wake();
+    queue_wake(wake);
     return TRUE;
 }
 
@@ -308,8 +339,9 @@ static BOOL post_thread(DWORD tid, UINT msg, WPARAM wp, LPARAM lp)
     m->time = aw_tick_ms();
     pthread_mutex_lock(&aw_wnd_lock);
     queue_append_locked(q, m);
+    int wake = queue_sleep_locked(q);
     pthread_mutex_unlock(&aw_wnd_lock);
-    aw_wake();
+    queue_wake(wake);
     return TRUE;
 }
 
@@ -331,8 +363,9 @@ int aw_post_thread_msg_q(aw_queue *q, UINT msg, WPARAM wp, LPARAM lp)
     m->l = lp;
     pthread_mutex_lock(&aw_wnd_lock);
     queue_append_locked(q, m);
+    int wake = queue_sleep_locked(q);
     pthread_mutex_unlock(&aw_wnd_lock);
-    aw_wake();
+    queue_wake(wake);
     return 1;
 }
 
@@ -381,8 +414,9 @@ LRESULT aw_send_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp, int unicode)
     while (*pp)
         pp = &(*pp)->next;
     *pp = &req;
+    int wake = queue_sleep_locked(q);
     pthread_mutex_unlock(&aw_wnd_lock);
-    aw_wake();
+    queue_wake(wake);
     pthread_mutex_lock(&aw_wnd_lock);
     while (!req.done)
         pthread_cond_wait(&aw_send_cond, &aw_wnd_lock);
@@ -557,10 +591,22 @@ static void fill_msg(MSG *m, HWND h, UINT msg, WPARAM wp, LPARAM lp, DWORD time,
     m->pt.y = y;
 }
 
-/* Sleeps until X input, a wake-up from another thread (aw_wake), a socket event, the next timer or
- * hover deadline, or max_ms (-1 = no limit).  The caller re-checks its queue afterwards.
- * Only one thread polls the X connection: a wake-up byte is consumed by whichever thread reads it,
- * so a second poller could sleep through its own wake-up.  The others wait on g_wake_cond. */
+/* Gives the poller role back (see g_poller_busy), q's thread being awake again, and lets a thread
+ * asleep on g_wake_cond take the role, so the X connection keeps being read. */
+static void poller_release(aw_queue *q)
+{
+    pthread_mutex_lock(&aw_wnd_lock);
+    q->sleep_state = QS_AWAKE;
+    g_poller_busy = 0;
+    if (g_cond_sleepers)
+        pthread_cond_broadcast(&g_wake_cond);
+    pthread_mutex_unlock(&aw_wnd_lock);
+}
+
+/* Sleeps until X input, a wake-up from another thread (a post to this queue: queue_wake; or aw_wake),
+ * a socket event, the next timer or hover deadline, or max_ms (-1 = no limit).  The caller re-checks
+ * its queue afterwards.  q->sleep_state tells posters how this thread sleeps.  The thread that gets
+ * the poller role sleeps in plat_poll; the others wait on g_wake_cond. */
 static void idle_wait(aw_queue *q, int max_ms)
 {
     uint32_t now = aw_tick_ms();
@@ -581,7 +627,8 @@ static void idle_wait(aw_queue *q, int max_ms)
     int fl = aw_focus_idle_ms(); /* a delayed focus loss */
     if (fl >= 0 && (timeout < 0 || fl < timeout))
         timeout = fl;
-    int poller = 0;
+    /* One critical section decides how to sleep and checks the queue: a post or a release of the
+     * poller role either came before it (seen here) or finds this thread's sleep_state set. */
     pthread_mutex_lock(&aw_wnd_lock);
     if (q->head || q->sent) { /* a post raced with the caller's check: do not sleep */
         pthread_mutex_unlock(&aw_wnd_lock);
@@ -589,34 +636,30 @@ static void idle_wait(aw_queue *q, int max_ms)
     }
     if (aw_display && !g_poller_busy) {
         g_poller_busy = 1;
-        poller = 1;
-    }
-    pthread_mutex_unlock(&aw_wnd_lock);
-    if (poller) {
+        q->sleep_state = QS_POLL; /* a post from now on writes the wake pipe */
+        pthread_mutex_unlock(&aw_wnd_lock);
         aw_plat_event ev;
         int got = plat_poll(&ev, timeout);
-        /* the flag is released before the event is dispatched: a handler may pump (nested loops) */
-        pthread_mutex_lock(&aw_wnd_lock);
-        g_poller_busy = 0;
-        pthread_cond_broadcast(&g_wake_cond); /* let a waiting thread take over the poll */
-        pthread_mutex_unlock(&aw_wnd_lock);
+        poller_release(q); /* before the event is dispatched: a handler may pump (nested loops) */
         if (got)
             aw_input_dispatch(&ev);
         return;
     }
-    pthread_mutex_lock(&aw_wnd_lock);
-    if (!q->head && !q->sent) {
-        if (timeout < 0) {
-            pthread_cond_wait(&g_wake_cond, &aw_wnd_lock);
-        } else {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += timeout / 1000;
-            ts.tv_nsec += (long)(timeout % 1000) * 1000000L;
-            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-            pthread_cond_timedwait(&g_wake_cond, &aw_wnd_lock, &ts);
-        }
+    /* another thread polls: sleep until a post, the role is free, or the timeout */
+    q->sleep_state = QS_COND;
+    g_cond_sleepers++;
+    if (timeout < 0) {
+        pthread_cond_wait(&g_wake_cond, &aw_wnd_lock);
+    } else {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += timeout / 1000;
+        ts.tv_nsec += (long)(timeout % 1000) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&g_wake_cond, &aw_wnd_lock, &ts);
     }
+    g_cond_sleepers--;
+    q->sleep_state = QS_AWAKE;
     pthread_mutex_unlock(&aw_wnd_lock);
 }
 
@@ -678,11 +721,24 @@ static int get_message_core(aw_queue *q, MSG *m, HWND filter, UINT min, UINT max
             return 1;
         }
         pthread_mutex_unlock(&aw_wnd_lock);
-        /* 2. X events that are already waiting */
+        /* 2. X events that are already waiting. Read only with the poller role: when another thread
+         * has it, that thread reads the events and posts this thread's to this queue. The role is
+         * released before each dispatch, as in idle_wait. */
         if (aw_display) {
             aw_plat_event ev;
             int got = 0;
-            while (plat_poll(&ev, 0)) {
+            for (;;) {
+                pthread_mutex_lock(&aw_wnd_lock);
+                int mine = !g_poller_busy;
+                if (mine)
+                    g_poller_busy = 1;
+                pthread_mutex_unlock(&aw_wnd_lock);
+                if (!mine)
+                    break;
+                int one = plat_poll(&ev, 0);
+                poller_release(q);
+                if (!one)
+                    break;
                 aw_input_dispatch(&ev);
                 got = 1;
             }

@@ -13,3 +13,4 @@ __pycache__/
 # agent scratch: worktrees, and the hand-off notes passed between agents (not project docs)
 .claude/worktrees/
 HANDOFF.md
+GOALS.md

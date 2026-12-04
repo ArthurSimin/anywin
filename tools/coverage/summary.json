@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-03T22:01:58Z",
+ "generated": "2026-12-04T22:26:22Z",
  "inventory": {
   "source": "Microsoft.Windows.SDK.Win32Metadata",
   "version": "71.0.45-preview",
@@ -20,10 +20,10 @@
   "pct": 21.86
  },
  "runtime": {
-  "exports": 3433,
+  "exports": 3436,
   "modules": 46,
   "matched": 1962,
-  "outside_inventory": 1471
+  "outside_inventory": 1474
  },
  "sample_imports": {
   "covered": 1936,
@@ -2637,9 +2637,9 @@
    "pct": 100.0
   },
   {
-   "program": "build/steam_api/steam_api_probe.exe",
-   "imports": 50,
-   "covered": 50,
+   "program": "build/steam_api/game/probe.exe",
+   "imports": 60,
+   "covered": 60,
    "pct": 100.0
   },
   {
@@ -3982,16 +3982,19 @@
    "PathCanonicalizeA.part.0",
    "PathCanonicalizeW.part.0"
   ],
-  "steam_api64": [
-   "SteamAPI_GetHSteamPipe",
-   "SteamAPI_GetHSteamUser",
-   "SteamAPI_RegisterCallback",
-   "SteamAPI_RunCallbacks",
-   "SteamAPI_Shutdown",
-   "SteamAPI_UnregisterCallback",
-   "SteamInternal_ContextInit",
-   "SteamInternal_FindOrCreateUserInterface",
-   "SteamInternal_SteamAPI_Init"
+  "steamclient64": [
+   "Breakpad_SteamMiniDumpInit",
+   "Breakpad_SteamSetAppID",
+   "Breakpad_SteamSetSteamID",
+   "Breakpad_SteamWriteMiniDumpSetComment",
+   "Breakpad_SteamWriteMiniDumpUsingExceptionInfoWithBuildId",
+   "CreateInterface",
+   "Steam_BGetCallback",
+   "Steam_FreeLastCallback",
+   "Steam_GetAPICallResult",
+   "Steam_IsKnownInterface",
+   "Steam_NotifyMissingInterface",
+   "Steam_ReleaseThreadLocalMemory"
   ],
   "user32": [
    "EnumChildWindows.part.0",

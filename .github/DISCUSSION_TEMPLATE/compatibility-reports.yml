@@ -1,0 +1,114 @@
+title: "[Program] "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One thread per program. Fill this in with what you actually ran, and edit the first post
+        when something changes instead of opening a new thread.
+
+        Rules and the tracker: https://github.com/gringoestrangeiro/anywin/blob/master/docs/COMPATIBILITY.md
+
+        **Do not attach or link game files, DLLs, executables, cracks, keys or download links.**
+        Screenshots and text logs only. Redact personal paths from logs.
+
+  - type: input
+    id: program
+    attributes:
+      label: Program and version
+      description: Name and version/build. Do not link to commercial software.
+      placeholder: "Far Cry 5 1.1 (Steam)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: How far does it get?
+      options:
+        - Playable
+        - Partial (menus or some features)
+        - Runs (starts, limited use)
+        - Blocked (crashes or exits before use)
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: anywin commit
+      description: "`git rev-parse --short HEAD`, or the release/date if not built from git."
+      placeholder: "6fd5fe3"
+    validations:
+      required: true
+
+  - type: textarea
+    id: relink
+    attributes:
+      label: Relink command and summary
+      description: "The exact `build/anywin` command and its last line (imports, unimplemented, DLLs)."
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: imports
+    attributes:
+      label: Missing imports
+      description: "From `build/anywin --list app.exe`: the summary counts and the unimplemented lines only."
+      render: text
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Log at the failure
+      description: "`ANYWIN_DEBUG=1 ./app` (and `ANYWIN_STRICT=1` if useful), last ~40 lines. Redact personal paths."
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: blocker
+    attributes:
+      label: Suspected blocker
+      description: "First missing function, DLL or Win32 area, if known."
+      render: text
+
+  - type: textarea
+    id: symptom
+    attributes:
+      label: What happens
+      description: "Window, menu, black screen, exit code, crash. What works and what does not."
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: "Distro, GPU and driver, X11 or XWayland."
+      placeholder: "Arch, GTX 1650 / 620.73.04, X11"
+    validations:
+      required: true
+
+  - type: textarea
+    id: workarounds
+    attributes:
+      label: Workarounds tried
+      description: "DXVK version, `--bundle` flags, `--static` / `--dynamic`, `prime-run`, command-line arguments."
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots
+      description: Drag images here. No files other than images.
+
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Before posting
+      options:
+        - label: I did not attach or link any game files, DLLs, executables, cracks, keys or download links.
+          required: true
+        - label: I did not claim a performance result without `tests/bench.py` numbers.
+          required: true

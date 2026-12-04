@@ -242,8 +242,9 @@ static void read_all(int fd, void *p, size_t n) {
     }
 }
 
-/* Read whatever the server sent (the caller guarantees readiness or accepts blocking). */
-static void ib_fill(void) {
+/* Read whatever the server sent. flags 0 blocks until data arrives (the caller knows some is there
+ * or accepts waiting); MSG_DONTWAIT returns at once when there is nothing to read. */
+static void ib_fill_flags(int flags) {
     if (ibpos > 0 && ibpos == iblen) {
         ibpos = iblen = 0;
     } else if (ibpos > 0 && ibcap - iblen < 4096) {
@@ -259,30 +260,37 @@ static void ib_fill(void) {
         ib = nb;
         ibcap = c;
     }
-    ssize_t n = read(X.fd, ib + iblen, ibcap - iblen);
+    ssize_t n = recv(X.fd, ib + iblen, ibcap - iblen, flags);
     if (n > 0) {
         iblen += (size_t)n;
         return;
     }
-    if (n < 0 && (errno == EINTR || errno == EAGAIN)) return;
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return;
     x_fatal("connection closed by the X server");
 }
+static void ib_fill(void) { ib_fill_flags(0); }
 
-/* Send all buffered requests, reading incoming data meanwhile so that neither side blocks. */
+/* Send all buffered requests. The socket is almost always writable, so the data is written first
+ * without blocking; only when the socket is full does it wait, reading what the server sends
+ * meanwhile so that neither side blocks on the other. A closed connection ends in x_fatal
+ * (MSG_NOSIGNAL: whatever the SIGPIPE disposition; start.c ignores it anyway). */
 static void flush_out(void) {
     size_t off = 0;
     while (off < obn) {
+        ssize_t w = send(X.fd, ob + off, obn - off, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (w > 0) {
+            off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EPIPE || errno == ECONNRESET)) x_fatal("connection closed by the X server");
+        if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) x_fatal("write");
         struct pollfd pf = {X.fd, POLLOUT | POLLIN, 0};
         if (poll(&pf, 1, -1) < 0) {
             if (errno == EINTR) continue;
             x_fatal("poll");
         }
-        if (pf.revents & POLLIN) ib_fill();
-        if (pf.revents & POLLOUT) {
-            ssize_t w = write(X.fd, ob + off, obn - off);
-            if (w > 0) off += (size_t)w;
-            else if (w < 0 && errno != EAGAIN && errno != EINTR) x_fatal("write");
-        }
+        if (pf.revents & POLLIN) ib_fill_flags(MSG_DONTWAIT);
     }
     obn = 0;
 }
@@ -1271,11 +1279,13 @@ void plat_add_fd_source(int (*fill)(struct pollfd *, int), void (*ready)(struct 
     fd_src_n = n + 1;
 }
 
-/* Process buffered packets, flush, wait for data, the wake pipe or a fd source.
- * Returns 1 X data, 2 wake-up, 3 a fd source ran (queued messages may be pending), 0 nothing. */
-static int wait_packets(int timeout_ms) {
+/* Waits for X data, reading it. With `all` (plat_poll: the thread with user32's poller role) also
+ * for the wake pipe and the fd sources, which belong to that thread alone: another reader of the
+ * pipe could take a wake-up meant for it. Returns 1 X data, 2 wake-up, 3 a fd source ran (queued
+ * messages may be pending), 0 nothing. */
+static int wait_packets(int timeout_ms, int all) {
     struct pollfd pf[2 + FD_SRC_ENTRIES];
-    int off[FD_SRC_MAX], cnt[FD_SRC_MAX], ns = fd_src_n, np = 2;
+    int off[FD_SRC_MAX], cnt[FD_SRC_MAX], ns = all ? fd_src_n : 0, np = all ? 2 : 1;
     pf[0].fd = X.fd;
     pf[0].events = POLLIN;
     pf[0].revents = 0;
@@ -1291,16 +1301,18 @@ static int wait_packets(int timeout_ms) {
     int n = poll(pf, (nfds_t)np, timeout_ms); /* unlocked: other threads may use the connection */
     if (n <= 0) return 0;
     int r = 0;
-    if (pf[1].revents & POLLIN) {
+    if (all && (pf[1].revents & POLLIN)) {
         char junk[64];
-        while (read(X.wake_r, junk, sizeof junk) > 0) {
-        }
+        ssize_t k;
+        do /* a short read emptied the pipe: no second read just to see EAGAIN */
+            k = read(X.wake_r, junk, sizeof junk);
+        while (k == (ssize_t)sizeof junk || (k < 0 && errno == EINTR));
         r = 2;
     } else if (pf[0].revents) {
         X_GUARD();
-        struct pollfd z = {X.fd, POLLIN, 0};
-        /* another thread may have read the data since the poll: read only if it is still there */
-        if (poll(&z, 1, 0) > 0 && (z.revents & POLLIN)) ib_fill();
+        /* another thread may have read the data since the poll: a non-blocking read takes only what
+         * is still there (no second poll to find out) */
+        ib_fill_flags(MSG_DONTWAIT);
         r = 1;
     }
     for (int i = 0; i < ns; i++)
@@ -1326,7 +1338,7 @@ static void wait_flag(volatile int *flag, int ms) {
         if (*flag) break;
         int64_t rem = end - now_ms();
         if (rem <= 0) break;
-        if (wait_packets((int)rem) == 0) break;
+        if (wait_packets((int)rem, 0) == 0) break;
     }
 }
 
@@ -1890,6 +1902,12 @@ static void put_block(uint32_t win, int x, int y, int w, int h, const uint32_t *
     w16(0);
     size_t rowb = (size_t)w * 4;
     ob_grow(rowb * (size_t)h);
+    if (!X.img_msb && stride == w) { /* contiguous rows: one copy */
+        memcpy(ob + obn, base, rowb * (size_t)h);
+        obn += rowb * (size_t)h;
+        rq_end();
+        return;
+    }
     for (int r = 0; r < h; r++) {
         const uint32_t *row = base + (ptrdiff_t)r * stride;
         uint8_t *o = ob + obn;
@@ -2050,8 +2068,11 @@ static int shm_put(uint32_t win, int x, int y, int w, int h, const uint32_t *bas
             return 0;
         }
     }
-    for (int r = 0; r < h; r++)
-        memcpy(shm.b[i].p + rowb * (size_t)r, base + (ptrdiff_t)r * stride, rowb);
+    if (stride == w) /* contiguous rows (a full-width update): one copy */
+        memcpy(shm.b[i].p, base, rowb * (size_t)h);
+    else
+        for (int r = 0; r < h; r++)
+            memcpy(shm.b[i].p + rowb * (size_t)r, base + (ptrdiff_t)r * stride, rowb);
     rq_begin((uint8_t)shm.major, 3); /* ShmPutImage */
     w32(win);
     w32(X.gc);
@@ -2169,7 +2190,7 @@ int plat_poll(aw_plat_event *ev, int timeout_ms) {
             int64_t r = end - now_ms();
             rem = r > 0 ? (int)r : 0;
         }
-        int w = wait_packets(rem);
+        int w = wait_packets(rem, 1);
         if (w == 2 || w == 3) return 0; /* wake-up or fd source: let the caller look at its queue */
         if (w == 0) {
             X_GUARD();

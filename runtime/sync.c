@@ -1,10 +1,14 @@
 /* kernel32: handle table, threads and synchronization */
 #include "aw.h"
 #include "k32.h"
+#include <dirent.h>
 #include <errno.h>
+#include <limits.h>
+#include <linux/capability.h>
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -35,7 +39,13 @@ struct aw_object {
     /* thread scheduling hints (SetThreadIdealProcessor, SetThreadPriorityBoost) */
     int ideal_cpu;
     int boost_disabled;
-    struct aw_object *next_thread; /* registry of running threads (OpenThread) */
+    /* SetThreadPriority: the Windows level, background mode, and the nice last applied */
+    int priority;
+    int bg;
+    int nice, nice_set;
+    int prio_listed;                /* on prio_foreign */
+    struct aw_object *next_foreign; /* prio_foreign */
+    struct aw_object *next_thread;  /* registry of running threads (OpenThread) */
     /* other */
     void *ext;
     char *name;
@@ -287,6 +297,318 @@ __attribute__((constructor)) static void main_thread_init(void)
     thread_register(o);
 }
 
+/* ---- priorities ------------------------------------------------------------------------------
+ * Windows schedules by a priority class per process and a priority level per thread; Linux has one
+ * nice value per thread. A thread's nice is its class's nice plus an offset for its level:
+ *   classes: IDLE 10, BELOW_NORMAL 5, NORMAL 0, ABOVE_NORMAL -5, HIGH -10, REALTIME -20
+ *   levels:  IDLE -15 -> +15, LOWEST -2 -> +2, BELOW_NORMAL -1 -> +1, NORMAL 0 -> 0,
+ *            ABOVE_NORMAL 1 -> -1, HIGHEST 2 -> -2, TIME_CRITICAL 15 -> -11
+ *            (the realtime-class levels -7..6: one step each)
+ * Until the program sets a class, the class's nice is the nice the process started with, so a
+ * program run with `nice -n 5` keeps it; GetPriorityClass reports the class that nice falls in.
+ * Background mode puts a thread (THREAD_MODE_BACKGROUND_BEGIN) at least at the IDLE level and a
+ * process (PROCESS_MODE_BACKGROUND_BEGIN) at least in the IDLE class; the kernel derives the I/O
+ * priority of a thread from its nice.
+ * A Linux thread inherits its creator's nice where a Windows thread starts at NORMAL, so once any
+ * priority was set, a new thread gets its own when it starts (thread_start); a child process gets
+ * its class's (aw_child_nice).
+ * Without CAP_SYS_NICE a process may lower nice only down to 20 - RLIMIT_NICE (the floor); see
+ * aw_nice_allowed for what happens to values it cannot reach. Classes and levels are always stored,
+ * so GetPriorityClass and GetThreadPriority return what was set. The scheduling policy is never
+ * changed. */
+#define PRIO_NICE_IDLE_CLASS 10 /* the IDLE class */
+#define PRIO_DELTA_IDLE 15      /* the IDLE level */
+
+static const struct {
+    DWORD cls;
+    int nice;
+} prio_classes[] = {
+    {AW_IDLE_PRIORITY_CLASS, PRIO_NICE_IDLE_CLASS}, {AW_BELOW_NORMAL_PRIORITY_CLASS, 5},
+    {AW_NORMAL_PRIORITY_CLASS, 0}, {AW_ABOVE_NORMAL_PRIORITY_CLASS, -5}, {AW_HIGH_PRIORITY_CLASS, -10},
+    {AW_REALTIME_PRIORITY_CLASS, -20}};
+
+static pthread_once_t prio_once = PTHREAD_ONCE_INIT;
+static int prio_cap;   /* CAP_SYS_NICE: any nice can be set */
+static int prio_home;  /* the main thread's nice when priorities were first used */
+static int prio_floor; /* the lowest nice this process may set */
+/* under wait_lock (initialized by prio_init) */
+static DWORD prio_class;        /* the process's priority class */
+static int prio_class_set;      /* SetPriorityClass was called; else prio_class follows prio_home */
+static int prio_class_nice;     /* the nice of a NORMAL-level thread in that class */
+static int prio_bg;             /* PROCESS_MODE_BACKGROUND_BEGIN is in effect */
+static int prio_active;         /* a priority was set: thread_start applies a new thread's */
+static aw_object *prio_foreign; /* threads not created by the runtime that had a priority set */
+
+int aw_priority_class_nice(DWORD cls)
+{
+    for (size_t i = 0; i < sizeof prio_classes / sizeof *prio_classes; i++)
+        if (prio_classes[i].cls == cls)
+            return prio_classes[i].nice;
+    return INT_MIN;
+}
+
+/* the class a nice value falls in (the nice of a process or thread nobody set a class for) */
+DWORD aw_priority_class_of_nice(int nice)
+{
+    if (nice <= -15)
+        return AW_REALTIME_PRIORITY_CLASS;
+    if (nice <= -8)
+        return AW_HIGH_PRIORITY_CLASS;
+    if (nice < 0)
+        return AW_ABOVE_NORMAL_PRIORITY_CLASS;
+    if (nice == 0)
+        return AW_NORMAL_PRIORITY_CLASS;
+    if (nice < 10)
+        return AW_BELOW_NORMAL_PRIORITY_CLASS;
+    return AW_IDLE_PRIORITY_CLASS;
+}
+
+int aw_priority_level_delta(int level)
+{
+    if (level >= 15)
+        return -11; /* TIME_CRITICAL */
+    if (level <= -15)
+        return PRIO_DELTA_IDLE;
+    return level > 11 ? -11 : -level;
+}
+
+static int has_cap_sys_nice(void)
+{
+    struct __user_cap_header_struct hdr = {_LINUX_CAPABILITY_VERSION_3, 0};
+    struct __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3];
+    memset(data, 0, sizeof data);
+    if (syscall(SYS_capget, &hdr, data) != 0)
+        return 0;
+    return (data[CAP_TO_INDEX(CAP_SYS_NICE)].effective & CAP_TO_MASK(CAP_SYS_NICE)) != 0;
+}
+
+/* the lowest nice pid's threads may be given (pid 0: this process), from its RLIMIT_NICE */
+static int nice_floor_of(int pid)
+{
+    if (prio_cap)
+        return -20;
+    struct rlimit rl;
+    if (prlimit((pid_t)pid, RLIMIT_NICE, NULL, &rl) != 0)
+        return 20; /* unknown: assume nice can only be raised */
+    if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= 40)
+        return -20;
+    return 20 - (int)rl.rlim_cur;
+}
+
+static void prio_init(void)
+{
+    errno = 0;
+    int n = getpriority(PRIO_PROCESS, (id_t)getpid()); /* the main thread's */
+    if (n == -1 && errno) {
+        errno = 0;
+        n = getpriority(PRIO_PROCESS, 0);
+        if (n == -1 && errno)
+            n = 0;
+    }
+    prio_cap = has_cap_sys_nice();
+    prio_home = n;
+    prio_floor = nice_floor_of(0);
+    prio_class = aw_priority_class_of_nice(n);
+    prio_class_nice = n;
+}
+
+int aw_nice_floor(int pid)
+{
+    pthread_once(&prio_once, prio_init);
+    return nice_floor_of(pid);
+}
+
+/* The nice a thread gets for a wanted one, given where the threads of its process started (home)
+ * and the floor. Within [floor, 19] every value can be reached from every other one, so any change
+ * can be undone later: a wanted value below the floor is raised to it. When even home is below the
+ * floor, a thread whose nice went up could never come back down: nothing moves. */
+int aw_nice_allowed(int want, int home, int floor)
+{
+    if (floor > home)
+        return home;
+    if (want < floor)
+        want = floor;
+    if (want < -20)
+        want = -20;
+    if (want > 19)
+        want = 19;
+    return want;
+}
+
+/* the nice of a NORMAL-level thread now: the class's, background mode included */
+static int prio_class_nice_locked(void)
+{
+    if (prio_bg && prio_class_nice < PRIO_NICE_IDLE_CLASS)
+        return PRIO_NICE_IDLE_CLASS;
+    return prio_class_nice;
+}
+
+static int prio_thread_nice_locked(const aw_object *o)
+{
+    int d = aw_priority_level_delta(o->priority);
+    if (o->bg && d < PRIO_DELTA_IDLE)
+        d = PRIO_DELTA_IDLE;
+    return aw_nice_allowed(prio_class_nice_locked() + d, prio_home, prio_floor);
+}
+
+/* Whether o's tid still names o's thread. A runtime thread leaves through ExitThread (or
+ * TerminateThread), which marks it finished under wait_lock before the tid can be reused; any
+ * other thread can end unseen, so it is looked up among this process's threads. */
+static int prio_tid_ok_locked(const aw_object *o)
+{
+    if (!o->tid || o->finished)
+        return 0;
+    if (o->proc || o == main_thread_obj)
+        return 1;
+    return syscall(SYS_tgkill, (pid_t)getpid(), (pid_t)o->tid, 0) == 0;
+}
+
+/* Gives o's thread the nice of its class and level; a thread without a tid yet gets it in
+ * thread_start. */
+static void prio_apply_locked(aw_object *o)
+{
+    if (!prio_tid_ok_locked(o))
+        return;
+    int t = prio_thread_nice_locked(o);
+    if (o->nice_set && o->nice == t)
+        return;
+    if (setpriority(PRIO_PROCESS, (id_t)o->tid, t) == 0) {
+        o->nice = t;
+        o->nice_set = 1;
+    }
+}
+
+/* Remembers a thread the runtime did not create (it has no place in thread_registry), so a class
+ * change keeps its level. */
+static void prio_track_locked(aw_object *o)
+{
+    if (o->proc || o == main_thread_obj || o->prio_listed)
+        return;
+    o->prio_listed = 1;
+    o->next_foreign = prio_foreign;
+    prio_foreign = o;
+}
+
+static int prio_known_tid_locked(DWORD tid)
+{
+    for (aw_object *o = thread_registry; o; o = o->next_thread)
+        if (o->tid == tid)
+            return 1;
+    for (aw_object *o = prio_foreign; o; o = o->next_foreign)
+        if (o->tid == tid)
+            return 1;
+    return 0;
+}
+
+/* After a class change: every thread of the process. Those the runtime knows keep their level;
+ * the others (host library threads) run at the class's NORMAL level. */
+static void prio_apply_all_locked(void)
+{
+    for (aw_object *o = thread_registry; o; o = o->next_thread)
+        prio_apply_locked(o);
+    for (aw_object *o = prio_foreign; o; o = o->next_foreign)
+        prio_apply_locked(o);
+    DIR *d = opendir("/proc/self/task");
+    if (!d)
+        return;
+    int t = aw_nice_allowed(prio_class_nice_locked(), prio_home, prio_floor);
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        char *end;
+        unsigned long tid = strtoul(e->d_name, &end, 10);
+        if (!tid || *end || prio_known_tid_locked((DWORD)tid))
+            continue;
+        setpriority(PRIO_PROCESS, (id_t)tid, t);
+    }
+    closedir(d);
+}
+
+DWORD aw_priority_class(void)
+{
+    pthread_once(&prio_once, prio_init);
+    pthread_mutex_lock(&wait_lock);
+    DWORD c = prio_class;
+    pthread_mutex_unlock(&wait_lock);
+    return c;
+}
+
+/* SetPriorityClass for this process: 0 or a Windows error code. Without the right to reach nice
+ * -20, REALTIME becomes HIGH, as on Windows without the privilege to raise base priorities. */
+DWORD aw_set_priority_class(DWORD cls)
+{
+    pthread_once(&prio_once, prio_init);
+    if (cls == AW_PROCESS_MODE_BACKGROUND_BEGIN || cls == AW_PROCESS_MODE_BACKGROUND_END) {
+        int begin = cls == AW_PROCESS_MODE_BACKGROUND_BEGIN;
+        pthread_mutex_lock(&wait_lock);
+        if (prio_bg == begin) {
+            pthread_mutex_unlock(&wait_lock);
+            return begin ? 402 /* ERROR_PROCESS_MODE_ALREADY_BACKGROUND */
+                         : 403 /* ERROR_PROCESS_MODE_NOT_BACKGROUND */;
+        }
+        prio_bg = begin;
+        prio_active = 1;
+        prio_apply_all_locked();
+        pthread_mutex_unlock(&wait_lock);
+        return 0;
+    }
+    int nice = aw_priority_class_nice(cls);
+    if (nice == INT_MIN)
+        return 87; /* ERROR_INVALID_PARAMETER */
+    if (cls == AW_REALTIME_PRIORITY_CLASS && prio_floor > -20) {
+        cls = AW_HIGH_PRIORITY_CLASS;
+        nice = aw_priority_class_nice(cls);
+    }
+    pthread_mutex_lock(&wait_lock);
+    prio_class = cls;
+    prio_class_set = 1;
+    prio_class_nice = nice;
+    prio_active = 1;
+    prio_apply_all_locked();
+    pthread_mutex_unlock(&wait_lock);
+    return 0;
+}
+
+/* The nice a child process starts with (CreateProcess, after fork); INT_MIN when it can keep the
+ * one it inherits. *cls gets the class it was given, 0 when its nice tells its class. A class in
+ * the creation flags wins (the lowest, when several are given). Otherwise the child is NORMAL,
+ * unless this process is IDLE or BELOW_NORMAL (it then inherits that class) or never set a class
+ * (it then starts at the nice this process started with, as any Linux child would). */
+int aw_child_nice(DWORD flags, DWORD *cls)
+{
+    static const DWORD lowest_first[] = {AW_IDLE_PRIORITY_CLASS, AW_BELOW_NORMAL_PRIORITY_CLASS,
+                                         AW_NORMAL_PRIORITY_CLASS, AW_ABOVE_NORMAL_PRIORITY_CLASS,
+                                         AW_HIGH_PRIORITY_CLASS, AW_REALTIME_PRIORITY_CLASS};
+    DWORD c = 0;
+    for (size_t i = 0; i < sizeof lowest_first / sizeof *lowest_first && !c; i++)
+        if (flags & lowest_first[i])
+            c = lowest_first[i];
+    *cls = 0;
+    int nice;
+    if (c) {
+        pthread_once(&prio_once, prio_init);
+        if (c == AW_REALTIME_PRIORITY_CLASS && prio_floor > -20)
+            c = AW_HIGH_PRIORITY_CLASS;
+        nice = aw_priority_class_nice(c);
+    } else {
+        pthread_mutex_lock(&wait_lock);
+        int active = prio_active, set = prio_class_set;
+        DWORD pc = prio_class;
+        int cn = prio_class_nice;
+        pthread_mutex_unlock(&wait_lock);
+        if (!active)
+            return INT_MIN; /* no thread moved from where the process started */
+        if (set && pc != AW_IDLE_PRIORITY_CLASS && pc != AW_BELOW_NORMAL_PRIORITY_CLASS) {
+            c = AW_NORMAL_PRIORITY_CLASS;
+            nice = aw_priority_class_nice(c);
+        } else {
+            c = set ? pc : 0;
+            nice = cn;
+        }
+    }
+    *cls = c;
+    return aw_nice_allowed(nice, prio_home, prio_floor);
+}
+
 static void *thread_start(void *p)
 {
     aw_object *o = p;
@@ -301,6 +623,8 @@ static void *thread_start(void *p)
     pthread_mutex_lock(&wait_lock);
     o->tid = aw_current_tid();
     thread_register(o);
+    if (prio_active)
+        prio_apply_locked(o); /* a level set before the thread had a tid; else NORMAL, not the creator's */
     while (o->suspended)
         pthread_cond_wait(&wait_cond, &wait_lock);
     pthread_mutex_unlock(&wait_lock);
@@ -437,14 +761,77 @@ API(kernel32, DWORD, GetThreadId, (HANDLE h))
     aw_object *o = aw_handle_get(h, H_THREAD);
     return o ? o->tid : 0;
 }
-API(kernel32, BOOL, SetThreadPriority, (HANDLE h, int p)) { return TRUE; }
-API(kernel32, int, GetThreadPriority, (HANDLE h)) { return 0; }
 /* thread object of a handle or the current-thread pseudo handle */
 static aw_object *thread_of(HANDLE h)
 {
     if (h == (HANDLE)-2)
         h = aw_current_thread_handle();
     return aw_handle_get(h, H_THREAD);
+}
+
+/* The level becomes a nice value as described at "priorities" above. A thread with no tid yet (just
+ * created) gets it when it starts. A process handle stands for the process's main thread: the
+ * primary-thread handle CreateProcess returns is one (k32_proc.c). Background mode can only be
+ * entered and left by the thread itself. */
+API(kernel32, BOOL, SetThreadPriority, (HANDLE h, int p))
+{
+    aw_object *o = thread_of(h);
+    int pid = !o && h != (HANDLE)-1 ? aw_process_pid(h) : 0;
+    if (pid == (int)getpid())
+        o = main_thread_obj;
+    if (!o && !pid) {
+        aw_set_last_error(6); /* ERROR_INVALID_HANDLE */
+        return FALSE;
+    }
+    if (p == AW_THREAD_MODE_BACKGROUND_BEGIN || p == AW_THREAD_MODE_BACKGROUND_END) {
+        int begin = p == AW_THREAD_MODE_BACKGROUND_BEGIN;
+        if (!o || o->tid != aw_current_tid()) {
+            aw_set_last_error(87); /* ERROR_INVALID_PARAMETER */
+            return FALSE;
+        }
+        pthread_once(&prio_once, prio_init);
+        pthread_mutex_lock(&wait_lock);
+        if (o->bg == begin) {
+            pthread_mutex_unlock(&wait_lock);
+            aw_set_last_error(begin ? 400 /* ERROR_THREAD_MODE_ALREADY_BACKGROUND */
+                                    : 401 /* ERROR_THREAD_MODE_NOT_BACKGROUND */);
+            return FALSE;
+        }
+        o->bg = begin;
+        prio_active = 1;
+        prio_track_locked(o);
+        prio_apply_locked(o);
+        pthread_mutex_unlock(&wait_lock);
+        return TRUE;
+    }
+    if (p < -15 || p > 15) {
+        aw_set_last_error(87);
+        return FALSE;
+    }
+    if (!o)
+        return aw_process_set_thread_priority(h, p);
+    pthread_once(&prio_once, prio_init);
+    pthread_mutex_lock(&wait_lock);
+    __atomic_store_n(&o->priority, p, __ATOMIC_RELAXED);
+    prio_active = 1;
+    prio_track_locked(o);
+    prio_apply_locked(o);
+    pthread_mutex_unlock(&wait_lock);
+    return TRUE;
+}
+
+API(kernel32, int, GetThreadPriority, (HANDLE h))
+{
+    aw_object *o = thread_of(h);
+    int pid = !o && h != (HANDLE)-1 ? aw_process_pid(h) : 0;
+    if (pid == (int)getpid())
+        o = main_thread_obj;
+    if (o)
+        return __atomic_load_n(&o->priority, __ATOMIC_RELAXED);
+    if (pid)
+        return aw_process_get_thread_priority(h);
+    aw_set_last_error(6);
+    return 0x7fffffff; /* THREAD_PRIORITY_ERROR_RETURN */
 }
 
 /* The boost flag has no scheduler behind it on Linux; it is kept so Get returns what Set stored. */

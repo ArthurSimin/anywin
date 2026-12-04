@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-03",
+ "generated": "2026-12-04",
  "programs": {
   "todo.exe": [
    [
@@ -34785,7 +34785,23 @@
     "InitSecurityInterfaceW"
    ]
   ],
-  "build/steam_api/steam_api_probe.exe": [
+  "build/steam_api/game/probe.exe": [
+   [
+    "advapi32",
+    "RegCloseKey"
+   ],
+   [
+    "advapi32",
+    "RegOpenKeyExA"
+   ],
+   [
+    "advapi32",
+    "RegQueryValueExA"
+   ],
+   [
+    "kernel32",
+    "CloseHandle"
+   ],
    [
     "kernel32",
     "DeleteCriticalSection"
@@ -34797,6 +34813,10 @@
    [
     "kernel32",
     "FreeLibrary"
+   ],
+   [
+    "kernel32",
+    "GetExitCodeProcess"
    ],
    [
     "kernel32",
@@ -34821,6 +34841,14 @@
    [
     "kernel32",
     "LoadLibraryA"
+   ],
+   [
+    "kernel32",
+    "LoadLibraryExA"
+   ],
+   [
+    "kernel32",
+    "OpenProcess"
    ],
    [
     "kernel32",
@@ -34880,6 +34908,10 @@
    ],
    [
     "msvcrt",
+    "__stdio_common_vsprintf"
+   ],
+   [
+    "msvcrt",
     "_cexit"
    ],
    [
@@ -34896,6 +34928,10 @@
    ],
    [
     "msvcrt",
+    "_execute_onexit_table"
+   ],
+   [
+    "msvcrt",
     "_exit"
    ],
    [
@@ -34904,11 +34940,19 @@
    ],
    [
     "msvcrt",
+    "_initialize_onexit_table"
+   ],
+   [
+    "msvcrt",
     "_initterm"
    ],
    [
     "msvcrt",
     "_initterm_e"
+   ],
+   [
+    "msvcrt",
+    "_register_onexit_function"
    ],
    [
     "msvcrt",
@@ -34956,6 +35000,10 @@
    ],
    [
     "msvcrt",
+    "putchar"
+   ],
+   [
+    "msvcrt",
     "puts"
    ],
    [
@@ -34977,14 +35025,6 @@
    [
     "msvcrt",
     "strncmp"
-   ],
-   [
-    "msvcrt",
-    "strstr"
-   ],
-   [
-    "msvcrt",
-    "strtoul"
    ]
   ]
  }

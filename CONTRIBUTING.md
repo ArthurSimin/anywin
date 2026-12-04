@@ -6,15 +6,19 @@ written for people and coding agents alike); this page is the short version.
 
 ## Reporting a program
 
-Open an issue with:
+Open a [compatibility report](https://github.com/gringoestrangeiro/anywin/discussions/new?category=compatibility-reports)
+(one thread per program), or an issue if it is a bug in anywin itself. Include:
 
-- the program's name and version, and where it comes from (a download link if it is free);
+- the program's name and version (a link only for free/open-source programs; never for commercial
+  games or software);
 - the output of `build/anywin --list program.exe` (which imports are missing);
 - the log of a run with `ANYWIN_DEBUG=1 ./program 2> log.txt` (unimplemented functions are
   printed when called; the debug flag adds failed `GetProcAddress` / `LoadLibrary` lookups);
 - what you expected and what happened instead.
 
-Please do not attach commercial programs or their files.
+Do not attach or link game files, DLLs, executables, cracks or ways to obtain commercial software.
+Screenshots and text logs only. The full format, statuses and rules are in
+[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 ## Building and testing
 
