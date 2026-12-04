@@ -53,7 +53,7 @@ static int verbose;
  * library the runtime dlopens, e.g. opengl32 -> libGL), 0 static, 1 dynamic */
 static int link_dynamic = -1;
 static int needs_dynamic;
-static int saw_steam; /* the program references steam_api64/steam_api */
+static int saw_steam; /* the program embeds steam_api64/steam_api (--steam) */
 static const char *needs_dynamic_why;
 static int opt_steam;
 
@@ -663,11 +663,11 @@ static int lookup_dep(int from, const char *dll, char **pathp)
     return find_loaded(dll); /* e.g. --bundle FILE from outside the search folders */
 }
 
-/* Steam is opt-in: steamclient.so exists only as a host shared library, so reaching the running
- * client needs a dynamic ELF, but a reference to steam_api64 must not force that by itself.
- * Without --steam the bridge reports that Steam is unavailable and the rest of the program keeps
- * working in a static ELF. Called for a dependency name and for a resolved forwarder target, so a
- * DLL that forwards to steam_api64 arms the bridge too. */
+/* Steam is opt-in. The game's own steam_api64.dll is embedded like any DLL; with --steam the
+ * runtime's steamclient64 (libanywin_steam.o) is linked too, which that DLL loads to reach the
+ * running native client. steamclient.so exists only as a host shared library, so this makes the
+ * ELF dynamic. Without --steam the program stays static and Steam reports that it is not running,
+ * as on a Windows machine without Steam. */
 static void note_steam(const char *name)
 {
     if (!opt_steam)
@@ -897,7 +897,6 @@ static void chase(int t, const char *fname, int ord, Import *out, int depth)
             return;
         }
         if (is_system_dll(dll)) {
-            note_steam(dll); /* a forwarder to steam_api64 arms the bridge; it has no ".dll" text */
             char ns[256];
             snprintf(ns, sizeof ns, "%s", aw_normalize_module(dll));
             const char *name = fn ? fn : aw_ordinal_name(ns, fo);
@@ -1441,8 +1440,9 @@ static void usage(void)
             "  --dynamic       always link a dynamic ELF (libc.so); by default only programs that use\n"
             "                  a DLL backed by a system library (opengl32 -> libGL, vulkan-1 -> libvulkan)\n"
             "                  are linked dynamically\n"
-            "  --steam         link dynamically to use the running Steam client (steamclient.so); a\n"
-            "                  reference to steam_api64/steam_api without --steam stays static\n"
+            "  --steam         let the game's steam_api64.dll reach the running Steam client\n"
+            "                  (steamclient.so); links dynamically. Without it, Steam is not running\n"
+            "                  for the program and the ELF stays static\n"
             "  -v              verbose\n");
     exit(2);
 }
@@ -1493,11 +1493,9 @@ int main(int argc, char **argv)
         usage();
     if (opt_no_dlls && (nbundles || opt_bundle_all))
         die("--no-dlls cannot be combined with --bundle or --bundle-all");
-    /* --steam needs the import check that --no-dlls skips, or the ELF would be static and Steam
-     * could never init; --static --steam stays allowed as the clean-failure path. */
-    if (opt_steam && opt_no_dlls && link_dynamic < 0)
-        die("--steam needs the import check that --no-dlls disables; drop --no-dlls "
-            "(or pass --static for a deliberate Steam-less build)");
+    /* the client is used through the game's own steam_api64.dll, which --no-dlls leaves out */
+    if (opt_steam && opt_no_dlls)
+        die("--steam needs the game's steam_api64.dll embedded; it cannot be combined with --no-dlls");
     if (!cc)
         cc = "cc";
     char outbuf[PATH_MAX];
@@ -1517,11 +1515,21 @@ int main(int argc, char **argv)
     }
     if (access(rt, R_OK))
         die("runtime object %s not found", rt);
+    /* --steam: the Steam client bridge, next to the runtime object */
+    char rtsteam[2 * PATH_MAX + 32];
+    if (opt_steam) {
+        char *d = dir_of(rt);
+        snprintf(rtsteam, sizeof rtsteam, "%s/libanywin_steam.o", d);
+        free(d);
+        if (access(rtsteam, R_OK))
+            die("--steam: %s not found", rtsteam);
+    }
 
     /* Which symbols does the runtime provide?  (system DLL detection and reporting) */
     {
-        char cmd[2 * PATH_MAX + 64];
-        snprintf(cmd, sizeof cmd, "nm -g --defined-only '%s' 2>/dev/null", rt);
+        char cmd[5 * PATH_MAX + 128];
+        snprintf(cmd, sizeof cmd, "nm -g --defined-only '%s' %s%s%s 2>/dev/null", rt,
+                 opt_steam ? "'" : "", opt_steam ? rtsteam : "", opt_steam ? "'" : "");
         FILE *p = popen(cmd, "r");
         if (p) {
             size_t len = 0;
@@ -1599,11 +1607,6 @@ int main(int argc, char **argv)
                         left);
         }
     } else {
-        /* --no-dlls skips dependency discovery, but the bridge must still arm when the EXE
-         * itself imports steam_api64; its import table is already parsed, so record it here
-         * instead of pulling in every dependency. */
-        for (int k = 0; k < mods[0].ndlls; k++)
-            note_steam(mods[0].dlls[k]);
         resolve_all();
     }
     compute_deps(); /* module indices only: the static set guides plan_bases */
@@ -1750,17 +1753,16 @@ int main(int argc, char **argv)
     char *extra = getenv("ANYWIN_LDFLAGS") ? strdup(getenv("ANYWIN_LDFLAGS")) : NULL;
     for (char *t = extra ? strtok(extra, " ") : NULL; t && n < 40 + nsectopts; t = strtok(NULL, " "))
         ld[n++] = t;
-    /* Arm the bridge only for a program that actually references Steam. The Steam client is a
-     * host shared library, so a static link cannot reach it; say so instead of arming a dead
-     * bridge. */
+    /* The bridge is linked only into a program that embeds Valve's steam_api64. The client is a
+     * host shared library, so a static link cannot reach it; say so. */
     if (opt_steam && !saw_steam)
-        fprintf(stderr, "anywin: --steam: no reference to steam_api64/steam_api found; the Steam "
-                        "bridge is not used\n");
+        fprintf(stderr, "anywin: --steam: no steam_api64/steam_api found; the Steam client bridge "
+                        "is not linked\n");
     if (opt_steam && saw_steam && !dyn)
-        fprintf(stderr, "anywin: --steam on a static ELF: Steam cannot init; omit --static to use "
-                        "the bridge\n");
+        fprintf(stderr, "anywin: --steam on a static ELF: Steam cannot start; omit --static to "
+                        "use it\n");
     if (opt_steam && saw_steam)
-        ld[n++] = "-Wl,--defsym=__anywin_steam=1";
+        ld[n++] = rtsteam;
     ld[n] = NULL;
     if (run(ld))
         die("linking failed (work dir %s)", wd);

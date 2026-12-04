@@ -1,296 +1,225 @@
-/* Steam API bridge regression probe. Every value is checked against what the client under test
- * reports (tests/steamclient_fake.c, or a real Steam client when STEAM_TEST_APPID is set), so a
- * hard-coded ownership, identity or app id answer fails the probe.
+/* Steam client bridge probe, used by tests/steam_api.sh. Built with MinGW.
  *
- * The init version list is the one Geometry Dash 2.2 passes (read out of its PE image): the SDK's
- * STEAM*_INTERFACE_VERSION macros, several of which are literal macro-name strings. A real client
- * answers exactly this list, and the bridge must validate and forward it unchanged.
+ * It plays the game: it imports a steam_api64.dll (tests/steam_api_fake.c, which finds and loads
+ * the client like Valve's DLL) and calls the interfaces the client returns through their MSVC
+ * vtables, by slot number, the way code compiled by MSVC against the Steamworks SDK does:
+ *   - `this` in rcx, a returned struct (CSteamID) through a hidden pointer after `this`;
+ *   - overloads in reverse declaration order: GetStat(float *) is slot 0, GetStat(int32 *) slot 1;
+ *   - float arguments in the register of their position (SetStat's float is in xmm2);
+ *   - callback structs packed to 8 bytes (LobbyCreated_t is 16 bytes, the lobby at offset 8).
+ * The native side (tests/steamclient_fake.cpp) has the GCC layout and the Linux packing.
  *
- * Usage: steam_api_probe <mode> [expected-appid]
- *   fake      initialise against the fake client and check every forwarded value
- *   nosteam   a program relinked without --steam must refuse Steam support and name --steam
- *   mismatch  SteamAppId disagrees with the client's app id
- *   noappid   no SteamAppId and no steam_appid.txt
- *   badver    the client lacks an interface the game was compiled against
- *   real      a real client: init must succeed (77 when it is not running)
+ * Usage: steam_api_probe steam        the client must load and every check must pass
+ *        steam_api_probe nosteam      the client must not load (no --steam, or Steam not running)
  */
 #include <windows.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-typedef unsigned int HSteamUser;
+__declspec(dllimport) int SteamFake_Init(char *why, int len);
+__declspec(dllimport) void *SteamFake_Proc(const char *name);
 
-/* Geometry Dash 2.2's SteamInternal_SteamAPI_Init argument, verbatim. */
-static const char gd_versions[] =
-    "SteamController008\0"
-    "SteamFriends018\0"
-    "STEAMHTMLSURFACE_INTERFACE_VERSION_005\0"
-    "STEAMHTTP_INTERFACE_VERSION003\0"
-    "SteamInput007\0"
-    "STEAMINVENTORY_INTERFACE_V003\0"
-    "SteamMatchMakingServers003\0"
-    "SteamMatchMaking009\0"
-    "STEAMMUSIC_INTERFACE_VERSION001\0"
-    "SteamNetworkingMessages002\0"
-    "SteamNetworkingSockets013\0"
-    "SteamNetworking006\0"
-    "STEAMPARENTALSETTINGS_INTERFACE_VERSION001\0"
-    "SteamParties002\0"
-    "STEAMREMOTEPLAY_INTERFACE_VERSION004\0"
-    "STEAMREMOTESTORAGE_INTERFACE_VERSION016\0"
-    "STEAMSCREENSHOTS_INTERFACE_VERSION003\0"
-    "STEAMUGC_INTERFACE_VERSION021\0"
-    "STEAMUSERSTATS_INTERFACE_VERSION013\0"
-    "SteamUser023\0"
-    "STEAMVIDEO_INTERFACE_V007\0";
+#define FAKE_APPID 424242u
+#define FAKE_STEAMID 76561190000000001ull
+#define FAKE_CALL 0xC0FFEEull
+#define FAKE_LOBBY 0x0186000000001234ull
 
-static int fails;
+static int failures;
+#define CHECK(c, ...)                                                                              \
+    do {                                                                                           \
+        if (!(c)) {                                                                                \
+            printf("FAIL: " __VA_ARGS__);                                                          \
+            printf("\n");                                                                          \
+            failures++;                                                                            \
+        }                                                                                          \
+    } while (0)
 
-static void check(const char *what, int cond)
-{
-    printf("%s %s\n", cond ? "ok" : "FAIL", what);
-    fails += !cond;
-}
+/* method `slot` of an interface */
+#define M(obj, slot) ((*(void ***)(obj))[slot])
 
-/* CCallbackBase layout: vptr, uint8 flags, 3 bytes padding, int callback id. */
 typedef struct {
-    void **vtable;
-    unsigned char flags;
-    unsigned char pad[3];
-    int id;
-    int called;
-    int got;
-} test_callback;
+    int32_t user;
+    int32_t id;
+    uint8_t *param;
+    int32_t size;
+} CallbackMsg_t; /* 24 bytes: packed to 8 */
 
-static void test_cb_run(void *self, void *param)
+typedef struct {
+    int32_t result;
+    uint64_t lobby;
+} LobbyCreated_t; /* 16 bytes: the lobby at offset 8 */
+
+typedef struct {
+    uint64_t call;
+    int32_t id;
+    uint32_t size;
+} SteamAPICallCompleted_t;
+
+static int hook_severity = -1;
+static char hook_text[64];
+static void warning_hook(int severity, const char *text)
 {
-    test_callback *c = self;
-    c->called++;
-    c->got = *(int *)param;
+    hook_severity = severity;
+    snprintf(hook_text, sizeof hook_text, "%s", text ? text : "(null)");
 }
 
-/* When set, the shutdown callback calls this (SteamAPI_Shutdown) before returning, so Shutdown runs
- * from inside RunCallbacks' dispatch and must not deadlock on the run lock RunCallbacks holds. */
-static void (*g_shutdown)(void);
-static int shutdown_cb_ran;
-
-static void test_cb_shutdown(void *self, void *param)
+static void *get_iface(void *client, int slot, int user, int pipe, const char *version)
 {
-    test_cb_run(self, param);
-    shutdown_cb_ran = 1;
-    if (g_shutdown)
-        g_shutdown();
+    void *r = ((void *(*)(void *, int, int, const char *))M(client, slot))(client, user, pipe, version);
+    CHECK(r != NULL, "%s: not returned", version);
+    return r;
 }
 
-static void *test_cb_vt[3] = {(void *)test_cb_run, 0, 0};
-static void *test_cb_shutdown_vt[3] = {(void *)test_cb_shutdown, 0, 0};
-
-/* The bridge's CSteamID hidden-return thunk must preserve RSI, which the Windows x64 ABI makes
- * callee-saved. A sentinel loaded into RSI around the GetSteamID call catches a thunk that saves it
- * to the wrong frame slot, where the native method overwrites it. The asm supplies the MSVC member
- * register state (this in rcx, result buffer in rdx), exactly as the direct call below does. */
-static int getsteamid_preserves_rsi(void *iface, unsigned long long *out)
+static int run_steam(void)
 {
-    void *fnv = (void *)(*(void ***)iface)[2];
-    unsigned char ok;
-    __asm__ volatile("movq %[fn], %%r11\n\t"
-                     "movq %[iface], %%rcx\n\t"
-                     "movq %[out], %%rdx\n\t"
-                     "movl $0x1234abcd, %%esi\n\t"
-                     "callq *%%r11\n\t"
-                     "cmpl $0x1234abcd, %%esi\n\t"
-                     "sete %[ok]\n\t"
-                     : [ok] "=q"(ok)
-                     : [fn] "m"(fnv), [iface] "m"(iface), [out] "m"(out)
-                     : "rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "xmm0", "xmm1",
-                       "xmm2", "xmm3", "xmm4", "xmm5", "memory");
-    return ok;
+    void *(*create)(const char *, int *) = (void *(*)(const char *, int *))SteamFake_Proc("CreateInterface");
+    BOOL (*bget)(int, CallbackMsg_t *, int *) = (BOOL (*)(int, CallbackMsg_t *, int *))SteamFake_Proc("Steam_BGetCallback");
+    BOOL (*bfree)(int) = (BOOL (*)(int))SteamFake_Proc("Steam_FreeLastCallback");
+    BOOL (*callres)(int, uint64_t, void *, int, int, BOOL *) =
+        (BOOL (*)(int, uint64_t, void *, int, int, BOOL *))SteamFake_Proc("Steam_GetAPICallResult");
+    if (!create || !bget || !bfree || !callres) {
+        printf("FAIL: steamclient64 exports missing\n");
+        return 1;
+    }
+    void *client = create("SteamClient023", NULL);
+    if (!client) {
+        printf("FAIL: CreateInterface(SteamClient023)\n");
+        return 1;
+    }
+    int pipe = ((int (*)(void *))M(client, 0))(client);
+    int user = ((int (*)(void *, int))M(client, 2))(client, pipe);
+    CHECK(pipe == 7 && user == 9, "pipe %d user %d", pipe, user);
+
+    void *suser = get_iface(client, 5, user, pipe, "SteamUser023");
+    void *sfriends = get_iface(client, 8, user, pipe, "SteamFriends018");
+    void *sutils = ((void *(*)(void *, int, const char *))M(client, 9))(client, pipe, "SteamUtils011");
+    CHECK(sutils != NULL, "SteamUtils011: not returned");
+    void *smm = get_iface(client, 10, user, pipe, "SteamMatchMaking009");
+    void *sstats = get_iface(client, 13, user, pipe, "STEAMUSERSTATS_INTERFACE_VERSION013");
+    void *sapps = get_iface(client, 15, user, pipe, "STEAMAPPS_INTERFACE_VERSION009");
+    if (failures)
+        return 1;
+
+    /* struct returns through the hidden pointer */
+    uint64_t id = 0;
+    void *r = ((void *(*)(void *, uint64_t *))M(suser, 2))(suser, &id);
+    CHECK(id == FAKE_STEAMID && r == &id, "GetSteamID %llu", (unsigned long long)id);
+    id = 0;
+    ((void *(*)(void *, uint64_t *, int, int))M(sfriends, 3))(sfriends, &id, 2, 4);
+    CHECK(id == FAKE_STEAMID + 102, "GetFriendByIndex %llu", (unsigned long long)id);
+    CHECK(((int (*)(void *, int))M(sfriends, 2))(sfriends, 4) == 3, "GetFriendCount");
+    const char *persona = ((const char *(*)(void *))M(sfriends, 0))(sfriends);
+    CHECK(persona && !strcmp(persona, "fake-persona"), "GetPersonaName");
+    CHECK(((BOOL (*)(void *))M(suser, 1))(suser) & 0xff, "BLoggedOn");
+
+    /* CGameID by value */
+    ((void (*)(void *, uint64_t, int, const char *))M(suser, 5))(suser, 0x0102030405060708ull, 7, "extra");
+
+    /* overloads in MSVC order, floats by position */
+    float f = 0;
+    int32_t i32 = 0;
+    CHECK(((BOOL (*)(void *, const char *, float *))M(sstats, 0))(sstats, "floats", &f) & 0xff, "GetStat(float)");
+    CHECK(f == 2.5f, "GetStat(float) value %f", f);
+    CHECK(((BOOL (*)(void *, const char *, int32_t *))M(sstats, 1))(sstats, "ints", &i32) & 0xff, "GetStat(int32)");
+    CHECK(i32 == 7, "GetStat(int32) value %d", (int)i32);
+    CHECK(((BOOL (*)(void *, const char *, float))M(sstats, 2))(sstats, "floats", 4.25f) & 0xff, "SetStat(float)");
+    CHECK(((BOOL (*)(void *, const char *, int32_t))M(sstats, 3))(sstats, "ints", 11) & 0xff, "SetStat(int32)");
+    CHECK(((BOOL (*)(void *, const char *, float, double))M(sstats, 4))(sstats, "rate", 1.5f, 3.0) & 0xff,
+          "UpdateAvgRateStat");
+
+    /* function pointers the client calls back */
+    ((void (*)(void *, void (*)(int, const char *)))M(client, 21))(client, warning_hook);
+    CHECK(hook_severity == 1 && !strcmp(hook_text, "fake warning"), "warning hook: %d '%s'", hook_severity,
+          hook_text);
+
+    /* RunFrame moved between interface versions: slot 19 in SteamClient023, 20 in SteamClient020 */
+    ((void (*)(void *))M(client, 19))(client);
+    ((void (*)(void *))M(client, 19))(client);
+    unsigned frames = ((unsigned (*)(void *))M(client, 20))(client);
+    CHECK(frames == 2, "SteamClient023 RunFrame count %u", frames);
+    void *client020 = create("SteamClient020", NULL);
+    CHECK(client020 != NULL, "CreateInterface(SteamClient020)");
+    if (client020) {
+        ((void (*)(void *))M(client020, 20))(client020);
+        frames = ((unsigned (*)(void *))M(client020, 21))(client020);
+        CHECK(frames == 1001, "SteamClient020 RunFrame count %u", frames);
+    }
+
+    /* paths: the game sees Windows paths */
+    char path[260] = "";
+    unsigned n = ((unsigned (*)(void *, unsigned, char *, unsigned))M(sapps, 18))(sapps, FAKE_APPID, path, sizeof path);
+    CHECK(!strcmp(path, "Z:\\opt\\fake-steam\\common\\Fake Game"), "GetAppInstallDir '%s'", path);
+    CHECK(n == strlen(path) + 1, "GetAppInstallDir length %u for '%s'", n, path);
+    path[0] = 0;
+    CHECK(((BOOL (*)(void *, char *, int))M(suser, 6))(suser, path, sizeof path) & 0xff, "GetUserDataFolder");
+    CHECK(!strcmp(path, "Z:\\opt\\fake-steam\\userdata\\42\\424242\\local"), "GetUserDataFolder '%s'", path);
+
+    CHECK(((unsigned (*)(void *))M(sutils, 8))(sutils) == FAKE_APPID, "GetAppID");
+
+    /* a call result and its callbacks, in the Windows layout */
+    uint64_t call = ((uint64_t (*)(void *, int, int))M(smm, 13))(smm, 2, 4);
+    CHECK(call == FAKE_CALL, "CreateLobby %llx", (unsigned long long)call);
+    CallbackMsg_t msg;
+    int unused;
+    CHECK(bget(pipe, &msg, &unused) & 0xff, "no LobbyCreated_t callback");
+    CHECK(msg.id == 513 && msg.size == (int)sizeof(LobbyCreated_t), "callback %d size %d", (int)msg.id, (int)msg.size);
+    if (msg.id == 513 && msg.param) {
+        LobbyCreated_t *l = (LobbyCreated_t *)msg.param;
+        CHECK(l->result == 1 && l->lobby == FAKE_LOBBY, "LobbyCreated_t %d %llx", (int)l->result,
+              (unsigned long long)l->lobby);
+    }
+    bfree(pipe);
+    CHECK(bget(pipe, &msg, &unused) & 0xff, "no SteamAPICallCompleted_t callback");
+    CHECK(msg.id == 703 && msg.size == (int)sizeof(SteamAPICallCompleted_t), "callback %d size %d", (int)msg.id,
+          (int)msg.size);
+    if (msg.id == 703 && msg.param) {
+        SteamAPICallCompleted_t *c = (SteamAPICallCompleted_t *)msg.param;
+        CHECK(c->call == FAKE_CALL && c->id == 513 && c->size == sizeof(LobbyCreated_t),
+              "SteamAPICallCompleted_t %llx %d size %u (the game's layout is %u)", (unsigned long long)c->call,
+              (int)c->id, (unsigned)c->size, (unsigned)sizeof(LobbyCreated_t));
+    }
+    LobbyCreated_t res;
+    BOOL failed = TRUE;
+    memset(&res, 0xcc, sizeof res);
+    CHECK(callres(pipe, FAKE_CALL, &res, sizeof res, 513, &failed) & 0xff, "Steam_GetAPICallResult");
+    CHECK(res.result == 1 && res.lobby == FAKE_LOBBY && !(failed & 0xff), "Steam_GetAPICallResult %d %llx",
+          (int)res.result, (unsigned long long)res.lobby);
+    bfree(pipe);
+    CHECK(!(bget(pipe, &msg, &unused) & 0xff), "unexpected callback %d", (int)msg.id);
+
+    memset(&res, 0xcc, sizeof res);
+    failed = TRUE;
+    CHECK(((BOOL (*)(void *, uint64_t, void *, int, int, BOOL *))M(sutils, 12))(sutils, FAKE_CALL, &res, sizeof res,
+                                                                               513, &failed) & 0xff,
+          "ISteamUtils::GetAPICallResult");
+    CHECK(res.result == 1 && res.lobby == FAKE_LOBBY && !(failed & 0xff), "ISteamUtils::GetAPICallResult %d %llx",
+          (int)res.result, (unsigned long long)res.lobby);
+
+    if (failures)
+        return 1;
+    printf("steam ok\n");
+    return 0;
 }
 
 int main(int argc, char **argv)
 {
-    const char *mode = argc > 1 ? argv[1] : "fake";
-    HMODULE h = LoadLibraryA("steam_api64.dll");
-    if (!h) {
-        printf("steam_api: SKIP (no steam_api64 module)\n");
-        return 77;
-    }
-    int (*init)(const char *, char *) = (void *)GetProcAddress(h, "SteamInternal_SteamAPI_Init");
-    HSteamUser (*getuser)(void) = (void *)GetProcAddress(h, "SteamAPI_GetHSteamUser");
-    HSteamUser (*getpipe)(void) = (void *)GetProcAddress(h, "SteamAPI_GetHSteamPipe");
-    void *(*findif)(HSteamUser, const char *) =
-        (void *)GetProcAddress(h, "SteamInternal_FindOrCreateUserInterface");
-    void (*shut)(void) = (void *)GetProcAddress(h, "SteamAPI_Shutdown");
-    void (*reg)(void *, int) = (void *)GetProcAddress(h, "SteamAPI_RegisterCallback");
-    void (*unreg)(void *, int) = (void *)GetProcAddress(h, "SteamAPI_UnregisterCallback");
-    void (*run)(void) = (void *)GetProcAddress(h, "SteamAPI_RunCallbacks");
-    if (!init || !getuser || !findif) {
-        printf("steam_api: SKIP (entry points not resolved)\n");
-        return 77;
-    }
-
-    char err[1024] = {0};
-    int rc;
-    if (!strcmp(mode, "badver")) {
-        static const char versions[] = "SteamUtils011\0NoSuchInterface001\0";
-        rc = init(versions, err);
-    } else {
-        rc = init(gd_versions, err);
-    }
-    printf("init_rc=%d\ninit_err=%s\n", rc, err);
-
+    const char *mode = argc > 1 ? argv[1] : "steam";
+    char why[512];
+    int ok = SteamFake_Init(why, sizeof why);
+    printf("steam_api64: %s (%s)\n", ok ? "client loaded" : "no client", why);
+    fflush(stdout);
     if (!strcmp(mode, "nosteam")) {
-        check("a program without --steam refuses Steam support", rc == 2);
-        check("the error names --steam", strstr(err, "--steam") != NULL);
-        return fails ? 1 : 0;
-    }
-    if (!strcmp(mode, "noappid")) {
-        /* The real DLL accepts a NULL error buffer; GD passes one, and writing through it crashed. */
-        check("a NULL error buffer is accepted", init(gd_versions, NULL) == 1);
-        check("a missing app id fails init", rc == 1);
-        check("the error names steam_appid.txt", strstr(err, "steam_appid.txt") != NULL);
-        return fails ? 1 : 0;
-    }
-    if (!strcmp(mode, "mismatch")) {
-        check("an app id mismatch fails init", rc == 1);
-        check("the error reports both ids", strstr(err, "app id mismatch") && strstr(err, "424242"));
-        return fails ? 1 : 0;
-    }
-    if (!strcmp(mode, "badver")) {
-        check("a missing interface is a version mismatch", rc == 3);
-        check("the error names the missing interface", strstr(err, "NoSuchInterface001") != NULL);
-        return fails ? 1 : 0;
-    }
-    if (rc != 0) {
-        if (!strcmp(mode, "real") && rc == 2) {
-            printf("steam_api: SKIP (no Steam client)\n");
-            return 77;
+        if (ok) {
+            printf("FAIL: the Steam client loaded\n");
+            return 1;
         }
-        check("init succeeds", 0);
+        printf("nosteam ok\n");
+        return 0;
+    }
+    if (!ok)
         return 1;
-    }
-
-    HSteamUser u = getuser();
-    check("GetHSteamUser is the client's user handle", strcmp(mode, "real") ? u == 9 : u != 0);
-
-    void *utils = findif(u, "SteamUtils011");
-    void *user = findif(u, "SteamUser023");
-    void *apps = findif(u, "STEAMAPPS_INTERFACE_VERSION009");
-    void *friends = findif(u, "SteamFriends018");
-    void *stats = findif(u, "STEAMUSERSTATS_INTERFACE_VERSION013");
-    check("SteamUtils011 is available", utils != NULL);
-    check("SteamUser023 is available", user != NULL);
-    check("STEAMAPPS_INTERFACE_VERSION009 is available", apps != NULL);
-    check("SteamFriends018 is available", friends != NULL);
-    check("STEAMUSERSTATS_INTERFACE_VERSION013 is available", stats != NULL);
-    if (!utils || !user || !apps || !friends)
-        return 1;
-
-    unsigned int appid = ((unsigned int (*)(void *))(*(void ***)utils)[8])(utils);
-    unsigned int server_time = ((unsigned int (*)(void *))(*(void ***)utils)[3])(utils);
-    int universe = ((int (*)(void *))(*(void ***)utils)[2])(utils);
-    const char *country = ((const char *(*)(void *))(*(void ***)utils)[4])(utils);
-    const char *language = ((const char *(*)(void *))(*(void ***)apps)[4])(apps);
-    const char *persona = ((const char *(*)(void *))(*(void ***)friends)[0])(friends);
-    int logged_on = ((unsigned char (*)(void *))(*(void ***)user)[1])(user);
-    /* ISteamUser::GetSteamID returns CSteamID; the Windows x64 ABI writes that value through a
-     * hidden pointer passed in rdx, with `this` still in rcx. Declaring the second argument as the
-     * result buffer makes the compiler pass rcx=shim, rdx=&steamid, the same register state an
-     * MSVC-compiled game produces. */
-    unsigned long long steamid = 0;
-    ((void (*)(void *, unsigned long long *))(*(void ***)user)[2])(user, &steamid);
-    int rsi_ok = getsteamid_preserves_rsi(user, &steamid);
-    int subscribed = ((unsigned char (*)(void *))(*(void ***)apps)[0])(apps);
-    int subscribed_app = ((unsigned char (*)(void *, unsigned int))(*(void ***)apps)[6])(apps, 322170);
-    int dlc = ((unsigned char (*)(void *, unsigned int))(*(void ***)apps)[7])(apps, 322170);
-    int installed = ((unsigned char (*)(void *, unsigned int))(*(void ***)apps)[19])(apps, 322170);
-
-    printf("appid=%u\nserver_time=%u\nuniverse=%d\ncountry=%s\nlanguage=%s\npersona=%s\n"
-           "logged_on=%d\nsteamid=%llu\nsubscribed=%d\nsubscribed_app=%d\ndlc=%d\ninstalled=%d\n",
-           appid, server_time, universe, country ? country : "(null)", language ? language : "(null)",
-           persona ? persona : "(null)", logged_on, steamid, subscribed, subscribed_app, dlc, installed);
-    check("GetSteamID preserves RSI across the hidden-return thunk", rsi_ok);
-
-    if (!strcmp(mode, "fake")) {
-        unsigned int fake_want = argc > 2 ? (unsigned int)strtoul(argv[2], NULL, 10) : 424242;
-        check("GetAppID comes from the client", appid == fake_want);
-        check("GetServerRealTime comes from the client", server_time == 111);
-        check("GetConnectedUniverse comes from the client", universe == 4);
-        check("GetIPCountry comes from the client", country && !strcmp(country, "ZZ"));
-        check("GetCurrentGameLanguage comes from the client", language && !strcmp(language, "fake-language"));
-        check("GetPersonaName comes from the client", persona && !strcmp(persona, "fake-persona"));
-        check("BLoggedOn is not forced true", logged_on == 0);
-        check("GetSteamID comes from the client", steamid == 76561190000000001ull);
-        check("BIsSubscribed is not forced true", subscribed == 0);
-        check("BIsSubscribedApp is not forced true", subscribed_app == 0);
-        check("BIsDlcInstalled is not forced true", dlc == 0);
-        check("BIsAppInstalled is not forced true", installed == 0);
-        check("GetHSteamPipe is the client's pipe handle", getpipe && getpipe() == 7);
-        unsigned int sum5 = ((unsigned int (*)(void *, unsigned, unsigned, unsigned, unsigned, unsigned))(*(void ***)utils)[20])(
-            utils, 1, 2, 3, 4, 5);
-        check("a five-argument method forwards every argument", sum5 == 15);
-        /* ISteamUserStats::SetStat(int), SetStat(float) and UpdateAvgRateStat(const char *, float,
-         * double) pass their arguments in different register files. The integer-only checks above
-         * would not notice a forwarder that drops the float and double. */
-        if (stats) {
-            int seti = ((int (*)(void *, const char *, int))(*(void ***)stats)[3])(stats, "fake", 7);
-            int goti = ((int (*)(void *))(*(void ***)stats)[10])(stats);
-            check("SetStat(int) forwards the integer", seti == 1 && goti == 7);
-            int set = ((int (*)(void *, const char *, float))(*(void ***)stats)[4])(stats, "fake", 1.5f);
-            float gotf = ((float (*)(void *))(*(void ***)stats)[8])(stats);
-            check("SetStat(float) forwards the float", set == 1 && gotf == 1.5f);
-            int avg = ((int (*)(void *, const char *, float, double))(*(void ***)stats)[5])(stats, "fake",
-                                                                                             0.25f, 2.5);
-            gotf = ((float (*)(void *))(*(void ***)stats)[8])(stats);
-            double gotd = ((double (*)(void *))(*(void ***)stats)[9])(stats);
-            check("UpdateAvgRateStat forwards the float and double", avg == 1 && gotf == 0.25f && gotd == 2.5);
-        }
-    } else {
-        check("the real client reports a nonzero SteamID", steamid != 0);
-        check("the real client reports a nonzero user handle", u != 0);
-        check("the real client reports a two-letter country", country && strlen(country) == 2);
-        check("the real client reports a language", language && *language);
-        check("the real client reports a persona", persona && *persona);
-        if (argc > 2) {
-            unsigned int want = (unsigned int)strtoul(argv[2], NULL, 10);
-            check("GetAppID matches SteamAppId", appid == want);
-        }
-    }
-
-    if (!strcmp(mode, "fake") && reg && unreg && run && shut) {
-        test_callback cb;
-        memset(&cb, 0, sizeof cb);
-        cb.vtable = test_cb_vt;
-        reg(&cb, 4242);
-        check("RegisterCallback sets the registered flag", (cb.flags & 1) != 0);
-
-        /* The fake hands out a second message with a second id; its callback calls
-         * SteamAPI_Shutdown from inside the dispatch. Shutdown must recognise the dispatching
-         * thread and not take g_run_lock, which RunCallbacks already owns; if it did, this probe
-         * would hang and the test script's timeout would fail it. */
-        g_shutdown = shut;
-        shutdown_cb_ran = 0;
-        test_callback scb;
-        memset(&scb, 0, sizeof scb);
-        scb.vtable = test_cb_shutdown_vt;
-        reg(&scb, 4243);
-
-        run();
-        check("RunCallbacks dispatches the client's callback", cb.called == 1 && cb.got == 1234);
-        check("SteamAPI_Shutdown from inside a dispatch returns without deadlocking",
-              shutdown_cb_ran == 1 && scb.called == 1);
-        check("SteamAPI_Shutdown from inside a dispatch completes", getuser() == 0);
-
-        unreg(&cb, 4242);
-        check("UnregisterCallback clears the registered flag", (cb.flags & 1) == 0);
-    }
-
-    if (shut)
-        shut();
-    if (fails) {
-        printf("steam_api: %d failure(s)\n", fails);
-        return 1;
-    }
-    printf("steam_api: ok\n");
-    return 0;
+    int rc = run_steam();
+    fflush(stdout);
+    return rc;
 }
