@@ -48,8 +48,10 @@ relying on them. Corrections with a commit and date are welcome as a PR to this 
 ## Reporting a program
 
 Open one [compatibility report](https://github.com/gringoestrangeiro/anywin/discussions/new?category=compatibility-reports)
-per program. The form asks for the anywin commit, relink command, `--list` summary, the
-`ANYWIN_DEBUG=1` log around the failure, what works, the system, and workarounds tried.
+per program. Rules and the index of reports: [Compatibility reports: rules and
+index](https://github.com/gringoestrangeiro/anywin/discussions/6). The form asks for the anywin
+commit, relink command, `--list` summary, the `ANYWIN_DEBUG=1` log around the failure, what works,
+the system, and workarounds tried.
 
 - No game files, DLLs, executables, cracks, keys or download links. Screenshots and text only.
 - One thread per program; edit the first post when the status changes.
