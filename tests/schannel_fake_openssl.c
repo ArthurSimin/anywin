@@ -82,6 +82,9 @@ static size_t bio_pending(bio_t *b)
 }
 
 /* ---- BIO_* (libcrypto in a real OpenSSL) ------------------------------ */
+/* the runtime clears the error queue before every SSL_* I/O call; this fake keeps no queue */
+EXPORT void WINAPI ERR_clear_error(void) {}
+
 EXPORT bio_t *WINAPI BIO_new(const void *type)
 {
     (void)type;

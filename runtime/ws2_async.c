@@ -347,7 +347,7 @@ void ws_async_write_blocked(int fd)
 
 /* ---- registration ------------------------------------------------------------ */
 /* Sets the registration of fd: window message (h != NULL) or event object (ev != NULL).
- * mask 0 cancels it and restores blocking mode. */
+ * mask 0 cancels it; the socket stays non-blocking (only ioctlsocket(FIONBIO) changes that). */
 static int register_socket(SOCKET s, HWND h, UINT msg, HANDLE ev, long mask)
 {
     int fd = (int)s;

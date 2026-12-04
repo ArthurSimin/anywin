@@ -92,6 +92,7 @@ typedef SecHandle CredHandle, CtxtHandle;
 static const char g_pkg_name[] = "Schannel";
 #define SCH_CRED_NO_SERVERNAME_CHECK 0x00000004
 #define SCH_CRED_MANUAL_CRED_VALIDATION 0x00000008
+#define SCH_CRED_REVOCATION_CHECKS 0x00000700 /* END_CERT, CHAIN, CHAIN_EXCLUDE_ROOT */
 #define SCHANNEL_CRED_PROTOCOLS_OFF 56
 #define SP_PROT_TLS1_2_CLIENT 0x00000800
 #define SP_PROT_TLS1_3_CLIENT 0x00002000
@@ -130,7 +131,8 @@ static struct {
     int (OSSL *SSL_CTX_set_default_verify_paths)(void *);
     int (OSSL *SSL_CTX_set_cipher_list)(void *, const char *);
     int (OSSL *SSL_CTX_set_ciphersuites)(void *, const char *);
-    long (OSSL *SSL_CTX_ctrl)(void *, int, long, void *);
+    /* Windows `long` is 32 bits: a long result is eax, the upper half of rax is garbage */
+    int32_t (OSSL *SSL_CTX_ctrl)(void *, int, int32_t, void *);
     void *(OSSL *SSL_new)(void *);
     void (OSSL *SSL_free)(void *);
     void (OSSL *SSL_set_connect_state)(void *);
@@ -141,11 +143,11 @@ static struct {
     int (OSSL *SSL_read)(void *, void *, int);
     int (OSSL *SSL_write)(void *, const void *, int);
     int (OSSL *SSL_shutdown)(void *);
-    long (OSSL *SSL_ctrl)(void *, int, long, void *);
+    int32_t (OSSL *SSL_ctrl)(void *, int, int32_t, void *);
     int (OSSL *SSL_set1_host)(void *, const char *);
     void *(OSSL *SSL_get0_param)(void *);
     int (OSSL *X509_VERIFY_PARAM_set1_ip_asc)(void *, const char *);
-    long (OSSL *SSL_get_verify_result)(void *);
+    int32_t (OSSL *SSL_get_verify_result)(void *);
     int (OSSL *SSL_set_alpn_protos)(void *, const unsigned char *, unsigned int);
     void (OSSL *SSL_get0_alpn_selected)(void *, const unsigned char **, unsigned int *);
     int (OSSL *SSL_version)(const void *);
@@ -154,11 +156,12 @@ static struct {
     BIO *(OSSL *BIO_new_mem_buf)(const void *, int);
     int (OSSL *BIO_read)(BIO *, void *, int);
     int (OSSL *BIO_write)(BIO *, const void *, int);
-    long (OSSL *BIO_ctrl)(BIO *, int, long, void *);
+    int32_t (OSSL *BIO_ctrl)(BIO *, int, int32_t, void *);
     int (OSSL *BIO_free)(BIO *);
     int (OSSL *OPENSSL_init_ssl)(uint64_t, const void *);
-    unsigned long (OSSL *ERR_get_error)(void);
-    void (OSSL *ERR_error_string_n)(unsigned long, char *, size_t);
+    uint32_t (OSSL *ERR_get_error)(void);
+    void (OSSL *ERR_error_string_n)(uint32_t, char *, size_t);
+    void (OSSL *ERR_clear_error)(void);
 } g_ossl;
 
 static int g_ossl_ok;
@@ -229,9 +232,12 @@ static void ossl_once(void)
     REQ(crypto_lib, BIO_write);
     REQ(crypto_lib, BIO_ctrl);
     REQ(crypto_lib, BIO_free);
-    OPT(crypto_lib, OPENSSL_init_ssl);
+    OPT(ssl_lib, OPENSSL_init_ssl);
     OPT(crypto_lib, ERR_get_error);
     OPT(crypto_lib, ERR_error_string_n);
+    /* SSL_get_error() reads the thread's error queue: an entry left by an earlier failure would
+     * turn a plain "want read" into a fatal error, so the queue is cleared before each call. */
+    REQ(crypto_lib, ERR_clear_error);
 #undef REQ
 #undef OPT
 
@@ -638,26 +644,34 @@ static void free_context(schannel_ctx *c)
  * caller's SECBUFFER_TOKEN buffer must hold the token. */
 static LONG drain_output(schannel_ctx *c, SecBufferDesc *out, int allocate)
 {
+    int n = (int)g_ossl.BIO_ctrl(c->wbio, BIO_CTRL_PENDING, 0, NULL);
+    if (out && out->cBuffers && !allocate) {
+        /* the caller's own buffer: keep it, and say how much of it the token fills (none when
+         * OpenSSL has nothing to send); a token that does not fit stays queued for a retry */
+        SecBuffer *b = &out->pBuffers[0];
+        void *buf = b->pvBuffer;
+        DWORD cap = b->cbBuffer;
+        b->BufferType = SECBUFFER_TOKEN;
+        b->cbBuffer = 0;
+        if (n <= 0)
+            return SEC_E_OK;
+        if (!buf || cap < (DWORD)n)
+            return SEC_E_BUFFER_TOO_SMALL;
+        int got = g_ossl.BIO_read(c->wbio, buf, n);
+        if (got != n)
+            return SEC_E_INTERNAL_ERROR;
+        b->cbBuffer = (DWORD)got;
+        return SEC_E_OK;
+    }
     if (out)
         for (DWORD i = 0; i < out->cBuffers; i++) {
             out->pBuffers[i].BufferType = SECBUFFER_EMPTY;
             out->pBuffers[i].cbBuffer = 0;
             out->pBuffers[i].pvBuffer = NULL;
         }
-    int n = (int)g_ossl.BIO_ctrl(c->wbio, BIO_CTRL_PENDING, 0, NULL);
     if (n <= 0 || !out || out->cBuffers == 0)
         return SEC_E_OK;
     SecBuffer *b = &out->pBuffers[0];
-    if (!allocate) {
-        if (!b->pvBuffer || b->cbBuffer < (DWORD)n)
-            return SEC_E_BUFFER_TOO_SMALL;
-        int got = g_ossl.BIO_read(c->wbio, b->pvBuffer, n);
-        if (got != n)
-            return SEC_E_INTERNAL_ERROR;
-        b->BufferType = SECBUFFER_TOKEN;
-        b->cbBuffer = (DWORD)got;
-        return SEC_E_OK;
-    }
     unsigned char *p = malloc((size_t)n);
     if (!p)
         return SEC_E_INTERNAL_ERROR;
@@ -674,7 +688,7 @@ static LONG drain_output(schannel_ctx *c, SecBufferDesc *out, int allocate)
 
 static LONG verify_error(SSL *ssl)
 {
-    long v = g_ossl.SSL_get_verify_result(ssl);
+    int32_t v = g_ossl.SSL_get_verify_result(ssl);
     if (v == 62 /* X509_V_ERR_HOSTNAME_MISMATCH */)
         return SEC_E_WRONG_PRINCIPAL;
     if (v != 0)
@@ -706,6 +720,11 @@ API(secur32, LONG, AcquireCredentialsHandleA,
      * SECPKG_ATTR_REMOTE_CERT_CONTEXT, so an unchecked certificate is never silently accepted. */
     cr->verify_host = (flags & SCH_CRED_NO_SERVERNAME_CHECK) == 0;
     cr->verify_peer = (flags & SCH_CRED_MANUAL_CRED_VALIDATION) == 0;
+    /* Revocation (CRL/OCSP) is not checked: the chain and host name are verified against the host's
+     * CA bundle, but a revoked certificate that is otherwise valid is accepted. */
+    if (flags & SCH_CRED_REVOCATION_CHECKS)
+        TRACE("schannel: certificate revocation checking was requested (flags %#x) and is not performed",
+              (unsigned)flags);
     /* SCHANNEL_CRED.grbitEnabledProtocols restricts the versions the credential may use. Only the
      * two AEAD version levels this provider speaks are understood; a credential that excludes both
      * cannot be honoured. */
@@ -733,8 +752,8 @@ API(secur32, LONG, AcquireCredentialsHandleA,
         free(cr);
         return SEC_E_INTERNAL_ERROR;
     }
-    g_ossl.SSL_CTX_ctrl(cr->ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, (long)min_ver, NULL);
-    g_ossl.SSL_CTX_ctrl(cr->ctx, SSL_CTRL_SET_MAX_PROTO_VERSION, (long)max_ver, NULL);
+    g_ossl.SSL_CTX_ctrl(cr->ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, (int32_t)min_ver, NULL);
+    g_ossl.SSL_CTX_ctrl(cr->ctx, SSL_CTRL_SET_MAX_PROTO_VERSION, (int32_t)max_ver, NULL);
     g_ossl.SSL_CTX_set_verify(cr->ctx, cr->verify_peer ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, NULL);
     g_ossl.SSL_CTX_set_cipher_list(cr->ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!MD5");
     if (g_ossl.SSL_CTX_set_ciphersuites)
@@ -853,6 +872,7 @@ API(secur32, LONG, InitializeSecurityContextA,
         fed_token = 1;
     }
 
+    g_ossl.ERR_clear_error();
     int r = g_ossl.SSL_do_handshake(c->ssl);
     LONG rc;
     if (r == 1) {
@@ -878,13 +898,13 @@ API(secur32, LONG, InitializeSecurityContextA,
     } else {
         int e = g_ossl.SSL_get_error(c->ssl, r);
         char ebuf[256] = {0};
-        unsigned long qe = 0;
+        uint32_t qe = 0;
         if (g_ossl.ERR_get_error)
             qe = g_ossl.ERR_get_error();
         if (qe && g_ossl.ERR_error_string_n)
             g_ossl.ERR_error_string_n(qe, ebuf, sizeof ebuf);
-        TRACE("schannel: ISC handshake done=%d r=%d error=%d verify=%ld queue=%#lx %s",
-              c->handshake_done, r, e, g_ossl.SSL_get_verify_result(c->ssl), qe, ebuf);
+        TRACE("schannel: ISC handshake done=%d r=%d error=%d verify=%d queue=%#x %s",
+              c->handshake_done, r, e, (int)g_ossl.SSL_get_verify_result(c->ssl), (unsigned)qe, ebuf);
         if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE ||
             /* A memory BIO hands OpenSSL EOF at the end of a short token; that is "read more",
              * not a fatal TLS error, when the caller did supply a token. */
@@ -903,6 +923,14 @@ API(secur32, LONG, InitializeSecurityContextA,
     if (d != SEC_E_OK) {
         pthread_mutex_unlock(&c->lock);
         return d;
+    }
+    /* A failed handshake may have queued an alert. Callers (curl) do not send or free an output
+     * token when the call fails, so an allocated one is dropped here instead of leaking. */
+    if (rc < 0 && allocate && out && out->cBuffers && out->pBuffers[0].pvBuffer) {
+        free(out->pBuffers[0].pvBuffer);
+        out->pBuffers[0].pvBuffer = NULL;
+        out->pBuffers[0].cbBuffer = 0;
+        out->pBuffers[0].BufferType = SECBUFFER_EMPTY;
     }
     /* Tell the caller how many trailing bytes of its token OpenSSL did not consume. libcurl keeps
      * them and resubmits them, so application data that arrived with the server's Finished is not
@@ -1090,6 +1118,7 @@ API(secur32, LONG, EncryptMessage, (void *ctx, DWORD qop, void *message, DWORD s
         pthread_mutex_unlock(&c->lock);
         return SEC_E_INTERNAL_ERROR;
     }
+    g_ossl.ERR_clear_error();
     int w = g_ossl.SSL_write(c->ssl, d->pvBuffer, len);
     if (w != len) {
         free(stage);
@@ -1186,6 +1215,7 @@ API(secur32, LONG, DecryptMessage, (void *ctx, void *message, DWORD seq, DWORD *
     /* Schannel decrypts in place: the plaintext goes into the caller's input buffer, so a caller
      * that keeps the returned DATA pointer keeps its own copy rather than a shared scratch buffer.
      * new_len is the room from base to the end of the input buffer, so OpenSSL cannot overrun it. */
+    g_ossl.ERR_clear_error();
     int n = g_ossl.SSL_read(c->ssl, base, new_len);
     int pending = (int)g_ossl.BIO_ctrl(rbio, BIO_CTRL_PENDING, 0, NULL);
     int consumed = c->fed + (usable - pending);

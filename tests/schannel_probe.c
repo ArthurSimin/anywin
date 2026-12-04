@@ -422,6 +422,21 @@ int main(void)
         t->FreeContextBuffer(tok.pvBuffer);
     t->DeleteSecurityContext(&ip6ctx);
 
+    /* Without ISC_REQ_ALLOCATE_MEMORY the token goes into the caller's own SECBUFFER_TOKEN buffer,
+     * which the provider must keep, not replace with NULL. */
+    CtxtHandle bctx;
+    unsigned char own[256];
+    memset(&bctx, 0, sizeof bctx);
+    memset(own, 0, sizeof own);
+    set_buf(&tok, SECBUFFER_TOKEN, own, sizeof own);
+    out.pBuffers = &tok;
+    CHECKHR(t->InitializeSecurityContextW(&cred, NULL, (SEC_WCHAR *)L"example.com", 0, 0, SECURITY_NATIVE_DREP,
+                                          NULL, 0, &bctx, &out, &attrs, &exp2),
+            SEC_I_CONTINUE_NEEDED, "ISC writes the ClientHello into the caller's buffer");
+    CHECK(tok.pvBuffer == own && tok.BufferType == SECBUFFER_TOKEN && tok.cbBuffer > 0 && tok.cbBuffer <= sizeof own,
+          "the token is in the caller's buffer");
+    t->DeleteSecurityContext(&bctx);
+
     SecPkgContext_StreamSizes sizes;
     memset(&sizes, 0, sizeof sizes);
     CHECKHR(t->QueryContextAttributesW(&ctx, SECPKG_ATTR_STREAM_SIZES, &sizes), SEC_E_OK, "STREAM_SIZES");
