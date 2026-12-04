@@ -712,7 +712,7 @@ static void autostart_write(const char *name, const char *cmd)
     size_t len = 0, cap = 0;
     if (nt) {
         const char *prog = tok[0];
-        char *unixp = !strcasecmp(prog, aw_exe_win) ? strdup(aw_exe_unix) : aw_unix_path(prog);
+        char *unixp = aw_exe_unix_path(prog);
         exec_append(&exec, &len, &cap, unixp ? unixp : prog);
         free(unixp);
         for (int i = 1; i < nt; i++) {

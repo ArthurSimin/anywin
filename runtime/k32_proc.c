@@ -266,7 +266,8 @@ static DWORD spawn(const char *app, char *cmdline, const char *cwd, const void *
         free_strings(argv);
         return ERR_INVALID_PARAMETER;
     }
-    char *prog = app ? aw_unix_path(app) : strdup(argv[0]);
+    char *prog = app ? aw_exe_unix_path(app)
+                     : !strcasecmp(argv[0], aw_exe_win) ? strdup(aw_exe_unix) : strdup(argv[0]);
     char *dir = cwd ? aw_unix_path(cwd) : NULL;
     char **envp = env ? env_from_block(env, env_wide) : NULL;
     if (!argv || !argv[0]) {

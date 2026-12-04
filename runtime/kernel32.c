@@ -4,6 +4,7 @@
 #include "k32.h"
 #include "modmap.h"
 #include "modules.h"
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -880,6 +881,40 @@ void *aw_fake_proc(const void *h, const char *name, uint32_t ord, int by_ord)
 /* ------------------------------------------------------------------ */
 /* init                                                                */
 /* ------------------------------------------------------------------ */
+/* The program is named by the PE file it was relinked from ("Game.exe"), in the ELF's folder:
+ * GetModuleFileName(NULL), the command line's argv[0] and ImagePathName all report that name, as
+ * on Windows. Programs and the DLLs they load match on it (per-game settings, self checks). */
+static void exe_win_pe_name(void)
+{
+    const aw_module *exe = aw_mod_get(0);
+    const char *pe = exe && exe->name ? exe->name : "";
+    if (!pe[0] || strchr(pe, '\\') || strchr(pe, '/'))
+        return;
+    const char *sep = strrchr(aw_exe_win, '\\');
+    size_t dl = sep ? (size_t)(sep - aw_exe_win) + 1 : 0;
+    if (dl + strlen(pe) < sizeof aw_exe_win)
+        memcpy(aw_exe_win + dl, pe, strlen(pe) + 1);
+}
+
+/* The Unix path to exec for a Windows program path: the program's own Windows name (which is the
+ * PE's, not the ELF's) runs this ELF again; any other path is converted as usual. */
+char *aw_exe_unix_path(const char *win)
+{
+    if (win && aw_exe_win[0]) {
+        const char *a = win, *b = aw_exe_win;
+        while (*a && *b) {
+            int ca = *a == '/' ? '\\' : tolower((unsigned char)*a);
+            int cb = *b == '/' ? '\\' : tolower((unsigned char)*b);
+            if (ca != cb)
+                break;
+            a++, b++;
+        }
+        if (!*a && !*b)
+            return strdup(aw_exe_unix);
+    }
+    return aw_unix_path(win);
+}
+
 void aw_kernel32_init(int argc, char **argv, char **envp)
 {
     (void)envp;
@@ -890,6 +925,7 @@ void aw_kernel32_init(int argc, char **argv, char **envp)
     char *w = aw_win_path(aw_exe_unix);
     snprintf(aw_exe_win, sizeof aw_exe_win, "%s", w);
     free(w);
+    exe_win_pe_name();
     char cwd[4096];
     if (getcwd(cwd, sizeof cwd)) {
         w = aw_win_path(cwd);
