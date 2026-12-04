@@ -8,6 +8,8 @@ produces one native Linux ELF that calls Linux implementations of the Win32 func
 No Wine, no PE loader and no compatibility layer at run time: the Windows code is placed, relocated
 and bound to the runtime when the ELF is built.
 
+Questions about Wine, speed, static linking or 32-bit support are answered in the [FAQ](FAQ.md).
+
 ## Status
 
 Experimental, and growing one program at a time. It runs real programs, games included (see
@@ -17,8 +19,6 @@ is not implemented yet: about 10% of the Win32 API is there ([coverage](docs/COV
 - **64-bit (x86-64) programs only.** 32-bit programs are not supported yet.
 - **One relink per program.** The output contains the program's own code, so it is for your own
   use: a relinked commercial program cannot be shared any more than the original can.
-- **Not there yet:** game controllers, anti-cheat, XAudio2, IME, Direct3D without
-  DXVK, catch blocks in MSVC-compiled C++. The full list is under [What it runs](#what-it-runs).
 
 ## Requirements
 
@@ -56,10 +56,37 @@ ANYWIN_DEBUG=1 ./app                   # also log failed GetProcAddress / LoadLi
 ANYWIN_STRICT=1 ./app                  # exit at the first unimplemented function instead
 ```
 
+## If a program does not start
+
 An import that is not implemented is bound to a stub that prints
 `[anywin] unimplemented function called: ...` the first time it is called and returns 0, which
-some programs survive and most do not. If a program you care about fails, open an issue with the
-`--list` output and the log; see [CONTRIBUTING.md](CONTRIBUTING.md).
+some programs survive and most do not. `build/anywin --list app.exe` shows what is covered, and
+`ANYWIN_STRICT=1 ./app` stops at the first missing function instead. If a program you care about
+fails, open an issue with the `--list` output and the log; see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+A program that exits silently, even with status 0, usually failed a `LoadLibrary`. Run it with
+`ANYWIN_DEBUG=1` to see which:
+
+```sh
+ANYWIN_DEBUG=1 ./app        # [anywin] LoadLibrary: module not found: ...
+```
+
+A name that the program builds at run time is invisible to the relinker, so that module is not
+bundled by default. If the file is in the exe's folder, add it with `--bundle` and relink:
+
+```sh
+build/anywin --bundle EasyAntiCheat/EasyAntiCheat_x64.dll FarCry5.exe -o FarCry5
+```
+
+`--bundle` takes a path (relative to the current directory or absolute), or a DLL name searched like
+an import, and can be repeated. `--bundle-all` embeds every x86-64 `*.dll`/`*.pyd` in the exe's
+folder tree, but it stops at a file it cannot relink (Far Cry 5 ships .NET/WPF assemblies, e.g.
+`IGE.WPF.Core64.dll`), so prefer `--bundle` for the modules a program actually loads.
+
+Games that use Direct3D 11 also need DXVK's `d3d11.dll` and `dxgi.dll` next to the exe **before the
+relink**; they are then bundled and D3D renders on the host GPU through the runtime's Vulkan.
+Without them the game finds no renderer and usually exits quietly. Direct3D 9 and 10 through DXVK are
+not tested yet.
 
 ## How it works
 
@@ -90,7 +117,7 @@ some programs survive and most do not. If a program you care about fails, open a
    from the Khronos registry; Vulkan structures have the same layout on both sides).
    `VK_KHR_win32_surface` is offered to the program and backed by the host's xcb surface: the
    HWND gets an X child window over its client area that follows moves, resizes and show/hide.
-   So Direct3D 9/10/11 programs run with DXVK's unmodified `d3d11.dll` / `dxgi.dll` (etc.) next
+   So Direct3D 11 programs run with DXVK's unmodified `d3d11.dll` / `dxgi.dll` next
    to the exe: they are bundled like any DLL, and DXVK renders on the host GPU.
 
 Rules: only general Win32 mechanisms, never application-specific behavior
@@ -98,23 +125,14 @@ Rules: only general Win32 mechanisms, never application-specific behavior
 
 ## What it runs
 
-| Program | What it is | State |
-|---|---|---|
-| **Fogo Cruzado** (Nuitka) | 2D RTS: Python 3.12 compiled with Nuitka, pygame 2.6 (SDL2, SDL_mixer, SDL_ttf), numpy 2 with OpenBLAS, 84 modules incl. 63 `.pyd` (`--bundle-all`) | menus and games run with sound; system fonts through the registry's Fonts key |
-| **Geometry Dash 2.2** | 2D rhythm platformer: cocos2d-x with GLFW, OpenGL, FMOD, Steam API, 17 DLLs, raw input | fully playable: menus and levels with mouse and keyboard, fullscreen on a real desktop, and its FMOD sound through Core Audio (WASAPI) |
-| **Far Cry 5** | 3D open-world shooter: Dunia engine (MSVC x64), Direct3D 11 through bundled **DXVK 2.4.1**, Wwise audio, DirectInput 8, Easy Anti-Cheat DLL bundled, ~2,000 imports | fully playable: menus, cutscenes and gameplay with voices and sound effects through Core Audio (WASAPI), keyboard and mouse look; fullscreen on a real desktop (reverse-PRIME NVIDIA + Intel) |
-| **SuperTuxKart 1.5** | 3D racing game: SDL2, OpenGL 4.x renderer, OpenAL, curl, 21 DLLs, C++ exceptions | menus, kart selection and races play with keyboard and mouse on a real desktop |
-| **PuTTY** | SSH/Telnet client | config dialog (TreeView, combos, ListBox), SSH sessions over async Winsock |
-| `todo.exe` | MinGW Win32 GUI app | fully working: ListView, menus, dialogs, tray icon, persistence |
-| `StartupSentinel.exe` | Rust GUI app | runs: registry, services backed by systemd, shell folders, COM basics |
-| `Calculator.exe`, `hello_*`, `nethello`, `winsocktest` | console and small GUI samples | run |
-| D3D11 probe (`tests/d3d11_dxvk_probe.c`) with **DXVK 3.2** | D3D11 device, flip-model DXGI swap chain, shaders, vertex/constant buffers, `ResizeBuffers` | renders and presents into its window on the host GPU (NVIDIA, Intel) and on lavapipe: `tests/d3d11_dxvk.sh` |
+It runs real programs, games included: Far Cry 5 (Direct3D 11 through DXVK, Wwise audio,
+single-player), Geometry Dash 2.2 (OpenGL, FMOD), SuperTuxKart 1.5 (OpenGL), Fogo Cruzado
+(Nuitka/pygame with sound), PuTTY (SSH), plus `todo.exe`, StartupSentinel and the small samples in
+this repository. Per-program status, setup notes, known blockers and the commit each was last
+verified at are in **[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)**.
 
-Not there yet: COM beyond the basics, game controllers (DirectInput has only the system keyboard
-and mouse) and haptics, XAudio2, IME, overlapped I/O, Direct3D
-without DXVK's DLLs (and with them only D3D11 is tested; D3D shared resources, GDI interop on DXGI
-surfaces and exclusive fullscreen are not there), catch blocks in MSVC-compiled C++
-(`__CxxFrameHandler3/4` let exceptions pass; MinGW C++ is fine).
+Not there yet: 32-bit programs (planned), anti-cheat, game controllers, XAudio2, IME, Direct3D 9/10
+through DXVK (only D3D11 is tested), MSVC C++ catch blocks.
 
 ## Profiling
 
@@ -150,9 +168,10 @@ with all its DLLs; Far Cry 5 only with the imports its files declare, since its 
 the rest at run time). C runtime names and COM methods are outside the Win32 denominator.
 Regenerate with `make coverage`; the per-module table is in [`docs/COVERAGE.md`](docs/COVERAGE.md).</sub>
 
-## Benchmark: D3D11 through DXVK 3.2, anywin vs Wine 11.23 (Staging)
+## Performance
 
-Reproduce with `tests/d3d11_dxvk.sh` (builds the probe, fetches DXVK 3.2) and then
+The benchmark kept here is Direct3D 11 through DXVK: it exercises startup, CPU, memory and disk on
+the path games take. Reproduce with `tests/d3d11_dxvk.sh` (builds the probe, fetches DXVK 3.2), then
 `DISPLAY=:0 python3 -I tests/bench_d3d11.py 5` (GPU) or `python3 -I tests/bench_d3d11.py 5 --xvfb`
 (lavapipe on a private Xvfb). The same `d3d11_dxvk.exe`, `d3d11.dll` and `dxgi.dll` run under both;
 Wine loads DXVK as native `d3d11`/`dxgi` from a fresh prefix, every run starting with no wineserver.
@@ -172,79 +191,16 @@ memory of all processes). Medians of 5 runs, 2026-12-02, commit `874cc6a` plus t
 | On disk | **16.6 MB**, one ELF (exe and DLLs inside) | exe + DLLs (13.5 MB) + Wine (560 MB) + 395 MB prefix |
 | Frame rate (sync interval 0) | 120 | 120 |
 
-The frame rate is capped by the display (FIFO presentation on this PRIME setup) on both sides, so
-the CPU columns are the comparison. Most of anywin's memory is the host GPU stack Wine maps too
-(NVIDIA driver ~180 MB RSS, libLLVM 34 MB pulled in by the loader's other ICDs); anywin's own part is
-the 10 MB ELF image and ~20 MB of heap, and the dynamic exception (glibc, libvulkan, libxcb)
-3.4 MB RSS. On lavapipe (`--xvfb`, the CPU does the rendering) anywin is again far ahead on startup
-(33 vs 489 ms), PSS (75 vs 255 MB) and processes (1 vs 9), while CPU per frame is the same within
-noise (median 92 vs 90 ms, per-run ranges 89-96 and 90-103 ms): the software rasterizer dominates.
-Not measured: a real game, D3D9/D3D10, other GPUs and drivers.
+Frame rate is capped by the display (FIFO presentation on this PRIME setup) on both sides, so the
+CPU columns are the comparison. Most of anywin's memory is the host GPU stack Wine maps too (NVIDIA
+driver ~180 MB, libLLVM 34 MB); anywin's own part is the 10 MB ELF image and ~20 MB of heap, plus
+3.4 MB for the dynamic exception (glibc, libvulkan, libxcb). On lavapipe (`--xvfb`, the CPU renders)
+anywin still wins startup (33 vs 489 ms), PSS (75 vs 255 MB) and processes (1 vs 9), while CPU per
+frame is within noise (92 vs 90 ms). Not measured: a real game, D3D9/D3D10, other GPUs and drivers.
 
-## Benchmark: Geometry Dash 2.2, anywin vs Wine 11.23 (Staging)
-
-One run each, 2026-12-02, commit `267e9fa` plus the uncommitted changes of that day: i5-11400H
-(12 threads), GeForce GTX 1650 through PRIME offload (`prime-run`, driver 620.73.04; the NVIDIA GL
-library was checked to be loaded in both), Cinnamon desktop at 1920x1080. Both started from the
-same state (throw-away `HOME`, fresh `WINEPREFIX`, no mono or gecko) and were measured on the same
-screen (the first-launch notice over the main menu), 20 s after launch. The same
-`GeometryDash.exe` and DLLs are used for both.
-
-| | anywin | Wine 11.23 |
-|---|---|---|
-| Memory, PSS (all processes) | **240 MB** | 443 MB |
-| Memory, RSS (all processes) | **300 MB** | 830 MB |
-| Processes | **1** | 10 |
-| Idle CPU at the menu (5 s) | **2.2 %** | 9.0 % |
-| On disk | **42.5 MB**, one ELF (exe and DLLs inside) | exe + DLLs (38.6 MB) + Wine (601 MB) + 382 MB prefix = 1,021 MB |
-
-Wine's memory is the game process (285 MB) plus `explorer.exe` (96 MB), `winedevice.exe`,
-`wineserver` and five more service processes. Not counted on either side: the game's `Resources`
-folder (307 MB) and the host libraries both need (glibc, libGL, libX11, libpulse). The anywin
-ELF is dynamically linked (the OpenGL exception in `AGENTS.md`). Caveats: a single run with a 5 s
-CPU window, so the CPU figures are rough; startup was not measured.
-
-## Benchmark: anywin vs Wine 11.11 (Staging)
-
-Reproduce with `python3 -I tests/bench.py [runs]` (needs `Xvfb`, `xdotool`, `wine`); it uses a
-private Xvfb display, a throw-away `HOME` and a fresh `WINEPREFIX`. Medians of 7 runs on one
-machine (12 cores, Linux 6.18, Xvfb, no window manager), 2026-11-26, commit `75294b7`. The same
-`todo.exe` and `bench_cpu.exe` binaries are used for both.
-
-**todo.exe (GUI)**
-
-| | anywin | Wine 11.11 |
-|---|---|---|
-| Time to window visible | **15 ms** | 548 ms |
-| Memory, RSS (all processes) | **7.7 MB** | 452 MB |
-| Memory, PSS (shared counted once) | **7.7 MB** | 202 MB |
-| Processes | **1** | 9 |
-| Idle CPU (5 s) | **0.0 %** | 1.2 % |
-| On disk | 2.0 MB, single static ELF | `todo.exe` + Wine (491 MB) + 375 MB prefix |
-| One-time setup | relink 95 ms | prefix init ~10 s |
-
-**Console hello world, process start to exit**
-
-| anywin | Wine, cold (no wineserver) | Wine, warm (wineserver running) |
-|---|---|---|
-| **1.2 ms** | 415 ms | 7.6 ms |
-
-**CPU / CRT micro-benchmark** (`tests/bench_cpu.c`, MinGW `-O2`, lower is better)
-
-| Test | anywin | Wine |
-|---|---|---|
-| 400M-iteration integer loop | 391 ms | 387 ms |
-| 6M malloc/free | **57 ms** | 225 ms |
-| sort 4M integers | 315 ms | 319 ms |
-| 1.5M `snprintf` (ints, string, float) | **167 ms** | 338 ms |
-| memcpy 2 GB (1 MB blocks) | 86 ms | 81 ms |
-| Total | **1022 ms** | 1351 ms |
-
-Startup and memory are where anywin wins: no wineserver, no prefix, no Windows DLLs loaded, one
-small process. Plain compute is the same (native x86-64 code either way). `malloc` uses glibc's
-allocator directly, and `snprintf` formats `%f` with exact integer arithmetic instead of two glibc
-passes. Caveats: one machine, GUI startup polled with `xdotool` (accurate to ~10-20 ms), and only
-one small GUI program and one synthetic CRT test were measured.
+The general `todo.exe` and CPU baseline is in [docs/BENCHMARK.md](docs/BENCHMARK.md), reproduced with
+`python3 -I tests/bench.py`. Plain compute is the same native x86-64 code either way; the wins are
+startup, memory, idle CPU and disk.
 
 ## License
 
